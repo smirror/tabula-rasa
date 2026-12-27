@@ -1,0 +1,69 @@
+//! Contracts shared by the reference model and the persistent implementation.
+pub mod reference;
+
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct File<T> {
+    pub data: T,
+    pub executable: bool,
+}
+
+impl<T> File<T> {
+    pub fn plain(data: T) -> Self {
+        Self {
+            data,
+            executable: false,
+        }
+    }
+}
+
+/// A rename is indivisible. Each endpoint may occur once per operation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Change<T> {
+    Put(String, File<T>),
+    Delete(String),
+    Rename(String, String),
+}
+
+pub fn check_path(path: &str) -> Result<()> {
+    // A deliberately portable subset; avoid case-folding aliases on macOS.
+    ensure!(!path.is_empty() && path.len() <= 240, "invalid path length");
+    for part in path.split('/') {
+        ensure!(
+            !matches!(part, "" | "." | ".." | ".git" | ".tabula")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b)),
+            "unsupported path: {path}"
+        );
+    }
+    Ok(())
+}
+
+pub fn scope<T>(changes: &[Change<T>]) -> Result<BTreeSet<&str>> {
+    ensure!(!changes.is_empty(), "empty selection");
+    let mut paths = BTreeSet::new();
+    let mut insert = |path| -> Result<()> {
+        check_path(path)?;
+        ensure!(paths.insert(path), "duplicate endpoint: {path}");
+        Ok(())
+    };
+    for change in changes {
+        match change {
+            Change::Put(p, _) | Change::Delete(p) => insert(p.as_str())?,
+            Change::Rename(a, b) => {
+                insert(a.as_str())?;
+                insert(b.as_str())?;
+            }
+        }
+    }
+    for p in &paths {
+        for (end, _) in p.match_indices('/') {
+            ensure!(!paths.contains(&p[..end]), "overlapping endpoints: {p}");
+        }
+    }
+    Ok(paths)
+}
