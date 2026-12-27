@@ -2,7 +2,7 @@
 
 [Issue #1](https://github.com/smirror/tabula-rasa/issues/1) の実験的な部分実体化 VCS。作業先端ごとに変更を記録し、統合・検証・公開を別の操作にする。Git 互換の代替製品ではない。
 
-- [操作契約と設計判断](docs/contracts.md)
+- [操作契約と設計判断](docs/contracts.md)・[受入結果、計測方法、制約](docs/acceptance.md)
 - `cargo test`：選択記録、失敗時の全体状態、部分取得を含むテスト
 - `cargo run --release --example baseline`：全件 map を複製する参照モデルの時間（永続化・I/O なし）
 
@@ -22,9 +22,9 @@ printf 'later\n' > w/b
 "$trasa" --db repo.db tip work
 ```
 
-出力 `head` を `ID` として `show ID`、`restore ID out a` で確認・復元する。以後も各コマンドに `--db repo.db` を付ける。`check work w --rename a:c` と `check work w --delete a` は履歴上の明示操作であり、元のファイルを消さない。確認票のパス外は未確認。`record` の末尾の選択省略は確認した変更の全部。同じ要求 ID を再送する場合、同じ確認票と引数を使う。成功時に作業ファイルを変更しない。次の記録は改めて確認する。
+出力 `head` を `ID` として `show ID`、`restore ID out a` で確認・復元する。以後も各コマンドに `--db repo.db` を付ける。`check work w --rename a:c` と `check work w --delete a` は履歴上の明示操作であり、元のファイルを消さない。確認票のパス外は未確認。`record` の末尾の選択省略は確認した変更の全部。同じ要求 ID を再送する場合、同じ確認票と引数を使う。成功時に作業ファイルを変更しない。次の記録は改めて確認する。確認票は生成した DB 専用。作業開始時の `generation` が分かる場合は `check work w --at GENERATION a` とし、古いビューを拒否する。省略時は確認開始時の先端を使用する。
 
-部分取得では別 DB を `init` し、`fetch-index SOURCE_DB ID` → `branch task ID` → `fetch-body SOURCE_DB ID a` → `restore ID out a`。索引は全件、内容だけが選択取得であり、他の未取得内容の復元や親履歴の参照には追加取得が必要。
+部分取得では別 DB を `init` し、`fetch-index SOURCE_DB ID` → `branch task ID` → `fetch-body SOURCE_DB ID a` → `restore ID out a`。この場合、索引は全件、内容だけが選択取得。P4 の `fetch-paths SOURCE_DB ID a b` なら索引も対象経路だけを取得する。未取得の経路にある rename 先や、親履歴を扱うときは追加取得が必要。
 
 `cargo test -- --nocapture`：A01/A02/A07 は N=4,000、K=2、重複する2 byte の変更で、確認と記録に索引62読取・12新規、ストアの内容2 byte 読取・2 byte 新規（初回計測、ファイル入力と DB の物理 I/O は含まない）。A09 はテスト子プロセスを保存中・先端更新直後・確定後応答前で終了し DB を開き直す。電源断・装置故障は試験対象外。
 
