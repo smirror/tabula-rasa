@@ -163,6 +163,13 @@ impl Repo {
         let verification = self.verification(proof)?;
         let c = self.candidate(&verification.candidate)?;
         let payload = format!("adopt:{proof}");
+        if let Some(t) = self.replay(&self.actor, request, &payload)? {
+            return Ok(t);
+        }
+        // Work can be partial. A published main may not depend on a missing object.
+        if c.target == "main" {
+            self.require_complete(&c.head)?;
+        }
         let tx = self.write()?;
         if let Some(t) = self.replay(&self.actor, request, &payload)? {
             return Ok(t);

@@ -1,0 +1,179 @@
+//! Immutable rewrites of one explicit task tip. No propagation to descendants.
+use crate::{
+    store::{digest, COMMIT},
+    tree::Patch,
+    Commit, Id, Repo, Tip,
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub(crate) const REWRITE: &str = "rewrite";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Edit {
+    /// For a content correction, supply a draft recorded directly on top of the old tip.
+    Amend {
+        message: String,
+        draft: Option<Id>,
+    },
+    Split {
+        first: Vec<String>,
+    },
+    Squash {
+        message: String,
+    },
+    Undo {
+        request: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Rewrite {
+    pub actor: Id,
+    pub request: String,
+    pub task: String,
+    pub edit: Edit,
+    pub old: Vec<Id>,
+    pub new: Vec<Id>,
+    pub expected: Tip,
+    pub result: Tip,
+}
+
+impl Repo {
+    pub(crate) fn relations(&self) -> Result<Vec<(Id, Rewrite)>> {
+        let mut q = self
+            .db
+            .prepare("SELECT id FROM objects WHERE kind=? ORDER BY id")?;
+        let ids = q.query_map([REWRITE], |row| row.get::<_, Id>(0))?;
+        let mut out = vec![];
+        for id in ids {
+            let id = id?;
+            let event = serde_json::from_slice(&self.get(REWRITE, &id)?)?;
+            out.push((id, event));
+        }
+        Ok(out)
+    }
+    /// One row per operation (two concurrent amends are not one split).
+    pub fn successors(&self, old: &str) -> Result<Vec<Rewrite>> {
+        Ok(self
+            .relations()?
+            .into_iter()
+            .map(|(_, r)| r)
+            .filter(|r| r.old.iter().any(|v| v == old))
+            .collect())
+    }
+    pub fn rewrite(&self, task: &str, expected: &Tip, request: &str, edit: Edit) -> Result<Tip> {
+        ensure!(task != "main", "rewrite a task, never main");
+        let payload = digest(REWRITE, &serde_json::to_vec(&(task, expected, &edit))?);
+        if let Some(result) = self.replay(&self.actor, request, &payload)? {
+            return Ok(result);
+        }
+        let head = &expected.head;
+        let c = self.commit(head)?;
+        ensure!(c.parents.len() == 1, "expected a single-parent tip");
+        let parent = &c.parents[0];
+        let mut old = vec![head.clone()];
+        let mut new = vec![];
+        let make = |parents, snapshot, message| {
+            self.put_json(
+                COMMIT,
+                &Commit {
+                    parents,
+                    snapshot,
+                    message,
+                    author: self.actor.clone(),
+                    operation: request.into(),
+                },
+            )
+        };
+        // Compute the split before taking the writer lock; all inputs are immutable.
+        let mut patch = Patch::new();
+        if let Edit::Split { first } = &edit {
+            let before = self.index(parent)?;
+            let after = self.index(head)?;
+            for p in first {
+                crate::check_path(p)?;
+                ensure!(before.get(p) != after.get(p), "not changed: {p}");
+                ensure!(
+                    patch.insert(p.clone(), after.get(p).cloned()).is_none(),
+                    "duplicate split path"
+                );
+            }
+            ensure!(!patch.is_empty(), "empty first part");
+        }
+        let tx = self.write()?;
+        if let Some(result) = self.replay(&self.actor, request, &payload)? {
+            return Ok(result);
+        }
+        ensure!(self.tip(task)? == *expected, "stale rewrite");
+        match &edit {
+            Edit::Amend { message, draft } => {
+                let snapshot = if let Some(id) = draft {
+                    let d = self.commit(id)?;
+                    ensure!(d.parents == [head.clone()], "draft must be a direct child");
+                    d.snapshot
+                } else {
+                    c.snapshot
+                };
+                new.push(make(c.parents, snapshot, message.clone())?);
+            }
+            Edit::Split { .. } => {
+                let middle = self.patch(&self.commit(parent)?.snapshot, &patch)?;
+                ensure!(middle != c.snapshot, "empty second part");
+                let first = make(c.parents, middle, format!("{} (1/2)", c.message))?;
+                new.push(first.clone());
+                new.push(make(
+                    vec![first],
+                    c.snapshot,
+                    format!("{} (2/2)", c.message),
+                )?);
+            }
+            Edit::Squash { message } => {
+                let prior = self.commit(parent)?;
+                ensure!(prior.parents.len() == 1, "cannot squash root or merge");
+                old.insert(0, parent.clone());
+                new.push(make(prior.parents, c.snapshot, message.clone())?);
+            }
+            Edit::Undo { request: original } => {
+                let prior = self
+                    .relations()?
+                    .into_iter()
+                    .map(|(_, r)| r)
+                    .find(|r| {
+                        r.actor == self.actor
+                            && r.request == *original
+                            && r.task == task
+                            && r.result == *expected
+                    })
+                    .context("not the current local rewrite")?;
+                let original_payload = digest(
+                    REWRITE,
+                    &serde_json::to_vec(&(task, &prior.expected, &prior.edit))?,
+                );
+                ensure!(
+                    self.replay(&self.actor, original, &original_payload)?
+                        .as_ref()
+                        == Some(expected),
+                    "missing local receipt"
+                );
+                self.commit(&prior.expected.head)?;
+                new.push(prior.expected.head);
+            }
+        }
+        let result = self.advance(task, expected, new.last().unwrap())?;
+        let event = Rewrite {
+            actor: self.actor.clone(),
+            request: request.into(),
+            task: task.into(),
+            edit,
+            old,
+            new,
+            expected: expected.clone(),
+            result: result.clone(),
+        };
+        self.put_json(REWRITE, &event)?;
+        self.remember(&self.actor, request, &payload, &result)?;
+        tx.commit()?;
+        Ok(result)
+    }
+}

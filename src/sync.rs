@@ -1,0 +1,188 @@
+//! Offline transport between trusted peers. No refs, commands or verification
+//! receipts cross the boundary. Frames may arrive in any dependency order.
+use crate::{
+    history::REWRITE,
+    store::{digest, BLOB, COMMIT, MAX_BYTES, NODE},
+    Commit, Id, Repo, Rewrite, Tip,
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    io::{Read, Write},
+};
+
+const MAGIC: &[u8; 8] = b"TABULA01";
+const MAX_OBJECTS: usize = 2_000_000;
+const MAX_TRANSFER: u64 = 2 * 1024 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    actor: Id,
+    head: Id,
+    // Lengths also make the transfer self-delimiting. The object ID includes the kind.
+    objects: BTreeMap<Id, (String, usize)>,
+}
+
+impl Repo {
+    /// Traverse typed references once. An export includes predecessors of
+    /// rewritten versions, not unrelated work or local verification records.
+    fn closure(
+        &self,
+        head: &str,
+        events: &[(Id, Rewrite)],
+    ) -> Result<BTreeMap<Id, (String, usize)>> {
+        let mut by_result: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (id, event) in events {
+            by_result.entry(&event.result.head).or_default().push(id);
+        }
+        let mut pending = vec![(COMMIT, head.to_owned())];
+        let mut found = BTreeMap::<Id, (String, usize)>::new();
+        while let Some((kind, id)) = pending.pop() {
+            if let Some((seen, _)) = found.get(&id) {
+                ensure!(seen == kind, "dependency type mismatch");
+                continue;
+            }
+            let body = self.get(kind, &id)?;
+            match kind {
+                COMMIT => {
+                    let c: Commit = serde_json::from_slice(&body)?;
+                    ensure!(c.parents.len() <= 2, "unsupported parents");
+                    pending.push((NODE, c.snapshot));
+                    pending.extend(c.parents.into_iter().map(|p| (COMMIT, p)));
+                    if let Some(ids) = by_result.get(id.as_str()) {
+                        pending.extend(ids.iter().map(|rid| (REWRITE, (*rid).to_owned())));
+                    }
+                }
+                NODE => {
+                    let n: crate::tree::Node = serde_json::from_slice(&body)?;
+                    ensure!(
+                        n.file.is_none() || !n.children.contains_key(&b'/'),
+                        "namespace conflict"
+                    );
+                    if let Some(f) = n.file {
+                        pending.push((BLOB, f.data));
+                    }
+                    pending.extend(n.children.into_values().map(|node| (NODE, node)));
+                }
+                REWRITE => {
+                    let r: Rewrite = serde_json::from_slice(&body)?;
+                    ensure!(
+                        r.new.last() == Some(&r.result.head)
+                            && r.old.last() == Some(&r.expected.head),
+                        "invalid relation"
+                    );
+                    pending.extend(r.old.into_iter().chain(r.new).map(|c| (COMMIT, c)));
+                }
+                BLOB => {}
+                _ => anyhow::bail!("unknown type"),
+            }
+            found.insert(id, (kind.to_owned(), body.len()));
+            ensure!(found.len() <= MAX_OBJECTS, "too many objects");
+        }
+        Ok(found)
+    }
+    pub(crate) fn require_complete(&self, head: &str) -> Result<()> {
+        self.closure(head, &[])?;
+        Ok(())
+    }
+    /// Offline file or stream; the caller owns transport authentication.
+    pub fn send(&self, head: &str, mut out: impl Write) -> Result<usize> {
+        let header = Header {
+            actor: self.actor.clone(),
+            head: head.into(),
+            objects: self.closure(head, &self.relations()?)?,
+        };
+        let bytes = serde_json::to_vec(&header)?;
+        ensure!(
+            bytes.len() <= MAX_BYTES
+                && header
+                    .objects
+                    .values()
+                    .map(|(_, len)| *len as u64)
+                    .sum::<u64>()
+                    <= MAX_TRANSFER,
+            "bundle too large"
+        );
+        out.write_all(MAGIC)?;
+        out.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        out.write_all(&bytes)?;
+        for (id, (kind, _)) in &header.objects {
+            out.write_all(id.as_bytes())?;
+            out.write_all(&self.get(kind, id)?)?;
+        }
+        Ok(header.objects.len())
+    }
+    /// Do not hold a DB write lock while waiting for input. A truncated stream
+    /// can leave verified inert objects, but never a receipt, ref or rewrite.
+    pub fn receive(&self, mut input: impl Read, request: &str) -> Result<Id> {
+        let mut magic = [0; 8];
+        input.read_exact(&mut magic)?;
+        ensure!(&magic == MAGIC, "unsupported bundle");
+        let mut len = [0; 4];
+        input.read_exact(&mut len)?;
+        let n = u32::from_be_bytes(len) as usize;
+        ensure!(n <= MAX_BYTES, "header too large");
+        let mut raw = vec![0; n];
+        input.read_exact(&mut raw)?;
+        let header: Header = serde_json::from_slice(&raw)?;
+        ensure!(
+            header.actor.len() == 32 && header.actor.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid actor"
+        );
+        ensure!(header.objects.len() <= MAX_OBJECTS, "too many objects");
+        let sender = format!("receive:{}", header.actor);
+        let payload = digest("receive", &serde_json::to_vec(&header)?);
+        self.replay(&sender, request, &payload)?;
+        let mut relations = vec![];
+        let mut seen = BTreeSet::new();
+        let mut total = 0u64;
+        for _ in 0..header.objects.len() {
+            let mut id = [0; 64];
+            input.read_exact(&mut id)?;
+            let id = String::from_utf8(id.to_vec())?;
+            let (kind, size) = header.objects.get(&id).context("unexpected object")?;
+            ensure!(seen.insert(id.clone()), "duplicate frame");
+            ensure!(
+                matches!(kind.as_str(), NODE | BLOB | COMMIT | REWRITE),
+                "not replicable"
+            );
+            ensure!(*size <= MAX_BYTES, "oversize frame");
+            total += *size as u64;
+            ensure!(total <= MAX_TRANSFER, "oversize bundle");
+            let mut body = vec![0; *size];
+            input.read_exact(&mut body)?;
+            ensure!(digest(kind, &body) == id, "corrupt frame");
+            if kind == REWRITE {
+                let event: Rewrite = serde_json::from_slice(&body)?;
+                ensure!(serde_json::to_vec(&event)? == body, "noncanonical event");
+                relations.push((id, event));
+            } else {
+                self.put(kind, &body)?;
+            }
+        }
+        ensure!(input.read(&mut [0])? == 0, "trailing bytes");
+        let tx = self.write()?;
+        if let Some(result) = self.replay(&sender, request, &payload)? {
+            return Ok(result.head);
+        }
+        for (_, event) in &relations {
+            self.put_json(REWRITE, event)?;
+        }
+        ensure!(
+            self.closure(&header.head, &relations)? == header.objects,
+            "incomplete or unrelated graph"
+        );
+        self.remember(
+            &sender,
+            request,
+            &payload,
+            &Tip {
+                head: header.head.clone(),
+                generation: 0,
+            },
+        )?;
+        tx.commit()?;
+        Ok(header.head)
+    }
+}
