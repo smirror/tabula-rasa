@@ -12,8 +12,21 @@ pub(crate) const NODE: &str = "node";
 pub(crate) const COMMIT: &str = "commit";
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 
+/// A rewrite cannot embed the final event ID (that event names the commit).
+/// Bind it to its input intent instead. The full graph must supply its output
+/// relation, even when the snapshot can be reconstructed from a partial fetch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum Origin {
+    #[default]
+    Unknown,
+    Ordinary,
+    Rewrite(Id),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Commit {
+    #[serde(default)]
+    pub origin: Origin,
     pub parents: Vec<Id>,
     pub snapshot: Id,
     pub author: String,
@@ -71,7 +84,7 @@ impl Repo {
           CREATE TABLE objects(id TEXT PRIMARY KEY, kind TEXT NOT NULL, data BLOB NOT NULL) WITHOUT ROWID;
           CREATE TABLE refs(name TEXT PRIMARY KEY, head TEXT NOT NULL, generation INTEGER NOT NULL);
           CREATE TABLE operations(actor TEXT, request TEXT, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor,request));
-          PRAGMA user_version=1;")?;
+          PRAGMA user_version=2;")?;
         let repo = Self::load(db)?;
         let snapshot = repo.put_json(NODE, &crate::tree::Node::default())?;
         let genesis = repo.put_json(
@@ -81,6 +94,7 @@ impl Repo {
                 parents: vec![],
                 author: "tabula".into(),
                 operation: "init".into(),
+                origin: Origin::Ordinary,
                 renames: None,
                 message: "empty".into(),
             },
@@ -102,7 +116,10 @@ impl Repo {
     }
     fn load(db: Connection) -> Result<Self> {
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version == 1, "unsupported store format");
+        ensure!(
+            version == 2,
+            "unsupported store format: expected v2 with history provenance"
+        );
         let actor = db.query_row("SELECT actor FROM identity", [], |r| r.get(0))?;
         Ok(Self {
             db,

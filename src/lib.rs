@@ -13,7 +13,7 @@ mod store;
 mod tree;
 pub mod work;
 pub use record::Plan;
-pub use store::{Commit, Id, Repo, Stats, Tip};
+pub use store::{Commit, Id, Origin, Repo, Stats, Tip};
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};

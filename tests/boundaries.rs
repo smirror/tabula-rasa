@@ -100,7 +100,7 @@ fn reject_bad_formats_and_oversize_inputs() -> Result<()> {
     let db = tmp.path().join("db");
     let repo = Repo::init(&db)?;
     let tip = repo.tip("work")?;
-    for header in [b"TABULA01\xff\xff\xff\xff", b"TABULA99\x00\x00\x00\x00"] {
+    for header in [b"TABULA02\xff\xff\xff\xff", b"TABULA99\x00\x00\x00\x00"] {
         assert!(repo.receive(Cursor::new(header), "bad").is_err());
     }
     let f = File::plain(vec![0; 16 * 1024 * 1024 + 1]);

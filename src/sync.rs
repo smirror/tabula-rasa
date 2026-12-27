@@ -3,7 +3,7 @@
 use crate::{
     history::REWRITE,
     store::{digest, BLOB, COMMIT, MAX_BYTES, NODE},
-    Commit, Edit, Id, Repo, Rewrite, Tip,
+    Commit, Edit, Id, Origin, Repo, Rewrite, Tip,
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,8 @@ use std::{
     io::{Read, Write},
 };
 
-const MAGIC: &[u8; 8] = b"TABULA01";
+// Older clients cannot enforce mandatory history dependencies.
+const MAGIC: &[u8; 8] = b"TABULA02";
 const MAX_OBJECTS: usize = 2_000_000;
 const MAX_TRANSFER: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -37,13 +38,14 @@ impl Repo {
         let mut creators = HashMap::new();
         for (id, event) in events {
             if !matches!(event.edit, Edit::Undo { .. }) {
-                let key = (&event.result.head, &event.actor, &event.request);
+                let key = (&event.actor, &event.request);
                 ensure!(
-                    creators.insert(key, id).is_none(),
+                    creators.insert(key, (id, event)).is_none(),
                     "ambiguous rewrite origin"
                 );
             }
         }
+        let mut required = BTreeSet::new();
         let mut pending = vec![(COMMIT, head.to_owned())];
         let mut found = BTreeMap::<Id, (String, usize)>::new();
         while let Some((kind, id)) = pending.pop() {
@@ -58,8 +60,25 @@ impl Repo {
                     ensure!(c.parents.len() <= 2, "unsupported parents");
                     pending.push((NODE, c.snapshot));
                     pending.extend(c.parents.into_iter().map(|p| (COMMIT, p)));
-                    if let Some(rewrite) = creators.get(&(&id, &c.author, &c.operation)) {
-                        pending.push((REWRITE, (*rewrite).clone()));
+                    match c.origin {
+                        Origin::Ordinary => {}
+                        Origin::Unknown => anyhow::bail!("unknown history provenance: {id}"),
+                        Origin::Rewrite(intent) => {
+                            let (rid, event) = creators.get(&(&c.author, &c.operation)).context(
+                                "missing rewrite dependency; receive the complete bundle",
+                            )?;
+                            ensure!(
+                                event.intent()? == intent && event.new.contains(&id),
+                                "conflicting rewrite dependency: {id}"
+                            );
+                            required.insert((*rid).clone());
+                            // Never expand from the first part of a split into a
+                            // later, unrequested tip. Its event must be reachable
+                            // from the chosen history independently.
+                            if event.result.head == id {
+                                pending.push((REWRITE, (*rid).clone()));
+                            }
+                        }
                     }
                 }
                 NODE => {
@@ -80,7 +99,69 @@ impl Repo {
                             && r.old.last() == Some(&r.expected.head),
                         "invalid relation"
                     );
-                    pending.extend(r.old.into_iter().chain(r.new).map(|c| (COMMIT, c)));
+                    ensure!(
+                        r.expected.generation.checked_add(1) == Some(r.result.generation),
+                        "invalid rewrite generation"
+                    );
+                    let output = self.commit(&r.result.head)?;
+                    ensure!(
+                        output.author == r.actor
+                            && output.operation == r.request
+                            && output.origin == Origin::Rewrite(r.intent()?),
+                        "rewrite producer mismatch"
+                    );
+                    let prior = self.commit(&r.expected.head)?;
+                    ensure!(prior.parents.len() == 1, "invalid rewrite parent");
+                    match &r.edit {
+                        Edit::Split { .. } => {
+                            ensure!(
+                                r.old.len() == 1
+                                    && r.new.len() == 2
+                                    && output.parents == r.new[..1],
+                                "invalid split dependency"
+                            );
+                            let first = self.commit(&r.new[0])?;
+                            ensure!(
+                                first.parents == prior.parents
+                                    && first.author == r.actor
+                                    && first.operation == r.request
+                                    && first.origin == output.origin
+                                    && output.snapshot == prior.snapshot,
+                                "inconsistent split"
+                            );
+                        }
+                        Edit::Squash { .. } => {
+                            ensure!(
+                                r.new.len() == 1
+                                    && r.old.len() == 2
+                                    && prior.parents == r.old[..1]
+                                    && self.commit(&r.old[0])?.parents == output.parents
+                                    && output.snapshot == prior.snapshot,
+                                "invalid squash dependency"
+                            );
+                        }
+                        Edit::Amend { draft, .. } => {
+                            ensure!(
+                                r.old.len() == 1
+                                    && r.new.len() == 1
+                                    && output.parents == prior.parents,
+                                "invalid amend dependency"
+                            );
+                            if let Some(draft) = draft {
+                                let input = self.commit(draft)?;
+                                ensure!(
+                                    input.parents == r.old && input.snapshot == output.snapshot,
+                                    "invalid draft dependency"
+                                );
+                                pending.push((COMMIT, draft.clone()));
+                            } else {
+                                ensure!(output.snapshot == prior.snapshot, "invalid amendment");
+                            }
+                        }
+                        Edit::Undo { .. } => anyhow::bail!("undo is local only"),
+                    }
+                    // New versions are already on the selected parent chain.
+                    pending.extend(r.old.into_iter().map(|c| (COMMIT, c)));
                 }
                 BLOB => {}
                 _ => anyhow::bail!("unknown type"),
@@ -88,10 +169,14 @@ impl Repo {
             found.insert(id, (kind.to_owned(), body.len()));
             ensure!(found.len() <= MAX_OBJECTS, "too many objects");
         }
+        ensure!(
+            required.iter().all(|rid| found.contains_key(rid)),
+            "incomplete split; select its final version"
+        );
         Ok(found)
     }
     pub(crate) fn require_complete(&self, head: &str) -> Result<()> {
-        self.closure(head, &[])?;
+        self.closure(head, &self.relations()?)?;
         Ok(())
     }
     /// Offline file or stream; the caller owns transport authentication.

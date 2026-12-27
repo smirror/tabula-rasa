@@ -81,6 +81,18 @@ pub struct Rewrite {
     pub result: Tip,
 }
 
+impl Rewrite {
+    pub(crate) fn intent(&self) -> Result<Id> {
+        intent(&self.task, &self.expected, &self.edit)
+    }
+}
+fn intent(task: &str, expected: &Tip, edit: &Edit) -> Result<Id> {
+    Ok(digest(
+        REWRITE,
+        &serde_json::to_vec(&(task, expected, edit))?,
+    ))
+}
+
 impl Repo {
     pub(crate) fn relations(&self) -> Result<Vec<(Id, Rewrite)>> {
         let mut q = self
@@ -106,13 +118,17 @@ impl Repo {
     }
     pub fn rewrite(&self, task: &str, expected: &Tip, request: &str, edit: Edit) -> Result<Tip> {
         ensure!(task != "main", "rewrite a task, never main");
-        let payload = digest(REWRITE, &serde_json::to_vec(&(task, expected, &edit))?);
+        let payload = intent(task, expected, &edit)?;
         if let Some(result) = self.replay(&self.actor, request, &payload)? {
             return Ok(result);
         }
         let head = &expected.head;
         let c = self.commit(head)?;
         ensure!(c.parents.len() == 1, "expected a single-parent tip");
+        ensure!(
+            c.origin != crate::Origin::Unknown,
+            "unknown commit provenance"
+        );
         let parent = &c.parents[0];
         let mut old = vec![head.clone()];
         let mut new = vec![];
@@ -125,6 +141,7 @@ impl Repo {
                     message,
                     author: self.actor.clone(),
                     operation: request.into(),
+                    origin: crate::Origin::Rewrite(payload.clone()),
                     renames,
                 },
             )
@@ -207,10 +224,7 @@ impl Repo {
                             && r.result == *expected
                     })
                     .context("not the current local rewrite")?;
-                let original_payload = digest(
-                    REWRITE,
-                    &serde_json::to_vec(&(task, &prior.expected, &prior.edit))?,
-                );
+                let original_payload = prior.intent()?;
                 ensure!(
                     self.replay(&self.actor, original, &original_payload)?
                         .as_ref()

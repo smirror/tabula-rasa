@@ -1,4 +1,8 @@
-use crate::{store::COMMIT, tree::Patch, work, Commit, Id, Repo, Tip, View};
+use crate::{
+    store::COMMIT,
+    tree::{Index, Patch},
+    work, Commit, Id, Repo, Tip, View,
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,6 +32,39 @@ pub struct Verification {
     pub command: Vec<String>,
 }
 
+type Moves = BTreeSet<(String, String)>;
+
+// A deletion of x in both snapshots does not prove agreement: one side
+// might have moved x. Compare explicit edges before merging path values.
+fn check_moves(
+    moves: &Moves,
+    peers: &Moves,
+    base: &Index,
+    ours: &Index,
+    theirs: &Index,
+) -> Result<()> {
+    let touched: BTreeSet<_> = peers.iter().flat_map(|(from, to)| [from, to]).collect();
+    for edge in moves {
+        let (from, to) = edge;
+        let same = peers.contains(edge);
+        for path in [from, to] {
+            let intersects = touched.contains(path);
+            if same {
+                ensure!(
+                    ours.get(path) == theirs.get(path),
+                    "conflict after rename {from} -> {to}: {path}"
+                );
+            } else {
+                ensure!(
+                    !intersects && base.get(path) == theirs.get(path),
+                    "conflict with rename {from} -> {to}: {path}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Repo {
     /// Missing history is not an empty merge base. Reject criss-cross ambiguity.
     fn ancestors(&self, head: &str) -> Result<HashMap<Id, Vec<Id>>> {
@@ -43,7 +80,23 @@ impl Repo {
         }
         Ok(seen)
     }
-    fn merge_base(&self, left: &str, right: &str) -> Result<Id> {
+    // Only commits exclusive to this side contribute edges. A merge carries
+    // both parent histories, so do not stop at the first merge commit.
+    fn moves_since(
+        &self,
+        ours: &HashMap<Id, Vec<Id>>,
+        theirs: &HashMap<Id, Vec<Id>>,
+    ) -> Result<Moves> {
+        let mut moves = Moves::new();
+        for id in ours.keys().filter(|id| !theirs.contains_key(*id)) {
+            let c = self.commit(id)?;
+            if c.parents.len() == 1 {
+                moves.extend(c.renames.context("missing rename provenance")?);
+            }
+        }
+        Ok(moves)
+    }
+    fn merge_base(&self, left: &str, right: &str) -> Result<(Id, Moves, Moves)> {
         let a = self.ancestors(left)?;
         let b = self.ancestors(right)?;
         let mut common: BTreeSet<_> = a.keys().filter(|id| b.contains_key(*id)).collect();
@@ -55,12 +108,16 @@ impl Repo {
             }
         }
         ensure!(common.len() == 1, "ambiguous or missing merge base");
-        Ok(common.pop_first().unwrap().clone())
+        let base = common.pop_first().unwrap().clone();
+        if base == left || base == right {
+            return Ok((base, Moves::new(), Moves::new()));
+        }
+        Ok((base, self.moves_since(&a, &b)?, self.moves_since(&b, &a)?))
     }
     /// Prepare an integration without moving either ref. Inputs are immutable IDs.
     pub fn propose(&self, target: &str, source: &str) -> Result<Id> {
         let expected = self.tip(target)?;
-        let base = self.merge_base(&expected.head, source)?;
+        let (base, left_moves, right_moves) = self.merge_base(&expected.head, source)?;
         let head = if base == expected.head {
             source.into()
         } else if base == source {
@@ -69,6 +126,16 @@ impl Repo {
             let ancestor = self.index(&base)?;
             let left = self.index(&expected.head)?;
             let right = self.index(source)?;
+            let validate = || -> Result<()> {
+                check_moves(&left_moves, &right_moves, &ancestor, &left, &right)?;
+                check_moves(&right_moves, &left_moves, &ancestor, &right, &left)
+            };
+            validate().with_context(|| {
+                format!(
+                    "rename conflict: base={base}, left={}, right={source}",
+                    expected.head
+                )
+            })?;
             let mut patch = Patch::new();
             for p in ancestor.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
                 let (a, l, r) = (ancestor.get(p), left.get(p), right.get(p));
@@ -93,6 +160,7 @@ impl Repo {
                     author: self.actor.clone(),
                     message: format!("merge into {target}"),
                     operation: "merge".into(),
+                    origin: crate::Origin::Ordinary,
                     renames: None,
                 },
             )?;

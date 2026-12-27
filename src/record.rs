@@ -165,6 +165,7 @@ impl Repo {
                 message: message.into(),
                 operation: request.into(),
                 renames: Some(renames),
+                origin: crate::Origin::Ordinary,
             },
         )?;
         #[cfg(test)]
