@@ -110,7 +110,11 @@ fn cli_receipt_guards_versions_and_preserves_unselected() -> Result<()> {
     run(&["show", &t.head], true);
     run(&["restore", &t.head, "out", "y"], false);
     run(&["record", "plan", "work", "bad", "old", "y"], false);
-    fs::write(dir.join("p2"), run(&["check", "work", "work", "y"], true))?;
+    run(&["check", "work", "work", "--at", "0", "y"], false);
+    fs::write(
+        dir.join("p2"),
+        run(&["check", "work", "work", "--at", "1", "y"], true),
+    )?;
     let u: Tip = serde_json::from_slice(&run(&["record", "p2", "work", "r2", "two"], true))?;
     for p in ["x", "y"] {
         run(&["restore", &u.head, "out", p], true);

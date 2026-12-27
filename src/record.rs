@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 /// Serializable confirmation receipt. Do not accept receipts from untrusted writers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
+    pub store: Id,
     pub task: String,
     pub expected: Tip,
     pub before: Patch,
@@ -82,6 +83,7 @@ impl Repo {
             });
         }
         Ok(Plan {
+            store: self.actor.clone(),
             task: task.into(),
             expected,
             before,
@@ -98,6 +100,10 @@ impl Repo {
         message: &str,
         mut read: impl FnMut(&str) -> Result<File<Vec<u8>>>,
     ) -> Result<Tip> {
+        ensure!(
+            plan.store == self.actor,
+            "confirmation belongs to another store"
+        );
         ensure!(plan.task != "main", "use a task, not main");
         let payload = digest("record", &serde_json::to_vec(&(plan, only, message))?);
         if let Some(t) = self.replay(&self.actor, request, &payload)? {
@@ -183,6 +189,31 @@ mod tests {
     use super::*;
     use std::process::Command;
     #[test]
+    fn a09_lock_refusal_keeps_receipt_retryable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let writer = Repo::init(&path)?;
+        let competing = Repo::open(&path)?;
+        competing.db.busy_timeout(std::time::Duration::ZERO)?;
+        let f = File::plain(vec![7]);
+        let plan = competing.confirm("work", vec![Change::Put("x".into(), f.clone())])?;
+        let attempt = || competing.record(&plan, &[], "retry", "msg", |_| Ok(f.clone()));
+        let lock = writer.write()?;
+        let error = attempt().unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert_eq!(competing.tip("work")?, plan.expected);
+        lock.rollback()?;
+        let result = attempt()?;
+        assert_eq!(result.generation, 1);
+        assert_eq!(attempt()?, result);
+        Ok(())
+    }
+    #[test]
     fn a09_process_stop() {
         let file = || File::plain(vec![1, 2]);
         if let Ok(path) = std::env::var("TABULA_TEST_CHILD") {
@@ -208,12 +239,17 @@ mod tests {
                 .status()
                 .unwrap();
             assert_eq!(status.code(), Some(81));
+            let start = std::time::Instant::now();
             let repo = Repo::open(&db).unwrap();
             assert_eq!(
                 repo.tip("work").unwrap().generation,
                 i64::from(stage == "reply")
             );
             let t = repo.record(&plan, &[], "r", "m", |_| Ok(file())).unwrap();
+            println!(
+                "recovery {stage} open+inspect+retry_us={}",
+                start.elapsed().as_micros()
+            );
             assert_eq!(t.generation, 1);
             assert_eq!(repo.record(&plan, &[], "r", "m", |_| panic!()).unwrap(), t);
             assert!(repo.record(&plan, &[], "r", "other", |_| panic!()).is_err());

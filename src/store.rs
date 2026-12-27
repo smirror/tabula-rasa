@@ -29,6 +29,9 @@ pub struct Tip {
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
 pub struct Stats {
+    pub lock_wait_us: u64,
+    pub object_bytes_read: u64,
+    pub object_bytes_written: u64,
     pub node_reads: u64,
     pub node_writes: u64,
     pub blob_bytes_read: u64,
@@ -109,10 +112,12 @@ impl Repo {
         self.stats.take()
     }
     pub(crate) fn write(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction::new_unchecked(
-            &self.db,
-            TransactionBehavior::Immediate,
-        )?)
+        let start = std::time::Instant::now();
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let mut stats = self.stats.get();
+        stats.lock_wait_us += start.elapsed().as_micros() as u64;
+        self.stats.set(stats);
+        Ok(tx)
     }
     pub(crate) fn put(&self, kind: &str, body: &[u8]) -> Result<Id> {
         ensure!(body.len() <= MAX_BYTES, "oversize object");
@@ -126,6 +131,7 @@ impl Repo {
             ensure!(self.get(kind, &id)? == body, "object mismatch");
         } else {
             let mut stats = self.stats.get();
+            stats.object_bytes_written += body.len() as u64;
             if kind == NODE {
                 stats.node_writes += 1;
             }
@@ -145,6 +151,7 @@ impl Repo {
             .with_context(|| format!("missing {kind}: {id}"))?;
         ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
         let mut stats = self.stats.get();
+        stats.object_bytes_read += bytes.len() as u64;
         if kind == NODE {
             stats.node_reads += 1;
         }
@@ -216,7 +223,11 @@ impl Repo {
     // Only called under a write transaction, together with the operation receipt.
     pub(crate) fn advance(&self, name: &str, expected: &Tip, head: &str) -> Result<Tip> {
         ensure!(!self.db.is_autocommit(), "missing transaction");
-        let changed=self.db.execute("UPDATE refs SET head=?,generation=generation+1 WHERE name=? AND head=? AND generation=?",params![head,name,expected.head,expected.generation])?;
+        let changed = self.db.execute(
+            "UPDATE refs SET head=?, generation=generation+1
+             WHERE name=? AND head=? AND generation=?",
+            params![head, name, expected.head, expected.generation],
+        )?;
         ensure!(changed == 1, "stale tip: {name}");
         self.tip(name)
     }

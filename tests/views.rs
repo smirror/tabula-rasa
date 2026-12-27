@@ -65,7 +65,14 @@ fn a03_parallel_records_and_a11_fixed_inputs() -> Result<()> {
     assert_eq!(repo.read(&a.head, "y")?.data, b"y");
     assert_eq!(repo.read(&b.head, "x")?.data, b"x");
     let first = repo.propose("feature", &a.head)?;
-    let proof=repo.verify(&first,&["x".into(),"y".into(),"dep".into()],&shell("test \"$(cat x y dep)\" = x4ydep; test ! -e unrelated; echo ok > \"$TABULA_OUT/result\""))?;
+    let check_inputs = shell(
+        r#"test "$(cat x y dep)" = x4ydep; test ! -e unrelated; echo ok > "$TABULA_OUT/result""#,
+    );
+    let proof = repo.verify(
+        &first,
+        &["x".into(), "y".into(), "dep".into()],
+        &check_inputs,
+    )?;
     let check = repo.verification(&proof)?;
     assert_eq!(check.snapshot, repo.commit(&a.head)?.snapshot);
     assert_eq!(check.inputs.len(), 3);
