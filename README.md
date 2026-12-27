@@ -6,7 +6,7 @@
 - `cargo test`：選択記録、失敗時の全体状態、部分取得を含むテスト
 - `cargo run --release --example baseline`：全件 map を複製する参照モデルの時間（永続化・I/O なし）
 
-Rust stable、Unix 用。実験用のデータだけで試してください。
+Rust stable、Unix 用。実験用のデータだけで試してください。P4 では履歴の依存情報を必須にしたため、DB と bundle は v2 です。旧 PoC 形式は変換・上書きせず拒否します。新しい場所で `init` してください。
 
 ## P1：明示確認とローカル記録
 
@@ -32,7 +32,7 @@ printf 'later\n' > w/b
 
 `branch a ID` / `branch b ID` で同じ基点から開始する。`view a dir-a x` と `view b dir-b x` は存在しないディレクトリに x だけを別々に展開する。出力の `pinned` は作成時点の版。その他の内容はストアを共有し、固定 ID の `restore` で明示的に追加する。単独作業は既存ディレクトリでもよいが、同じビューを同時に編集・更新しない。作業ディレクトリと task の対応は呼び出し側で管理し、取り込み後は新しいビューを作る。参照専用の透明なマウントではない。
 
-1. `branch feature BASE_ID` → `propose feature A_ID` → `candidate CANDIDATE_ID`。先端はまだ動かない。共通祖先が一意なら fast-forward またはファイル単位の三者統合。複数の最良祖先や同一ファイルの競合は自動解決しない。統合時は履歴と必要な索引を列挙する。
+1. `branch feature BASE_ID` → `propose feature A_ID` → `candidate CANDIDATE_ID`。先端はまだ動かない。共通祖先が一意なら fast-forward またはファイル単位の三者統合。複数の最良祖先や同一ファイルの競合は自動解決しない。rename は両側で明示した元・先と最終内容が一致するか、他方が両端を変更していない場合だけ自動統合する。移動と削除、異なる移動先、履歴の不足では候補を作らない。統合時は履歴と必要な索引を列挙する。
 2. `verify CANDIDATE_ID x dep -- /bin/sh -ec 'test -s x && test -s dep'` で指定した通常ファイルだけの一時入力から検査する。`--absent x` は索引上の不在を要求し、未取得を不在とみなさない。最後のファイルを削除した空の版だけは `verify CANDIDATE_ID -- /bin/sh -ec 'test ! -e x'` のようにパスなしでも検証できる。出力先は `$TABULA_OUT`。`proof PROOF_ID` で Snapshot・指定パス・不在指定・コマンドを確認する。信頼するコマンド専用。シェルの sandbox ではなく、外部ライブラリや時刻の固定は利用者の責務。引数は保存されるので秘密を渡さない。
 3. `adopt PROOF_ID REQUEST` で検証した対象の期待旧版・世代が一致するときだけ採用。B の統合、main への反映も `propose` から繰り返す。作業ファイルは書き換えない。
 
@@ -43,10 +43,12 @@ printf 'later\n' > w/b
 `tip work` の `head` と `generation` を指定して `rewrite work HEAD GENERATION REQUEST` の後に次の操作を付ける。対象は親が一つの作業先端に限定する。過去の版なら `branch` で別案を作る。操作 ID はストア内で再利用しない。
 
 - `amend MESSAGE` はメッセージ修正。`--draft CHILD_ID` で、元の版から別作業に記録した直接の子の内容も反映する。
-- `split x y` は先に x,y の変更を記録し、残りを後段にする。`squash MESSAGE` は直前の直線的な2件をまとめる。空の分割・merge をまたぐ編集は拒否する。rename の両端は同じ側に含める。連鎖した rename もまとめて扱う。対応情報を持たない旧 PoC 版は安全のため split できない。
+- `split x y` は先に x,y の変更を記録し、残りを後段にする。`squash MESSAGE` は直前の直線的な2件をまとめる。空の分割・merge をまたぐ編集は拒否する。rename の両端は同じ側に含める。連鎖した rename もまとめて扱う。対応情報が不明なら安全のため split できない。
 - `undo ORIGINAL_REQUEST` は直前のローカルな履歴編集を取り消す。`successors OLD_ID` は操作ごとに旧版と後継列を返す。同じ版を並行 amend した場合は両案が残る。後続の自動移植はしない。
 
 別々に `init` した A、B の DB 間で、A 側 `send HEAD new.bundle` → B 側 `receive new.bundle REQUEST`。内容・索引・親履歴・後継の旧版を含む完全な履歴を渡す。出力は新規ファイル限定。要求の識別範囲は受信 DB と送信ストア ID、同じ要求 ID に異なる内容は拒否。受信した ID から `branch` または `propose` を実行するまで先端は変わらない。指定した版の生成操作だけをたどり、過去の版を再度指すだけの `undo` はローカル操作として転送しない。取り消した版を明示指定した場合や、その版が送る履歴の祖先なら転送対象になる。未完了の転送で残り得るのはハッシュ検証済みの不変データであり、公開や検証の結果は転送しない。`main` 採用時は親を含め全参照先を確認するため、大きい履歴では全件処理になる。
+
+履歴編集した版は、作成した操作と前身の版（内容修正では指定した draft も）を完全履歴に含める。`fetch-index` / `fetch-paths` は履歴編集の関係を取得しない。全ファイルが読めても、関係が不足したまま `send` や `main` 採用はできない。元のストアから対象版ごとに `send` → `receive` で補う。並行した別案はそれぞれ明示的に送る。split の前半だけから後半を暗黙に公開しないため、完全転送・公開には分割の最終版を含む履歴を指定する。
 
 信頼する相手とのオフライン交換用。認証・ネットワーク・GC は提供しない。機密情報を含む履歴を渡さないこと。1オブジェクトと転送ヘッダ各16 MiB、転送内容2 GiB、200万オブジェクトが上限。大規模な部分取得には `fetch-index` / `fetch-body` を使う。
 
