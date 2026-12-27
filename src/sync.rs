@@ -3,7 +3,7 @@
 use crate::{
     history::REWRITE,
     store::{digest, BLOB, COMMIT, MAX_BYTES, NODE},
-    Commit, Id, Repo, Rewrite, Tip,
+    Commit, Edit, Id, Repo, Rewrite, Tip,
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -32,9 +32,17 @@ impl Repo {
         head: &str,
         events: &[(Id, Rewrite)],
     ) -> Result<BTreeMap<Id, (String, usize)>> {
-        let mut by_result: HashMap<&str, Vec<&str>> = HashMap::new();
+        // An undo re-points a local ref to an existing commit. It did not
+        // author that commit and must not expose the discarded branch.
+        let mut creators = HashMap::new();
         for (id, event) in events {
-            by_result.entry(&event.result.head).or_default().push(id);
+            if !matches!(event.edit, Edit::Undo { .. }) {
+                let key = (&event.result.head, &event.actor, &event.request);
+                ensure!(
+                    creators.insert(key, id).is_none(),
+                    "ambiguous rewrite origin"
+                );
+            }
         }
         let mut pending = vec![(COMMIT, head.to_owned())];
         let mut found = BTreeMap::<Id, (String, usize)>::new();
@@ -50,8 +58,8 @@ impl Repo {
                     ensure!(c.parents.len() <= 2, "unsupported parents");
                     pending.push((NODE, c.snapshot));
                     pending.extend(c.parents.into_iter().map(|p| (COMMIT, p)));
-                    if let Some(ids) = by_result.get(id.as_str()) {
-                        pending.extend(ids.iter().map(|rid| (REWRITE, (*rid).to_owned())));
+                    if let Some(rewrite) = creators.get(&(&id, &c.author, &c.operation)) {
+                        pending.push((REWRITE, (*rewrite).clone()));
                     }
                 }
                 NODE => {
@@ -155,6 +163,10 @@ impl Repo {
             ensure!(digest(kind, &body) == id, "corrupt frame");
             if kind == REWRITE {
                 let event: Rewrite = serde_json::from_slice(&body)?;
+                ensure!(
+                    !matches!(event.edit, Edit::Undo { .. }),
+                    "undo is local only"
+                );
                 ensure!(serde_json::to_vec(&event)? == body, "noncanonical event");
                 relations.push((id, event));
             } else {

@@ -19,6 +19,10 @@ pub struct Commit {
     pub author: String,
     pub message: String,
     pub operation: String,
+    /// Rename edges are part of the immutable commit, not inferred from equal
+    /// bytes. None denotes a legacy commit without provenance, or a non-linear tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renames: Option<Vec<(String, String)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +81,7 @@ impl Repo {
                 parents: vec![],
                 author: "tabula".into(),
                 operation: "init".into(),
+                renames: None,
                 message: "empty".into(),
             },
         )?;

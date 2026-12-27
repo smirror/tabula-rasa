@@ -23,6 +23,8 @@ pub struct Verification {
     pub candidate: Id,
     pub snapshot: Id,
     pub inputs: Vec<String>,
+    #[serde(default)]
+    pub absent: Vec<String>,
     pub command: Vec<String>,
 }
 
@@ -91,6 +93,7 @@ impl Repo {
                     author: self.actor.clone(),
                     message: format!("merge into {target}"),
                     operation: "merge".into(),
+                    renames: None,
                 },
             )?;
             tx.commit()?;
@@ -116,9 +119,33 @@ impl Repo {
     /// Run a trusted local command, never commands received through synchronization.
     /// This isolates inputs, not processes. Only input files named here are supplied.
     pub fn verify(&self, id: &str, paths: &[String], command: &[String]) -> Result<Id> {
+        self.verify_inputs(id, paths, &[], command)
+    }
+    /// Missing local objects do not prove absence. Zero declared inputs are
+    /// allowed only for the empty tree; never validate a nonempty tree that way.
+    pub fn verify_inputs(
+        &self,
+        id: &str,
+        paths: &[String],
+        absent: &[String],
+        command: &[String],
+    ) -> Result<Id> {
         let candidate = self.candidate(id)?;
         let program = command.first().context("missing command")?;
-        ensure!(!paths.is_empty(), "explicit inputs required");
+        let snapshot = self.commit(&candidate.head)?.snapshot;
+        if paths.is_empty() && absent.is_empty() {
+            let root = self.node(&snapshot)?;
+            ensure!(
+                root.file.is_none() && root.children.is_empty(),
+                "explicit inputs required for nonempty tree"
+            );
+        }
+        for path in absent {
+            ensure!(
+                self.lookup(&snapshot, path)?.is_none(),
+                "expected absent: {path}"
+            );
+        }
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("in");
         let out = dir.path().join("out");
@@ -147,13 +174,22 @@ impl Repo {
                 "verification changed {p}"
             );
         }
-        let snapshot = self.commit(&candidate.head)?.snapshot;
+        if paths.is_empty() && absent.is_empty() {
+            ensure!(
+                std::fs::read_dir(&root)?.next().is_none(),
+                "verification changed empty tree"
+            );
+        }
+        for p in absent {
+            work::check_absent(&root, p)?;
+        }
         self.put_json(
             VERIFIED,
             &Verification {
                 candidate: id.into(),
                 snapshot,
                 inputs: paths.to_vec(),
+                absent: absent.to_vec(),
                 command: command.to_vec(),
             },
         )

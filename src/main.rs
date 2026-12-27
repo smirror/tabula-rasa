@@ -52,10 +52,11 @@ enum Cmd {
     Candidate {
         id: String,
     },
-    /// Run a trusted local check: verify ID PATH... -- PROGRAM ARGS...
+    /// Verify files or --absent PATH. Omit all paths only for an empty snapshot.
     Verify {
         id: String,
-        #[arg(required = true)]
+        #[arg(long)]
+        absent: Vec<String>,
         paths: Vec<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -190,7 +191,12 @@ fn main() -> Result<()> {
         }
         Cmd::Propose { target, source } => print(repo.propose(&target, &source)?),
         Cmd::Candidate { id } => print(repo.candidate(&id)?),
-        Cmd::Verify { id, paths, command } => print(repo.verify(&id, &paths, &command)?),
+        Cmd::Verify {
+            id,
+            paths,
+            absent,
+            command,
+        } => print(repo.verify_inputs(&id, &paths, &absent, &command)?),
         Cmd::Proof { id } => print(repo.verification(&id)?),
         Cmd::Adopt { proof, request } => print(repo.adopt(&proof, &request)?),
         Cmd::FetchPaths { source, id, paths } => {

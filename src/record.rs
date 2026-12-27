@@ -111,6 +111,7 @@ impl Repo {
         }
         let root = self.commit(&plan.expected.head)?.snapshot;
         let mut patch = Patch::new();
+        let mut renames = vec![];
         let mut contents = Vec::new();
         // Neither reading the editor's files nor checking namespace proofs holds the writer lock.
         for c in plan.select(only)? {
@@ -142,6 +143,7 @@ impl Repo {
                     ensure!(old(q)?.is_none(), "occupied destination");
                     patch.insert(p.clone(), None);
                     patch.insert(q.clone(), Some(file));
+                    renames.push((p.clone(), q.clone()));
                 }
             }
         }
@@ -162,6 +164,7 @@ impl Repo {
                 author: self.actor.clone(),
                 message: message.into(),
                 operation: request.into(),
+                renames: Some(renames),
             },
         )?;
         #[cfg(test)]
