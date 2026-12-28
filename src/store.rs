@@ -122,12 +122,16 @@ impl Repo {
         std::fs::File::create_new(path)?;
         let db = Self::connect(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        // New v2 stores append payloads in insertion order. Only a narrow
+        // address index is scattered by the hashes, instead of entire nodes.
+        // Keep existing databases untouched, including their page geometry.
         db.execute_batch("BEGIN IMMEDIATE;
           CREATE TABLE identity(actor TEXT PRIMARY KEY);
           INSERT INTO identity VALUES(lower(hex(randomblob(16))));
-          CREATE TABLE objects(id TEXT PRIMARY KEY, kind TEXT NOT NULL, data BLOB NOT NULL) WITHOUT ROWID;
+          CREATE TABLE objects(id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, data BLOB NOT NULL);
+          CREATE INDEX by_kind ON objects(id) WHERE kind='rewrite';
           CREATE TABLE refs(name TEXT PRIMARY KEY, head TEXT NOT NULL, generation INTEGER NOT NULL);
-          CREATE TABLE operations(actor TEXT, request TEXT, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor,request));
+          CREATE TABLE operations(actor TEXT, request TEXT, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor,request)) WITHOUT ROWID;
           PRAGMA user_version=2;")?;
         let repo = Self::load(db)?;
         let snapshot = repo.put_json(NODE, &crate::tree::Node::default())?;

@@ -156,8 +156,9 @@ impl Repo {
     pub(crate) fn relations(&self) -> Result<Vec<(Id, Rewrite)>> {
         let mut q = self
             .db
-            .prepare("SELECT id FROM objects WHERE kind=? ORDER BY id")?;
-        let ids = q.query_map([REWRITE], |row| row.get::<_, Id>(0))?;
+            // The literal predicate also selects the partial index on new stores.
+            .prepare("SELECT id FROM objects WHERE kind='rewrite' ORDER BY id")?;
+        let ids = q.query_map([], |row| row.get::<_, Id>(0))?;
         let mut out = vec![];
         for id in ids {
             let id = id?;
