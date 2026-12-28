@@ -212,6 +212,27 @@ impl Repo {
         }
         Ok(found)
     }
+    /// Explicit local full-history restore, never a fallback for sparse work.
+    /// Copy only the selected closure into a *new* store. Unlike a bundle no
+    /// single serialized inventory crosses a transport boundary. Keep object,
+    /// count and total payload limits, and never copy authority or proofs.
+    pub fn archive_local(&self, head: &str, path: impl AsRef<std::path::Path>) -> Result<usize> {
+        let epoch = self.epoch()?;
+        let required = self.closure(head, &self.relations()?, None)?;
+        let total: u64 = required.values().map(|(_, len)| *len as u64).sum();
+        ensure!(total <= MAX_TRANSFER, "archive too large");
+        let fresh = Repo::init(path)?;
+        let tx = fresh.write()?;
+        for (id, (kind, _)) in &required {
+            let body = self.get(kind, id)?;
+            ensure!(fresh.put(kind, &body)? == *id, "invalid archive object");
+        }
+        fresh.audit_full(head)?;
+        self.check_epoch(epoch)?;
+        tx.commit()?;
+        Ok(required.len())
+    }
+
     /// Re-read every reachable object, bypassing all local certificates.
     pub fn audit_full(&self, head: &str) -> Result<()> {
         let epoch = self.epoch()?;

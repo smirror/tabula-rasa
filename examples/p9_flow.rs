@@ -303,6 +303,40 @@ fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool
         ensure!(hub.commit(id)? == *commit, "changed commit");
     }
     output["checked"] = json!(true);
+    if std::env::var_os("P9_ARCHIVE_LOCAL").is_some() {
+        // Separate, explicitly requested experiment. Never retry a failed
+        // bundle automatically. No terminal database can be consulted here.
+        ensure!(mode == "p9", "local archive is not a P8 operation");
+        for terminal in ["a", "b"] {
+            std::fs::remove_file(root.join(terminal))?;
+        }
+        let path = root.join("archive");
+        hub.take_stats();
+        let start = Instant::now();
+        let objects = hub.archive_local(&tip.head, &path)?;
+        output["archive"] = json!({"us":start.elapsed().as_micros(),"objects":objects,"hub":hub.take_stats(),"bytes":size(&path)});
+        drop(hub);
+        let fresh = Repo::open(path)?;
+        ensure!(
+            fresh.tip("main")?.generation == 0,
+            "archive published a ref"
+        );
+        fresh.audit_full(&tip.head)?;
+        check_files(&fresh, &tip.head, &expected)?;
+        for (id, commit) in originals {
+            ensure!(fresh.commit(&id)? == commit, "changed restored commit");
+        }
+        // Reconstruct the original seed without consulting the hub.
+        expected.extend(files(&[
+            ("docs/a.md", "![photo](photo)"),
+            ("docs/b.md", "note"),
+            ("peer", "initial"),
+            ("old", "history-0"),
+        ]));
+        check_files(&fresh, &old.head, &expected)?;
+        output["restored"] = json!(true);
+        return Ok(output);
+    }
     let fresh = Repo::init(root.join("fresh"))?;
     let restore = section(&hub, &fresh, &mut output, "restore", || {
         let mut bundle = vec![];

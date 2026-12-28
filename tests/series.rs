@@ -211,6 +211,18 @@ fn resumed_amend_and_split_restore_the_draft_and_both_outputs() -> Result<()> {
     for id in [&old.head, &draft.head, &amended.head, &first, &head.head] {
         assert_eq!(fresh.commit(id)?, a.commit(id)?);
     }
+    let archive = tmp.path().join("archive");
+    assert!(hub.archive_local(&head.head, &archive)? > 0);
+    assert!(hub.archive_local(&head.head, &archive).is_err());
+    let restored = Repo::open(&archive)?;
+    assert_eq!(restored.tip("main")?.generation, 0);
+    for id in [&old.head, &amended.head] {
+        assert_eq!(
+            serde_json::to_value(restored.successors(id)?)?,
+            serde_json::to_value(fresh.successors(id)?)?
+        );
+    }
+    restored.audit_full(&head.head)?;
     let amendments = fresh.successors(&old.head)?;
     let splits = fresh.successors(&amended.head)?;
     assert_eq!((amendments.len(), splits.len()), (1, 1));
