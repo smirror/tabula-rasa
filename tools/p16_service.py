@@ -191,12 +191,14 @@ class Lab(PeerLab):
 
     def cli(self, who, *args, fail=False, timeout=30, remote=None):
         operation = remote or args[0]
+        observe = getattr(self, "observe_frames", None)
+        env = self.env if observe is None else {**self.env, "TABULA_TRIAL_FRAMES": "1"}
         start = time.monotonic_ns()
         try:
             p = subprocess.run(
                 [self.binary, "--db", "repo", *args],
                 cwd=self.root / who,
-                env=self.env,
+                env=env,
                 check=False,  # expected failures are checked below
                 capture_output=True,
                 timeout=timeout,
@@ -220,6 +222,8 @@ class Lab(PeerLab):
                 metrics[key] = result[key]
             result = result["result"]
         self.record(who, operation, start, **metrics)
+        if observe is not None:
+            observe(who, args, remote, result, metrics, p.stderr)
         return result
 
     def rpc(self, who, *args, port=None, **options):

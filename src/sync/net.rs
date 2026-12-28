@@ -194,8 +194,23 @@ fn authenticate(state: &rustls::CommonState, pin: &CertificateDer<'_>) -> Result
     Ok(())
 }
 
+// Synthetic trials compare the complete application frame stream, including
+// duplicates, before parsing or inserting any object. Never print payloads.
+#[cfg(feature = "hub-trials")]
+fn trial_frame(direction: &str, b: &[u8]) {
+    if std::env::var_os("TABULA_TRIAL_FRAMES").is_some() {
+        eprintln!(
+            "trial-frame {direction} {} {}",
+            b.len(),
+            digest("trial-frame", b)
+        );
+    }
+}
+
 fn send(io: &mut impl Write, b: &[u8]) -> Result<()> {
     ensure!(b.len() <= MAX_BYTES, "oversize message");
+    #[cfg(feature = "hub-trials")]
+    trial_frame("send", b);
     io.write_all(&(b.len() as u32).to_be_bytes())?;
     io.write_all(b)?;
     io.flush()?;
@@ -208,6 +223,8 @@ fn recv(io: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
     ensure!(n <= limit, "oversize message");
     let mut b = vec![0; n];
     io.read_exact(&mut b)?;
+    #[cfg(feature = "hub-trials")]
+    trial_frame("recv", &b);
     Ok(b)
 }
 fn put(io: &mut impl Write, msg: &impl Serialize) -> Result<()> {

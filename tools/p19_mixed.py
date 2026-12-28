@@ -131,7 +131,7 @@ def wave(lab, peers, base, number, hot, expected):
             "start": clock(),
             "answers": 0,
             "presentations": 0,
-            "rechecks": 0,
+            "checks": 0,
             "edits": 1,
         }
         lab.rpc(who, "fetch", base, path)
@@ -177,7 +177,7 @@ def wave(lab, peers, base, number, hot, expected):
     for r in inputs:
         r.update(first_formed=formed, first_checked=checked, first_result=published)
     for r in taken:
-        r.update(adopted=published, checks=1)
+        r.update(adopted=published, proof=proof, verification_window=[formed, checked])
         expected[r["path"]] = r["body"].encode()
 
     def confirm(r):
@@ -187,6 +187,7 @@ def wave(lab, peers, base, number, hot, expected):
         if r in taken:
             assert st["adopted"] == tip
             r["confirmed"] = r["first_confirmed"]
+            r["published_head"] = tip["head"]
         else:
             assert st["adopted"] is None
 
@@ -228,17 +229,21 @@ def finish(lab, pending, expected, tip, fast):
         assert lab.hub(who, "answer", job, c["id"], reply)["accepted"]
         r["answered"] = clock()
         if fast:
-            new = lab.hub("op", "settle", r["key"], f"answer-{i}")["adopted"]
+            settlement = lab.hub("op", "settle", r["key"], f"answer-{i}")
+            assert not settlement["replay"]
+            new, proof = settlement["adopted"], settlement["proof"]
         else:
             b = lab.hub("op", "select", r["key"])
             assert b["included"] == b["reused"] == [r["key"]]
             proof = lab.hub("op", "check", b["candidate"])["proof"]
             new = lab.hub("op", "publish", proof, f"answer-{i}")
-        r.update(adopted=clock(), answers=1, presentations=1, checks=1)
+        r.update(adopted=clock(), answers=1, presentations=1, proof=proof)
+        r["verification_window"] = [r["answered"], r["adopted"]]
         assert new["generation"] == tip["generation"] + 1
         st = lab.hub(who, "status", job)
         r["confirmed"] = clock()
         assert st["adopted"] == new and st["submission"]["source"] == r["source"]
+        r["published_head"] = new["head"]
         expected["shared"] = merged
         tip = new
         order.append(who)
@@ -358,6 +363,36 @@ def drive(lab, width, cycles, fast, deadline):
     calls = lab.calls[:]
     lab.stop()
     meters = lab.server_stats[:]
+    # Join actual attempts (including superseded or failed checks) to all
+    # included receipts. A deferred conflict is not in the first candidate.
+    by_key = {r["key"]: r for r in entries}
+    links = {}
+    groups = {}
+    with closing(sqlite3.connect(f"file:{lab.root}/hub/repo?mode=ro", uri=True)) as db:
+        for ident, raw, count in db.execute(
+            "SELECT id,data,attempt FROM check_attempts JOIN objects ON candidate=id WHERE kind='candidate'"
+        ):
+            candidate = json.loads(raw)
+            for sub in candidate.get("submissions", []):
+                r = by_key[sub["request"]]
+                assert r["source"] == sub["source"]
+                r["checks"] += count
+                links[ident, sub["request"]] = candidate["head"]
+        for r in entries:
+            r["rechecks"] = max(0, r["checks"] - 1)
+            assert r["checks"] == int("adopted" in r)
+            if "proof" in r:
+                (raw,) = db.execute(
+                    "SELECT data FROM objects WHERE kind='verified' AND id=?",
+                    [r.pop("proof")],
+                ).fetchone()
+                check = json.loads(raw)
+                assert check["attempt"] == 1 and links[
+                    check["candidate"], r["key"]
+                ] == r.pop("published_head")
+                r["candidate_group"] = groups.setdefault(
+                    check["candidate"], len(groups) + 1
+                )
     lab.start()
     assert lab.hub("op", "tip") == tip
     assert lab.rpc("op2", "pull", tip["head"], "full")["complete"]
