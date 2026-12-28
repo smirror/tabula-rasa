@@ -14,7 +14,10 @@ use std::{
 
 // Older clients cannot enforce mandatory history dependencies.
 const MAGIC: &[u8; 8] = b"TABULA02";
-const MAX_OBJECTS: usize = 2_000_000;
+pub(crate) const MAX_OBJECTS: usize = 2_000_000;
+#[cfg(test)]
+#[path = "sync_limits.rs"]
+mod limits;
 const MAX_TRANSFER: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -156,7 +159,7 @@ impl Repo {
                 _ => anyhow::bail!("unknown type"),
             }
             found.insert(id, (kind.to_owned(), body.len()));
-            ensure!(found.len() <= MAX_OBJECTS, "too many objects");
+            ensure!(found.len() <= self.closure_limit, "too many objects");
         }
         ensure!(
             required.iter().all(|rid| found.contains_key(rid)),
@@ -173,7 +176,23 @@ impl Repo {
     pub(crate) fn require_complete(&self, head: &str) -> Result<i64> {
         let epoch = self.epoch()?;
         let events = self.relations()?;
+        // A certificate proves the subtree is intact, not how many distinct
+        // objects it shares with other branches. If the store as a whole can
+        // exceed the cap, count the exact reachable union without pruning.
+        if !self.within_closure_bound()? {
+            self.closure(head, &events, None)?;
+            self.check_epoch(epoch)?;
+            return Ok(epoch);
+        }
         let verified = self.closure(head, &events, Some(epoch))?;
+        // Inserts do not change the integrity epoch. A concurrent fetch may
+        // have supplied missing dependencies while we were walking.
+        if !self.within_closure_bound()? {
+            drop(verified);
+            self.closure(head, &events, None)?;
+            self.check_epoch(epoch)?;
+            return Ok(epoch);
+        }
         self.certify(
             epoch,
             verified.iter().filter_map(|(id, (kind, _))| {
@@ -227,7 +246,10 @@ impl Repo {
             header.actor.len() == 32 && header.actor.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid actor"
         );
-        ensure!(header.objects.len() <= MAX_OBJECTS, "too many objects");
+        ensure!(
+            header.objects.len() <= self.closure_limit,
+            "too many objects"
+        );
         let sender = format!("receive:{}", header.actor);
         let payload = digest("receive", &serde_json::to_vec(&header)?);
         self.replay(&sender, request, &payload)?;
