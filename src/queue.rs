@@ -1,5 +1,8 @@
 //! Target-local inbox. Accepting an immutable source is not advancing a ref.
-use crate::{Candidate, Id, Repo, Tip};
+use crate::{
+    Candidate, Conflict, Id, Repo, Tip,
+    resolve::{Combination, Review, Ticket},
+};
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -26,6 +29,10 @@ pub struct Batch {
     pub included: Vec<String>,
     pub waiting: BTreeMap<String, Vec<String>>,
     pub conflicts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub details: BTreeMap<String, Conflict>,
+    #[serde(default)]
+    pub reused: Vec<String>,
     pub deferred: Vec<String>,
 }
 
@@ -159,27 +166,44 @@ impl Repo {
                     report.deferred.push(item.request);
                     continue;
                 }
-                match self.combine(target, &head, &item.source) {
-                    Ok((b, next)) => {
-                        base = b;
-                        head = next;
-                        report.included.push(item.request.clone());
-                        chosen.push(item);
+                let (b, next) = match self.combine(target, &head, &item.source, false)? {
+                    Combination::Ready(b, next) => (b, next),
+                    Combination::Ambiguous => {
+                        report
+                            .conflicts
+                            .insert(item.request, "ambiguous or missing merge base".into());
+                        continue;
                     }
-                    Err(err)
-                        if [
-                            "conflict:",
-                            "rename conflict:",
-                            "file/directory conflict",
-                            "ambiguous or missing merge base",
-                        ]
-                        .iter()
-                        .any(|s| err.to_string().starts_with(s)) =>
-                    {
-                        report.conflicts.insert(item.request, format!("{err:#}"));
+                    Combination::Blocked(plan, automatic) => {
+                        let b = plan.base.clone();
+                        let reason = plan.reason(&head, &item.source);
+                        match self.review(
+                            Ticket {
+                                target: target.into(),
+                                expected: expected.clone(),
+                                left: head.clone(),
+                                prefix: chosen.clone(),
+                                item: item.clone(),
+                                plan,
+                            },
+                            &automatic,
+                        )? {
+                            Review::Reused(next) => {
+                                report.reused.push(item.request.clone());
+                                (b, next)
+                            }
+                            Review::Pending(conflict) => {
+                                report.details.insert(item.request.clone(), conflict);
+                                report.conflicts.insert(item.request, reason);
+                                continue;
+                            }
+                        }
                     }
-                    Err(err) => return Err(err),
-                }
+                };
+                base = b;
+                head = next;
+                report.included.push(item.request.clone());
+                chosen.push(item);
             }
             if chosen.len() == count {
                 break;

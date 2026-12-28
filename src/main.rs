@@ -1,3 +1,5 @@
+mod resolve_cli;
+
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -15,6 +17,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(flatten)]
+    Resolution(resolve_cli::ResolutionCmd),
     Init,
     /// Edit an expected task tip; both HEAD and GENERATION come from tip.
     Rewrite {
@@ -53,6 +57,11 @@ enum Cmd {
     /// Bypass completeness certificates and verify all dependencies.
     Audit {
         id: String,
+    },
+    /// Explicitly restore a full history into a NEW local DB, without publishing refs.
+    ArchiveLocal {
+        id: String,
+        destination: PathBuf,
     },
     /// Send one immutable history to a new offline bundle.
     Send {
@@ -159,6 +168,21 @@ enum Cmd {
         rename: Vec<String>,
         paths: Vec<String>,
     },
+    /// Immediately record explicit paths at HEAD and GENERATION from tip.
+    /// Retry with the original arguments and unchanged files.
+    RecordFast {
+        task: String,
+        head: String,
+        generation: i64,
+        root: PathBuf,
+        request: String,
+        message: String,
+        #[arg(long)]
+        delete: Vec<String>,
+        #[arg(long, value_name = "OLD:NEW")]
+        rename: Vec<String>,
+        paths: Vec<String>,
+    },
     /// Commit all confirmed changes or just the listed paths.
     Record {
         plan: PathBuf,
@@ -199,6 +223,28 @@ fn print(value: impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string(&value)?);
     Ok(())
 }
+fn read_edits(
+    root: &std::path::Path,
+    paths: Vec<String>,
+    delete: Vec<String>,
+    rename: Vec<String>,
+) -> Result<Vec<Change<Vec<u8>>>> {
+    let mut edits = vec![];
+    for p in paths {
+        let f = work::read(root, &p)?;
+        edits.push(Change::Put(p, f));
+    }
+    for p in delete {
+        edits.push(Change::Delete(p));
+    }
+    for pair in rename {
+        let (a, b) = pair
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("expected OLD:NEW"))?;
+        edits.push(Change::Rename(a.into(), b.into()));
+    }
+    Ok(edits)
+}
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if matches!(cli.cmd, Cmd::Init) {
@@ -207,6 +253,7 @@ fn main() -> Result<()> {
     let repo = Repo::open(cli.db)?;
     match cli.cmd {
         Cmd::Init => unreachable!(),
+        Cmd::Resolution(cmd) => cmd.run(&repo),
         Cmd::Rewrite {
             task,
             head,
@@ -263,6 +310,7 @@ fn main() -> Result<()> {
             snapshot.expand(&repo, &root, &paths)
         }
         Cmd::Audit { id } => repo.audit_full(&id),
+        Cmd::ArchiveLocal { id, destination } => print(repo.archive_local(&id, destination)?),
         Cmd::Send { id, bundle } => {
             let parent = bundle
                 .parent()
@@ -331,23 +379,31 @@ fn main() -> Result<()> {
                 at.is_none_or(|g| g == expected.generation),
                 "stale view generation"
             );
-            let mut edits = vec![];
-            for p in paths {
-                let f = work::read(&root, &p)?;
-                edits.push(Change::Put(p, f));
-            }
-            for p in delete {
-                edits.push(Change::Delete(p));
-            }
-            for pair in rename {
-                let (a, b) = pair
-                    .split_once(':')
-                    .ok_or_else(|| anyhow::anyhow!("expected OLD:NEW"))?;
-                edits.push(Change::Rename(a.into(), b.into()));
-            }
+            let edits = read_edits(&root, paths, delete, rename)?;
             let plan = repo.confirm(&task, edits)?;
             ensure!(plan.expected == expected, "tip changed during confirmation");
             print(plan)
+        }
+        Cmd::RecordFast {
+            task,
+            head,
+            generation,
+            root,
+            request,
+            message,
+            delete,
+            rename,
+            paths,
+        } => {
+            let edits = read_edits(&root, paths, delete, rename)?;
+            print(repo.record_fast(
+                &task,
+                &Tip { head, generation },
+                edits,
+                &request,
+                &message,
+                |p| work::read(&root, p),
+            )?)
         }
         Cmd::Record {
             plan,

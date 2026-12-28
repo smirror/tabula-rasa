@@ -1,8 +1,7 @@
 use crate::{
-    Commit, Id, Repo, Tip, View,
+    Commit, Edit, Id, Repo, Tip, View,
     history::Producers,
-    store::COMMIT,
-    tree::{Index, Patch},
+    resolve::{Combination, MergeBase, Moves},
     work,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -40,39 +39,6 @@ pub struct Verification {
 pub struct PhaseStats {
     pub stats: crate::Stats,
     pub us: u128,
-}
-
-type Moves = BTreeSet<(String, String)>;
-
-// A deletion of x in both snapshots does not prove agreement: one side
-// might have moved x. Compare explicit edges before merging path values.
-fn check_moves(
-    moves: &Moves,
-    peers: &Moves,
-    base: &Index,
-    ours: &Index,
-    theirs: &Index,
-) -> Result<()> {
-    let touched: BTreeSet<_> = peers.iter().flat_map(|(from, to)| [from, to]).collect();
-    for edge in moves {
-        let (from, to) = edge;
-        let same = peers.contains(edge);
-        for path in [from, to] {
-            let intersects = touched.contains(path);
-            if same {
-                ensure!(
-                    ours.get(path) == theirs.get(path),
-                    "conflict after rename {from} -> {to}: {path}"
-                );
-            } else {
-                ensure!(
-                    !intersects && base.get(path) == theirs.get(path),
-                    "conflict with rename {from} -> {to}: {path}"
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 /// A bounded, connection-local read cache, never a completeness proof.
@@ -152,7 +118,7 @@ impl Repo {
         }
         Ok(moves)
     }
-    fn merge_base(&self, left: &str, right: &str) -> Result<(Id, Moves, Moves)> {
+    fn merge_base(&self, left: &str, right: &str) -> Result<Option<MergeBase>> {
         let events = self.relations()?;
         let producers = Producers::new(&events)?;
         let a = self.ancestors(left, Some(&producers))?;
@@ -165,9 +131,25 @@ impl Repo {
                 }
             }
         }
-        ensure!(common.len() == 1, "ambiguous or missing merge base");
+        if common.len() != 1 {
+            return Ok(None);
+        }
         let base = common.pop_first().unwrap().clone();
-        Ok((base, self.moves_since(&a, &b)?, self.moves_since(&b, &a)?))
+        // Two independent replacements of the same old version can have
+        // identical physical parents. Use only events on these two histories.
+        let mut amended = [false; 2];
+        for (_, event) in events {
+            if matches!(event.edit, Edit::Amend { .. }) && event.expected.head == base {
+                amended[0] |= a.contains_key(&event.result.head);
+                amended[1] |= b.contains_key(&event.result.head);
+            }
+        }
+        Ok(Some(MergeBase {
+            base,
+            left_moves: self.moves_since(&a, &b)?,
+            right_moves: self.moves_since(&b, &a)?,
+            parallel_amend: amended == [true; 2],
+        }))
     }
     /// Prepare an integration without moving either ref. Inputs are immutable IDs.
     pub fn propose(&self, target: &str, source: &str) -> Result<Id> {
@@ -179,7 +161,11 @@ impl Repo {
     }
     fn proposal(&self, target: &str, source: &str, full: bool) -> Result<Id> {
         let expected = self.tip(target)?;
-        let (base, head) = self.combine_mode(target, &expected.head, source, full)?;
+        let (base, head) = match self.combine(target, &expected.head, source, full)? {
+            Combination::Ready(base, head) => (base, head),
+            Combination::Blocked(plan, _) => bail!("{}", plan.reason(&expected.head, source)),
+            Combination::Ambiguous => bail!("ambiguous or missing merge base"),
+        };
         self.save_candidate(&Candidate {
             target: target.into(),
             expected,
@@ -192,16 +178,13 @@ impl Repo {
     pub(crate) fn save_candidate(&self, candidate: &Candidate) -> Result<Id> {
         self.put_json(CANDIDATE, candidate)
     }
-    pub(crate) fn combine(&self, target: &str, left_tip: &str, source: &str) -> Result<(Id, Id)> {
-        self.combine_mode(target, left_tip, source, false)
-    }
-    fn combine_mode(
+    pub(crate) fn combine(
         &self,
         target: &str,
         left_tip: &str,
         source: &str,
         full: bool,
-    ) -> Result<(Id, Id)> {
+    ) -> Result<Combination> {
         let epoch = self.epoch()?;
         {
             let mut cache = self.ancestry.borrow_mut();
@@ -212,59 +195,36 @@ impl Repo {
         }
         // Logical ancestry is not permission to discard a physical parent.
         // Only a real fast-forward needs no comparison of the two histories.
-        let (base, head) = if self.ancestors(source, None)?.contains_key(left_tip) {
-            (left_tip.into(), source.into())
+        let result = if self.ancestors(source, None)?.contains_key(left_tip) {
+            Combination::Ready(left_tip.into(), source.into())
         } else if self.ancestors(left_tip, None)?.contains_key(source) {
-            (source.into(), left_tip.into())
-        } else {
-            let (base, left_moves, right_moves) = self.merge_base(left_tip, source)?;
-            let [ancestor, left, right] = if full {
+            Combination::Ready(source.into(), left_tip.into())
+        } else if let Some(common) = self.merge_base(left_tip, source)? {
+            let indexes = if full {
                 [
-                    self.index(&base)?,
+                    self.index(&common.base)?,
                     self.index(left_tip)?,
                     self.index(source)?,
                 ]
             } else {
-                self.comparison_indexes([&base, left_tip, source], epoch)?
+                self.comparison_indexes([&common.base, left_tip, source], epoch)?
             };
-            let validate = || -> Result<()> {
-                check_moves(&left_moves, &right_moves, &ancestor, &left, &right)?;
-                check_moves(&right_moves, &left_moves, &ancestor, &right, &left)
-            };
-            validate().with_context(|| {
-                format!("rename conflict: base={base}, left={left_tip}, right={source}")
-            })?;
-            let mut patch = Patch::new();
-            for p in ancestor.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
-                let (a, l, r) = (ancestor.get(p), left.get(p), right.get(p));
-                if a == r || l == r {
-                    continue;
-                }
-                if a != l {
-                    bail!("conflict: {p}; base={base}, left={left_tip}, right={source}");
-                }
-                patch.insert(p.clone(), r.cloned());
+            let (mut plan, automatic) = self.compare(common, indexes)?;
+            if plan.paths.is_empty() {
+                let tx = self.write()?;
+                self.check_epoch(epoch)?;
+                plan.patch.extend(self.store_answer(&automatic)?);
+                let head = self.merge_commit(target, left_tip, source, &plan.patch)?;
+                tx.commit()?;
+                Combination::Ready(plan.base, head)
+            } else {
+                Combination::Blocked(Box::new(plan), automatic)
             }
-            let tx = self.write()?;
-            self.check_epoch(epoch)?;
-            let snapshot = self.patch(&self.commit(left_tip)?.snapshot, &patch)?;
-            let merged = self.put_json(
-                COMMIT,
-                &Commit {
-                    snapshot,
-                    parents: vec![left_tip.into(), source.into()],
-                    author: self.actor.clone(),
-                    message: format!("merge into {target}"),
-                    operation: "merge".into(),
-                    origin: crate::Origin::Ordinary,
-                    renames: None,
-                },
-            )?;
-            tx.commit()?;
-            (base, merged)
+        } else {
+            Combination::Ambiguous
         };
         self.check_epoch(epoch)?;
-        Ok((base, head))
+        Ok(result)
     }
     pub fn candidate(&self, id: &str) -> Result<Candidate> {
         Ok(serde_json::from_slice(&self.get(CANDIDATE, id)?)?)
@@ -323,7 +283,12 @@ impl Repo {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(std::io::stderr()))
             .status()?;
-        ensure!(result.success(), "verification failed: {result}");
+        if !result.success() {
+            if !candidate.submissions.is_empty() {
+                self.note_failure(id, paths, absent)?;
+            }
+            bail!("verification failed: {result}");
+        }
         for p in paths {
             ensure!(
                 work::read(&root, p)? == view.read(self, p)?,
