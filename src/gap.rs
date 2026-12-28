@@ -80,7 +80,14 @@ impl Need {
             ("identity" | "pull", "commit") => version.is_none() && path.is_none(),
             // Identity walks can cross a rename or a comparison parent. Its
             // actual ancestral path need not start with today's file name.
-            ("identity", "node" | "rewrite-intent") => version.is_some() && path.is_some(),
+            ("identity", "node") => version.is_some() && path.is_some(),
+            ("identity", "rewrite-intent") => {
+                // The head's intent is looked up before following a rename
+                // or comparison parent. Only later cursors can change names.
+                matches!(paths, [requested] if version.is_some() && path.is_some_and(|actual| {
+                    if version==Some(head) { actual==requested } else { actual.is_empty() || crate::check_path(actual).is_ok() }
+                }))
+            }
             ("pull", "node") => version.is_some() && path.is_some(),
             ("pull", "blob") => {
                 version.is_some() && path.is_some_and(|p| crate::check_path(p).is_ok())

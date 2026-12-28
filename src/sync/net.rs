@@ -314,6 +314,9 @@ fn read_gap_is_bound_to_the_requested_operation_and_selection() {
         ("fetch", "rewrite-intent", &head, "dir/doc", false),
         ("identity", "blob", &head, "dir/doc", false),
         ("identity", "node", &other, "old/", true),
+        ("identity", "rewrite-intent", &head, "elsewhere", false),
+        ("identity", "rewrite-intent", &head, "dir/doc", true),
+        ("identity", "rewrite-intent", &other, "old/doc", true),
     ] {
         let mut bytes = READ_GAP.to_vec();
         put(&mut bytes,&json!({"operation":op,"kind":kind,"version":version,"prefix":prefix,"object":other,"boundary":head})).unwrap();
@@ -607,7 +610,10 @@ impl Repo {
         }
         let result = match action {
             Remote::Identity { head, path } => {
-                let proof = recv(&mut read_start(&mut io, "identity", &head, &[])?, MAX_BYTES)?;
+                let proof = recv(
+                    &mut read_start(&mut io, "identity", &head, std::slice::from_ref(&path))?,
+                    MAX_BYTES,
+                )?;
                 let receipt: Value = take(&mut io, CONTROL)?;
                 ensure!(
                     receipt == json!({"head":head,"path":path}),

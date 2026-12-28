@@ -60,6 +60,10 @@ def fixture(lab, kind):
             "head"
         ]
     two = lab.save("a", "job", "next", {"doc": b"second"})
+    if kind == "head-intent":
+        two = lab.cli(
+            "a", "rewrite", "job", two, "2", "amend-tip", "amend", "final edit"
+        )["head"]
     for index, (left, right) in enumerate([(base, one), (one, two)]):
         assert lab.rpc("a", "push", left, right, f"part{index}")["complete"]
     lab.hub("a", "submit", two, "job")
@@ -74,7 +78,7 @@ def fixture(lab, kind):
         if kind in ("head", "ancestor"):
             missing = target = owner
             category = "commit"
-        elif kind == "intent":
+        elif kind in ("intent", "head-intent"):
             category = "rewrite-intent"
             target = c["origin"]["Rewrite"]
             (missing,) = db.execute(
@@ -268,7 +272,7 @@ def main():
     cases = []
     for action, kinds in [
         ("fetch", ["head", "node", "blob"]),
-        ("identity", ["head", "ancestor", "node", "old-node", "intent"]),
+        ("identity", ["head", "ancestor", "node", "old-node", "intent", "head-intent"]),
     ]:
         for kind in kinds:
             assert shutil.disk_usage(".").free > 10 * 2**30 and os.getloadavg()[0] < (
