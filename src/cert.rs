@@ -8,10 +8,29 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
     db.execute_batch("
         CREATE INDEX IF NOT EXISTS by_kind ON objects(kind);
         CREATE TABLE IF NOT EXISTS integrity_epoch (singleton INTEGER PRIMARY KEY CHECK(singleton=1), value INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS certified (id TEXT PRIMARY KEY, kind TEXT NOT NULL, epoch INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS certified (id TEXT PRIMARY KEY, kind TEXT NOT NULL, epoch INTEGER NOT NULL, prefix TEXT) WITHOUT ROWID;
         CREATE TRIGGER IF NOT EXISTS invalidate_update AFTER UPDATE ON objects BEGIN UPDATE integrity_epoch SET value=value+1; END;
         CREATE TRIGGER IF NOT EXISTS invalidate_delete AFTER DELETE ON objects BEGIN UPDATE integrity_epoch SET value=value+1; END;
     ")?;
+    // Legacy certificates (including commit certificates) never proved that
+    // all names could be restored. NULL can never match a new context, even
+    // the empty prefix. Serialize upgrades with other concurrent openers.
+    let has_prefix = || {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('certified') WHERE name='prefix')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+    };
+    if !has_prefix()? {
+        db.execute_batch(
+            "SAVEPOINT upgrade_paths; UPDATE integrity_epoch SET value=value WHERE 0;",
+        )?;
+        if !has_prefix()? {
+            db.execute_batch("ALTER TABLE certified ADD COLUMN prefix TEXT;")?;
+        }
+        db.execute_batch("RELEASE upgrade_paths;")?;
+    }
     // REPLACE may suppress the implicit DELETE trigger. Before insertion the
     // old object is still present, even if its own certificate was never
     // persisted. Check the object table, not the partial certificate set.
@@ -66,24 +85,34 @@ impl Repo {
         );
         Ok(())
     }
-    pub(crate) fn certified(&self, epoch: i64, id: &str, kind: &str) -> Result<bool> {
-        Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM certified WHERE id=?1 AND epoch=?2 AND (kind=?3 OR (?3='index' AND kind='node')))")?.query_row(params![id,epoch,kind],|r|r.get(0))?)
+    pub(crate) fn certified(&self, epoch: i64, id: &str, kind: &str, prefix: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM certified WHERE id=?1 AND epoch=?2 AND prefix=?4
+            AND (kind=?3 OR (?3='index' AND kind='node')))",
+            )?
+            .query_row(params![id, epoch, kind, prefix], |r| r.get(0))?)
     }
     // Only after the complete walk succeeded. Chunks bound the lock duration
     // on first publication. A partial cache is safe; it is not a receipt.
     pub(crate) fn certify<'a>(
         &self,
         epoch: i64,
-        objects: impl Iterator<Item = (&'a Id, &'a str)>,
+        objects: impl Iterator<Item = (&'a Id, &'a str, &'a str)>,
     ) -> Result<()> {
         let mut rows = objects.peekable();
         while rows.peek().is_some() {
             let tx = self.write()?;
             self.check_epoch(epoch)?;
             {
-                let mut q=self.db.prepare_cached("INSERT INTO certified VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,epoch=excluded.epoch WHERE certified.epoch!=excluded.epoch OR certified.kind='index'")?;
-                for (id, kind) in rows.by_ref().take(4096) {
-                    q.execute(params![id, kind, epoch])?;
+                // Keep at most one context per ID. An alias at another
+                // prefix must be visited, never inferred from this entry.
+                let mut q=self.db.prepare_cached("INSERT INTO certified(id,kind,epoch,prefix) VALUES(?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,epoch=excluded.epoch,prefix=excluded.prefix
+                    WHERE certified.epoch!=excluded.epoch OR certified.kind='index' OR certified.prefix IS NULL")?;
+                for (id, kind, prefix) in rows.by_ref().take(4096) {
+                    q.execute(params![id, kind, epoch, prefix])?;
                 }
             }
             tx.commit()?;
