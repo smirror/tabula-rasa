@@ -126,4 +126,6 @@ def multiple_failures(lab):
 
 
 if __name__ == "__main__":
+    # One JSON line per independent store and certificate authority.
     run(exercise)
+    run(multiple_failures)

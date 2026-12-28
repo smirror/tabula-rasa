@@ -5,8 +5,7 @@
 ```sh
 cargo build --release --locked --offline --features hub-trials --bin tabula-rasa
 TABULA_TRIAL_STATS=1 python3 -B tools/p18_faults.py target/release/tabula-rasa
-python3 -B tools/p18_scope.py target/release/tabula-rasa
-PYTHONPATH=tools python3 -B -c 'from p18_scope import multiple_failures,run; run(multiple_failures)' target/release/tabula-rasa
+python3 -B tools/p18_scope.py target/release/tabula-rasa  # 独立2ケースを各1行のJSONで出力
 cargo test --locked --offline --all-features --lib
 ```
 
