@@ -25,6 +25,17 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
             UPDATE integrity_epoch SET value=value+1;
             RELEASE install_guard;")?;
     }
+    // A store-wide upper bound, never a count of the current closure. Count
+    // once at migration under the same write lock as trigger installation.
+    // Deletions do not reduce it: an overestimate only forces a full walk.
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='count_object_insert')",[],|r|r.get::<_,bool>(0))? {
+        db.execute_batch("SAVEPOINT install_count;
+            CREATE TABLE IF NOT EXISTS object_bound(singleton INTEGER PRIMARY KEY CHECK(singleton=1), n INTEGER NOT NULL CHECK(n>=0));
+            INSERT OR REPLACE INTO object_bound SELECT 1,count(*) FROM objects;
+            CREATE TRIGGER IF NOT EXISTS count_object_insert AFTER INSERT ON objects
+                BEGIN UPDATE object_bound SET n=n+1; END;
+            RELEASE install_count;")?;
+    }
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM integrity_epoch)", [], |r| {
         r.get::<_, bool>(0)
     })? {
@@ -34,6 +45,13 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
 }
 
 impl Repo {
+    pub(crate) fn within_closure_bound(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT n<=? FROM object_bound WHERE singleton=1",
+            [self.closure_limit as i64],
+            |r| r.get(0),
+        )?)
+    }
     pub(crate) fn epoch(&self) -> Result<i64> {
         Ok(self.db.query_row(
             "SELECT value FROM integrity_epoch WHERE singleton=1",

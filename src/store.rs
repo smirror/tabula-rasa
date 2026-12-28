@@ -69,6 +69,7 @@ pub struct Repo {
     pub(crate) actor: Id,
     stats: Cell<Stats>,
     last_changes: Cell<u64>,
+    pub(crate) closure_limit: usize,
     pub(crate) ancestry: std::cell::RefCell<crate::integrate::Ancestry>,
 }
 
@@ -141,6 +142,7 @@ impl Repo {
              CREATE INDEX IF NOT EXISTS pending_submissions ON submissions(target) WHERE adopted IS NULL;"
         )?;
         Ok(Self {
+            closure_limit: crate::sync::MAX_OBJECTS,
             last_changes: Cell::new(db.total_changes()),
             db,
             actor,

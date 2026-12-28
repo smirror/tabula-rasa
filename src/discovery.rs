@@ -14,6 +14,8 @@ pub struct Discovery {
     paths: BTreeSet<String>,
     rounds: usize,
     #[serde(skip)]
+    validated_epoch: Option<i64>,
+    #[serde(skip)]
     destination: Id,
 }
 
@@ -109,15 +111,38 @@ impl Discovery {
             pending,
             paths: BTreeSet::new(),
             rounds: 0,
+            validated_epoch: None,
             destination: destination.actor.clone(),
         })
     }
     pub fn rounds(&self) -> usize {
         self.rounds
     }
+    /// Result as of the last successful step, not a lease on a live DB.
     pub fn paths(&self) -> Result<&BTreeSet<String>> {
-        ensure!(self.pending.is_empty(), "dependency discovery incomplete");
+        ensure!(
+            self.pending.is_empty() && self.validated_epoch.is_some(),
+            "dependency discovery incomplete"
+        );
         Ok(&self.paths)
+    }
+    fn check_previous(&self, destination: &Repo) -> Result<()> {
+        if self.rounds == 0 {
+            return Ok(());
+        }
+        for path in &self.paths {
+            destination
+                .read(&self.head, path)
+                .with_context(|| format!("previously fetched dependency unavailable: {path}"))?;
+        }
+        if !self.paths.contains(&self.manifest) {
+            let snapshot = destination.commit(&self.head)?.snapshot;
+            ensure!(
+                destination.lookup(&snapshot, &self.manifest)?.is_none(),
+                "invalid manifest absence proof"
+            );
+        }
+        Ok(())
     }
     /// Advance exactly one frontier. An error leaves that frontier retryable.
     pub fn step(&mut self, destination: &Repo, source: &Repo) -> Result<bool> {
@@ -125,7 +150,15 @@ impl Discovery {
             destination.actor == self.destination,
             "different destination"
         );
+        let previous = self.validated_epoch.take();
+        let epoch = destination.epoch()?;
+        let recheck = previous != Some(epoch) || self.pending.is_empty();
+        if recheck {
+            self.check_previous(destination)?;
+        }
         if self.pending.is_empty() {
+            destination.check_epoch(epoch)?;
+            self.validated_epoch = Some(epoch);
             return Ok(true);
         }
         ensure!(
@@ -169,6 +202,13 @@ impl Discovery {
                 }
             }
         }
+        // A final result covers every frontier, including the optional list's
+        // absence proof. A destructive change during this step aborts it.
+        if next.is_empty() && !recheck {
+            self.check_previous(destination)?;
+        }
+        destination.check_epoch(epoch)?;
+        self.validated_epoch = Some(epoch);
         self.rounds += 1;
         self.paths.extend(loaded);
         self.pending = next;
