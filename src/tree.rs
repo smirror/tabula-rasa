@@ -243,7 +243,9 @@ impl Repo {
             let mut children = BTreeMap::<u8, [Option<Id>; 3]>::new();
             for (slot, id) in ids.into_iter().enumerate() {
                 let Some(id) = id else { continue };
-                let node = self.node(&id)?;
+                let node = self
+                    .node(&id)
+                    .map_err(|e| crate::gap::Missing::locate(e, Some(heads[slot]), &prefix))?;
                 node.validate_at(&prefix)?;
                 if let Some(file) = node.file {
                     self.count(|s| s.paths_enumerated += 1);

@@ -159,10 +159,14 @@ impl Repo {
         let inputs: Vec<_> = paths.into_iter().collect();
         let mut evidence = Evidence::new();
         for path in inputs.iter().chain(&rule.absent) {
-            let observed = match self.lookup(&snapshot, path)? {
+            let observed = match self.lookup_with(&snapshot, path, true, |key, prefix| {
+                self.node(key)
+                    .map_err(|e| crate::gap::Missing::locate(e, Some(head), prefix))
+            })? {
                 Some(file) => {
                     // get checks both kind and digest even on a reuse hit.
-                    self.get(BLOB, &file.data)?;
+                    self.get(BLOB, &file.data)
+                        .map_err(|e| crate::gap::Missing::locate(e, Some(head), path))?;
                     let identity = self.file_identity(head, path)?;
                     Some((file, identity.file_id))
                 }

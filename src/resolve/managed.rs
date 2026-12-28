@@ -77,7 +77,8 @@ impl Repo {
         for (path, entry) in &plan.paths {
             let identity = |head: &str, file: &Option<File<Id>>| -> Result<Option<Id>> {
                 let Some(file) = file else { return Ok(None) };
-                self.get(BLOB, &file.data)?;
+                self.get(BLOB, &file.data)
+                    .map_err(|e| crate::gap::Missing::locate(e, Some(head), path))?;
                 Ok(Some(self.file_identity(head, path)?.file_id))
             };
             let identities = Identities {

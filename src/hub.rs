@@ -204,7 +204,9 @@ impl Repo {
         let c = self.managed_candidate(s, candidate)?;
         ensure!(self.tip("main")? == c.expected, "stale candidate");
         let reusable = prior.filter(|id| self.managed_proof(s, id).is_ok());
-        let check = self.verify_rule(candidate, &s.policy.rule, reusable)?;
+        let check = self
+            .verify_rule(candidate, &s.policy.rule, reusable)
+            .map_err(|e| crate::gap::Need::for_operation(e, "check", &c.head))?;
         let tx = self.write()?;
         self.check_attempt(candidate, self.verification(&check.proof)?.attempt)?;
         self.db.execute(
@@ -222,9 +224,11 @@ impl Repo {
         if let Some(tip) = self.replay(self.publication_actor(), key, &format!("adopt:{proof}"))? {
             return Ok(tip);
         }
-        self.managed_proof(s, proof)?;
+        let candidate = self.managed_proof(s, proof)?;
         // The immediate transaction also checks the immutable policy revision.
-        let tip = self.adopt(proof, key)?;
+        let tip = self
+            .adopt(proof, key)
+            .map_err(|e| crate::gap::Need::for_operation(e, "publish", &candidate.head))?;
         #[cfg(feature = "hub-trials")]
         trials::gate("after-publish");
         Ok(tip)

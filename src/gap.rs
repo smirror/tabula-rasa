@@ -104,19 +104,25 @@ impl fmt::Display for Need {
 impl std::error::Error for Need {}
 
 impl crate::Repo {
-    /// Comparisons can read a blob directly, without retaining the version
-    /// which supplied it. Recover the location only on the exceptional path.
-    /// Never guess that an unlocated object belongs to the submitted side.
+    /// Prefer the exact input edge. For a deeper provenance dependency,
+    /// never substitute an unrelated hole found earlier in the same walk.
     pub(crate) fn comparison_failure(
         &self,
         error: anyhow::Error,
         left: &str,
         right: &str,
     ) -> anyhow::Error {
-        if self.hub_guard.get().is_some() && error.is::<Missing>() {
+        if self.hub_guard.get().is_some()
+            && let Some(original) = error.downcast_ref::<Missing>()
+        {
+            if let Some(version) = original.at.clone() {
+                return Need::for_operation(error, "compare", &version);
+            }
             for boundary in [left, right] {
                 if let Err(gap) = self.audit_full(boundary)
-                    && gap.is::<Missing>()
+                    && let Some(located) = gap.downcast_ref::<Missing>()
+                    && located.id == original.id
+                    && located.kind == original.kind
                 {
                     return Need::for_operation(gap, "compare", boundary);
                 }

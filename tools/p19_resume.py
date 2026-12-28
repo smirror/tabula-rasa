@@ -230,11 +230,12 @@ def partial_copy(lab, missing):
             bind = ",".join("?" for _ in rows.description)
             dest.executemany(
                 f'INSERT INTO "{name}" VALUES({bind})',
-                (row for row in rows if name != "objects" or row[0] != missing),
+                (row for row in rows if name != "objects" or row[0] not in missing),
             )
-        assert not dest.execute(
-            "SELECT 1 FROM objects WHERE id=?", [missing]
-        ).fetchone()
+        for key in missing:
+            assert not dest.execute(
+                "SELECT 1 FROM objects WHERE id=?", [key]
+            ).fetchone()
         dest.commit()
 
 
@@ -245,7 +246,10 @@ def compare_gap(lab, case):
     h = lab.hub
     heads = {}
     for who in ["b", "a"]:
-        head = lab.work(who, base, {"x": who.encode()})
+        changes = {"x": who.encode()}
+        if who == "b" and case == "two-blob":
+            changes["z"] = b"elsewhere"
+        head = lab.work(who, base, changes)
         heads[who] = head
         assert lab.rpc(who, "push", base, head, "deliver")["complete"]
         assert h(who, "submit", head, "job")["adopted"] is None
@@ -258,7 +262,14 @@ def compare_gap(lab, case):
         "hub",
         f"SELECT id FROM objects WHERE kind='blob' AND data=x'{peer.encode().hex()}'",
     )
-    partial_copy(lab, missing)
+    gaps = {missing}
+    if case == "two-blob":
+        other = lab.scalar(
+            "hub",
+            "SELECT id FROM objects WHERE kind='blob' AND CAST(data AS TEXT)='elsewhere'",
+        )
+        gaps.add(other)
+    partial_copy(lab, gaps)
     lab.start()
     assert h("op", "tip") == prior
     expected = {
@@ -294,6 +305,34 @@ def compare_gap(lab, case):
     assert selected["reused"] == ["hub/a/job"]
     proof = h("op", "check", selected["candidate"])["proof"]
     assert h("op", "tip") == prior
+    transfers = [sent["blob_bytes"]]
+    if case == "two-blob":
+        # The unrelated left-side body is first needed for closure, NOT
+        # for presenting the right-hand x. No partial publication.
+        h("op", "publish", proof, "second", fail=True)
+        candidate = json.loads(
+            lab.scalar(
+                "hub",
+                f"SELECT data FROM objects WHERE kind='candidate' AND id='{selected['candidate']}'",
+            )
+        )
+        assert lab.gap == {
+            "operation": "publish",
+            "boundary": candidate["head"],
+            "object": other,
+            "kind": "blob",
+            "version": heads["b"],
+            "prefix": "z",
+        }
+        assert h("op", "tip") == prior and h("a", "status", "job")["adopted"] is None
+        extra = lab.rpc("b", "push", base, heads["b"], "supplement-z")
+        assert (
+            extra["complete"]
+            and extra["blobs"] == 1
+            and extra["blob_bytes"] == len(b"elsewhere")
+        )
+        transfers.append(extra["blob_bytes"])
+        proof = h("op", "check", selected["candidate"])["proof"]
     tip = h("op", "publish", proof, "second")
     assert tip["generation"] == prior["generation"] + 1
     assert (
@@ -310,13 +349,16 @@ def compare_gap(lab, case):
         lab.cli("op2", "audit", head)
         lab.cli("op2", "restore-all", head, label)
         assert (lab.root / "op2" / label / "x").read_bytes() == want
+        if case == "two-blob" and label != "right":
+            assert (lab.root / "op2" / label / "z").read_bytes() == b"elsewhere"
     return {
         "missing": case,
         "exact_object_checked": True,
         "prefix": "x",
         "compare_gap": 3,
         "non_disclosing_denials": 2,
-        "body_bytes": [sent["blob_bytes"]],
+        "body_bytes": transfers,
+        "blocked_incomplete_publication": int(case == "two-blob"),
         "verified_publications": 2,
         "accepted": 2,
         "restored": 3,
@@ -337,6 +379,7 @@ def main():
         "move-node",
         "left-blob",
         "right-blob",
+        "two-blob",
     ):
         start = time.monotonic()
         assert shutil.disk_usage(".").free > 10 * 2**30 and os.getloadavg()[0] < (

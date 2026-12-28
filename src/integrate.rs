@@ -259,7 +259,7 @@ impl Repo {
             } else {
                 self.comparison_indexes([&common.base, left_tip, source], epoch)?
             };
-            let (mut plan, automatic) = self.compare(common, indexes)?;
+            let (mut plan, automatic) = self.compare(common, indexes, [left_tip, source])?;
             if plan.paths.is_empty() {
                 let tx = self.write()?;
                 self.check_epoch(epoch)?;

@@ -257,6 +257,7 @@ impl Repo {
         &self,
         common: MergeBase,
         indexes: [Index; 3],
+        tips: [&str; 2],
     ) -> Result<(MergePlan, Answer)> {
         let mut blocked = BTreeMap::new();
         let [base, left, right] = &indexes;
@@ -293,12 +294,16 @@ impl Repo {
                 (None, _, _) => ConflictKind::AddAdd,
                 (_, None, _) | (_, _, None) => ConflictKind::DeleteModify,
                 (Some(a), Some(l), Some(r)) => {
+                    let read = |version: &str, id: &str| {
+                        self.get(BLOB, id)
+                            .map_err(|e| crate::gap::Missing::locate(e, Some(version), p))
+                    };
                     if a.executable == l.executable
                         && l.executable == r.executable
                         && let Some(data) = distinct_lines(
-                            &self.get(BLOB, &a.data)?,
-                            &self.get(BLOB, &l.data)?,
-                            &self.get(BLOB, &r.data)?,
+                            &read(&common.base, &a.data)?,
+                            &read(tips[0], &l.data)?,
+                            &read(tips[1], &r.data)?,
                         )
                     {
                         automatic.insert(
