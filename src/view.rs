@@ -31,7 +31,9 @@ impl View {
             .unwrap_or(Path::new("."));
         let temp = tempfile::tempdir_in(parent)?;
         for p in paths {
-            work::restore(temp.path(), p, &self.read(repo, p)?)?;
+            let file = self.read(repo, p)?;
+            work::restore(temp.path(), p, &file)?;
+            repo.count(|s| s.materialized_bytes += file.data.len() as u64);
         }
         // Single writer owns the destination's parent. No automatic refresh or deletion.
         std::fs::rename(temp.path(), root)?;

@@ -24,6 +24,7 @@ impl Repo {
     }
     pub(crate) fn lookup(&self, root: &str, p: &str) -> Result<Option<File<Id>>> {
         crate::check_path(p)?;
+        self.count(|s| s.path_lookups += 1);
         let mut node = self.node(root)?;
         for edge in p.bytes() {
             ensure!(
@@ -115,6 +116,7 @@ impl Repo {
                 let node = self.node(&id)?;
                 if let Some(file) = node.file {
                     crate::check_path(&prefix)?;
+                    self.count(|s| s.paths_enumerated += 1);
                     if !same {
                         out[slot].insert(prefix.clone(), file);
                     }
@@ -144,6 +146,7 @@ impl Repo {
             let n = self.node(&id)?;
             if let Some(file) = n.file {
                 crate::check_path(&prefix)?;
+                self.count(|s| s.paths_enumerated += 1);
                 out.insert(prefix.clone(), file);
             }
             for (edge, child) in n.children {
