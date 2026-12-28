@@ -153,8 +153,28 @@ impl Repo {
 
     fn connect(path: &Path) -> Result<Connection> {
         ensure!(path.symlink_metadata()?.is_file(), "not a regular store");
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.busy_timeout(Duration::from_secs(15))?;
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // The default SQLite handler backs off to 100 ms even when competing
+        // writers commit in microseconds. Retry short bursts promptly, then
+        // sleep longer for sustained contention. Never spin or retry a whole
+        // transaction: SQLite still decides whether a lock can be retried.
+        let mut started = std::time::Instant::now();
+        db.busy_handler(Some(move |attempt: i32| {
+            if attempt == 0 {
+                started = std::time::Instant::now();
+            }
+            let left = Duration::from_secs(15).saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            let delay = match attempt {
+                0..=31 => Duration::from_micros(250),
+                32..=63 => Duration::from_millis(1),
+                _ => Duration::from_millis(10),
+            };
+            std::thread::sleep(delay.min(left));
+            true
+        }))?;
         db.pragma_update(None, "synchronous", "FULL")?;
         Ok(db)
     }

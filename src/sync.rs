@@ -13,6 +13,7 @@ use std::{
 };
 
 mod delta;
+mod manifest;
 mod series;
 pub use delta::SyncReport;
 pub use series::SeriesReport;
@@ -31,6 +32,37 @@ struct Header {
     head: Id,
     // Lengths also make the transfer self-delimiting. The object ID includes the kind.
     objects: BTreeMap<Id, (String, usize)>,
+}
+
+/// Stage only verified, inert objects. A writer lock lasts for a bounded
+/// local batch, never for an input read. Completion and rewrite publication
+/// remain a separate all-or-nothing transaction.
+#[derive(Default)]
+struct FrameBatch<'a> {
+    frames: Vec<(&'a str, Vec<u8>)>,
+    bytes: usize,
+}
+impl<'a> FrameBatch<'a> {
+    fn push(&mut self, repo: &Repo, kind: &'a str, body: Vec<u8>) -> Result<()> {
+        self.bytes += body.len();
+        self.frames.push((kind, body));
+        if self.frames.len() >= 512 || self.bytes >= 2 * 1024 * 1024 {
+            self.flush(repo)?;
+        }
+        Ok(())
+    }
+    fn flush(&mut self, repo: &Repo) -> Result<()> {
+        if self.frames.is_empty() {
+            return Ok(());
+        }
+        let tx = repo.write()?;
+        for (kind, body) in self.frames.drain(..) {
+            repo.put(kind, &body)?;
+        }
+        tx.commit()?;
+        self.bytes = 0;
+        Ok(())
+    }
 }
 
 impl Repo {
@@ -282,77 +314,44 @@ impl Repo {
         self.check_epoch(epoch)?;
         Ok(epoch)
     }
-    fn manifest(&self, head: &str) -> Result<(Header, Vec<u8>)> {
+    fn manifest(&self, head: &str) -> Result<Header> {
         let header = Header {
             actor: self.actor.clone(),
             head: head.into(),
             objects: self.closure(head, &self.relations()?, None)?,
         };
-        let bytes = serde_json::to_vec(&header)?;
-        ensure!(
-            bytes.len() <= MAX_BYTES
-                && header
-                    .objects
-                    .values()
-                    .map(|(_, len)| *len as u64)
-                    .sum::<u64>()
-                    <= MAX_TRANSFER,
-            "bundle too large"
-        );
-        Ok((header, bytes))
+        header.validate(self.closure_limit)?;
+        Ok(header)
     }
     /// Offline file or stream; the caller owns transport authentication.
-    pub fn send(&self, head: &str, mut out: impl Write) -> Result<usize> {
-        let (header, bytes) = self.manifest(head)?;
-        out.write_all(MAGIC)?;
-        out.write_all(&(bytes.len() as u32).to_be_bytes())?;
-        out.write_all(&bytes)?;
+    pub fn send(&self, head: &str, out: impl Write) -> Result<usize> {
+        let header = self.manifest(head)?;
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
+        header.write(&mut out)?;
         for (id, (kind, _)) in &header.objects {
             out.write_all(id.as_bytes())?;
             out.write_all(&self.get(kind, id)?)?;
         }
+        out.flush()?;
         Ok(header.objects.len())
     }
     /// Do not hold a DB write lock while waiting for input. A truncated stream
     /// can leave verified inert objects, but never a receipt, ref or rewrite.
     pub fn receive(&self, mut input: impl Read, request: &str) -> Result<Id> {
-        let mut magic = [0; 8];
-        input.read_exact(&mut magic)?;
-        ensure!(&magic == MAGIC, "unsupported bundle");
-        let mut len = [0; 4];
-        input.read_exact(&mut len)?;
-        let n = u32::from_be_bytes(len) as usize;
-        ensure!(n <= MAX_BYTES, "header too large");
-        let mut raw = vec![0; n];
-        input.read_exact(&mut raw)?;
-        let header: Header = serde_json::from_slice(&raw)?;
-        ensure!(
-            header.actor.len() == 32 && header.actor.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid actor"
-        );
-        ensure!(
-            header.objects.len() <= self.closure_limit,
-            "too many objects"
-        );
+        let header = Header::read(&mut input, self.closure_limit)?;
         let sender = format!("receive:{}", header.actor);
-        let payload = digest("receive", &serde_json::to_vec(&header)?);
+        let (payload, _) = header.fingerprint("receive")?;
         self.replay(&sender, request, &payload)?;
         let mut relations = vec![];
         let mut seen = BTreeSet::new();
-        let mut total = 0u64;
+        let mut batch = FrameBatch::default();
         for _ in 0..header.objects.len() {
             let mut id = [0; 64];
             input.read_exact(&mut id)?;
             let id = String::from_utf8(id.to_vec())?;
             let (kind, size) = header.objects.get(&id).context("unexpected object")?;
             ensure!(seen.insert(id.clone()), "duplicate frame");
-            ensure!(
-                matches!(kind.as_str(), NODE | BLOB | COMMIT | REWRITE),
-                "not replicable"
-            );
-            ensure!(*size <= MAX_BYTES, "oversize frame");
-            total += *size as u64;
-            ensure!(total <= MAX_TRANSFER, "oversize bundle");
+            // The complete inventory is bounded and validated before any body allocation.
             let mut body = vec![0; *size];
             input.read_exact(&mut body)?;
             ensure!(digest(kind, &body) == id, "corrupt frame");
@@ -365,32 +364,47 @@ impl Repo {
                 ensure!(serde_json::to_vec(&event)? == body, "noncanonical event");
                 relations.push((id, event));
             } else {
-                self.put(kind, &body)?;
+                batch.push(self, kind, body)?;
             }
         }
         ensure!(input.read(&mut [0])? == 0, "trailing bytes");
-        let tx = self.write()?;
-        if let Some(result) = self.replay(&sender, request, &payload)? {
-            return Ok(result.head);
-        }
-        for (_, event) in &relations {
-            self.put_json(REWRITE, event)?;
-        }
+        batch.flush(self)?;
+        // Validate a pinned local snapshot without blocking writers for the
+        // entire history walk. If another writer wins, SQLite refuses the
+        // promotion to a writer; the caller can retry with the same request.
+        let tx = self.db.unchecked_transaction()?;
+        let prior = self.replay(&sender, request, &payload)?;
+        let mut events = self.relations()?;
+        let existing: BTreeSet<_> = events.iter().map(|(id, _)| id.clone()).collect();
+        let first_new = events.len();
+        events.extend(
+            relations
+                .into_iter()
+                .filter(|(id, _)| !existing.contains(id)),
+        );
         ensure!(
             // Include existing producers: two valid but divergent bundles
             // must not poison unrelated histories by reusing a rewrite ID.
-            self.closure(&header.head, &self.relations()?, None)? == header.objects,
+            self.closure(&header.head, &events, None)? == header.objects,
             "incomplete or unrelated graph"
         );
-        self.remember(
-            &sender,
-            request,
-            &payload,
-            &Tip {
-                head: header.head.clone(),
-                generation: 0,
-            },
-        )?;
+        // A receipt is not a proof that the prior delivery is still intact.
+        for (_, event) in &events[first_new..] {
+            self.put_json(REWRITE, event)?;
+        }
+        if let Some(prior) = prior {
+            ensure!(prior.head == header.head, "wrong receive receipt");
+        } else {
+            self.remember(
+                &sender,
+                request,
+                &payload,
+                &Tip {
+                    head: header.head.clone(),
+                    generation: 0,
+                },
+            )?;
+        }
         tx.commit()?;
         Ok(header.head)
     }

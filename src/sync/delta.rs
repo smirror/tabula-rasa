@@ -64,8 +64,8 @@ impl Repo {
         ensure!(self.actor != source.actor, "expected independent stores");
         let limit = max_objects.unwrap_or(usize::MAX);
         ensure!(limit > 0, "expected positive object limit");
-        let (header, encoded) = source.manifest(head)?;
-        let payload = digest("delta", &encoded);
+        let header = source.manifest(head)?;
+        let (payload, manifest_bytes) = header.fingerprint("delta")?;
         let sender = &header.actor;
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS incoming_edits(id TEXT PRIMARY KEY, data BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS deliveries(sender TEXT NOT NULL, request TEXT NOT NULL, manifest TEXT NOT NULL, complete INTEGER NOT NULL, PRIMARY KEY(sender,request));")?;
@@ -88,7 +88,7 @@ impl Repo {
             request: request.into(),
             complete: false,
             replay,
-            manifest_bytes: encoded.len(),
+            manifest_bytes,
             objects: header.objects.len(),
             reused: 0,
             transferred: 0,
@@ -96,6 +96,7 @@ impl Repo {
             remaining: 0,
         };
         let mut edits = vec![];
+        let mut batch = super::FrameBatch::default();
         for (id, (kind, size)) in &header.objects {
             if kind == REWRITE {
                 edits.push(id);
@@ -118,16 +119,20 @@ impl Repo {
                     "INSERT OR IGNORE INTO incoming_edits VALUES(?,?)",
                     params![id, body],
                 )?;
-            } else {
+            } else if report.transferred == 0 {
+                // Keep a durable first checkpoint even on short transfers.
                 self.put(kind, &body)?;
+            } else {
+                batch.push(self, kind, body)?;
             }
-            report.payload_bytes += body.len();
+            report.payload_bytes += *size;
             report.transferred += 1;
             #[cfg(test)]
             if std::env::var_os("TABULA_DELTA_STOP").is_some() {
                 std::process::exit(83);
             }
         }
+        batch.flush(self)?;
         if report.remaining != 0 {
             return Ok(report);
         }
