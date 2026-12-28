@@ -5,6 +5,7 @@
 - [操作契約と設計判断](docs/contracts.md)・[受入結果、計測方法、制約](docs/acceptance.md)
 - [仕様整理](docs/spec-2026-12-28.md)・[P5 並行提出](docs/p5.md)・[P6 増分比較と公開検査](docs/p6.md)・[P7 文書からの依存探索](docs/p7.md)
 - [P8 差分同期・中断再開と作業開始から全体復元までのCLI例](docs/p8.md)
+- [P9 部分レプリカのまま記録・提出・競合解消](docs/p9.md)・[性能判定と制約](docs/p9-results.md)
 - `cargo test`：選択記録、失敗時の全体状態、部分取得を含むテスト
 - `cargo run --release --example baseline`：全件 map を複製する参照モデルの時間（永続化・I/O なし）
 
