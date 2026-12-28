@@ -79,10 +79,22 @@ impl Repo {
         if status.adopted.is_some() {
             return Ok(result);
         }
-        if let Some((id, scope, _)) = self.outstanding_failure(s, &key, None)? {
+        let failures = self.outstanding_failures(s, &key, None)?;
+        if !failures.is_empty() {
             result["state"] = json!("failed");
-            result["candidate"] = json!(id);
-            result["scope"] = json!(scope);
+            // Multiple combinations may fail independently at the same tip.
+            // Never select a correction target by the order of its digest.
+            result["failures"] = json!(
+                failures
+                    .iter()
+                    .map(|(id, scope, _)| json!({"candidate":id,"scope":scope}))
+                    .collect::<Vec<_>>()
+            );
+            if let [(id, scope, _)] = failures.as_slice() {
+                result["candidate"] = json!(id);
+                result["scope"] = json!(scope);
+            }
+            ensure!(self.tip("main")? == main, "repeat inspection after advance");
             return Ok(result);
         }
         let batch = self.select_one(s, &key)?;
@@ -115,23 +127,39 @@ impl Repo {
         let c = self.candidate(id)?;
         let published = self.commit(&c.expected.head)?.snapshot;
         let mut scopes = Vec::new();
+        let mut claimed = BTreeSet::new();
+        let mut ambiguous = BTreeSet::new();
+        let inputs = v.inputs.iter().chain(&v.absent).collect::<BTreeSet<_>>();
         for sub in &c.submissions {
             // Correction authority is deliberately narrower than visibility.
             // Require a direct non-moving edit and the exact submitted value
             // still present in the candidate, not a combined or peer edit.
             let source = self.commit(&sub.source)?;
             let mut scope = BTreeSet::new();
+            // Count every possible contributor, including a branch which
+            // introduced this value *before* its last edit. Only the right to
+            // correct is limited to an unambiguous final step.
+            for &path in &inputs {
+                if self.entry_at(&source.snapshot, path)? == self.entry_at(&v.snapshot, path)?
+                    && !claimed.insert(path)
+                {
+                    ambiguous.insert(path);
+                }
+            }
             if let [parent] = source.parents.as_slice()
                 && source.renames.as_deref() == Some(&[])
                 && source.origin == crate::Origin::Ordinary
             {
                 let base = self.commit(parent)?.snapshot;
-                for path in v.inputs.iter().chain(&v.absent) {
+                for &path in &inputs {
                     let value = self.entry_at(&source.snapshot, path)?;
                     let old = self.entry_at(&base, path)?;
                     if value != old
                         && old == self.entry_at(&published, path)?
                         && value == self.entry_at(&v.snapshot, path)?
+                        && (old.is_none()
+                            || self.file_identity(parent, path)?.file_id
+                                == self.file_identity(&c.expected.head, path)?.file_id)
                         && (value.is_none()
                             || self.file_identity(&sub.source, path)?.file_id
                                 == self.file_identity(&c.head, path)?.file_id)
@@ -141,17 +169,6 @@ impl Repo {
                 }
             }
             scopes.push((&sub.request, scope));
-        }
-        // If multiple submissions claim the same edit, no one author may
-        // silently replace it on behalf of the others.
-        let mut claimed = BTreeSet::new();
-        let mut ambiguous = BTreeSet::new();
-        for (_, scope) in &scopes {
-            for path in scope {
-                if !claimed.insert(*path) {
-                    ambiguous.insert(*path);
-                }
-            }
         }
         // file_identity opens its own snapshot. Fence those reads before
         // associating a correction scope with the current failed attempt.
@@ -169,12 +186,13 @@ impl Repo {
         tx.commit()?;
         Ok(())
     }
-    fn outstanding_failure(
+    fn outstanding_failures(
         &self,
         s: &Session,
         request: &str,
         candidate: Option<&str>,
-    ) -> Result<Option<(Id, BTreeSet<String>, i64)>> {
+    ) -> Result<Vec<(Id, BTreeSet<String>, i64)>> {
+        let mut failures = Vec::new();
         let main = self.tip("main")?;
         let mut q=self.db.prepare("SELECT candidate,scope,attempt FROM hub_failures WHERE request=? AND revision=? AND (?3 IS NULL OR candidate=?3) ORDER BY candidate")?;
         let mut rows = q.query(params![request, s.revision, candidate])?;
@@ -182,14 +200,14 @@ impl Repo {
             let id: String = row.get(0)?;
             let attempt: i64 = row.get(2)?;
             if self.candidate(&id)?.expected == main && self.check_attempt(&id, attempt).is_ok() {
-                return Ok(Some((
+                failures.push((
                     id,
                     serde_json::from_str(&row.get::<_, String>(1)?)?,
                     attempt,
-                )));
+                ));
             }
         }
-        Ok(None)
+        Ok(failures)
     }
     pub(super) fn correct_receipt(
         &self,
@@ -200,7 +218,8 @@ impl Repo {
     ) -> Result<Value> {
         let item = self.owned_pending(s, request)?;
         let (_, scope, attempt) = self
-            .outstanding_failure(s, &item.request, Some(id))?
+            .outstanding_failures(s, &item.request, Some(id))?
+            .pop()
             .context("no current failure")?;
         ensure!(
             answer.keys().all(|p| scope.contains(p)),

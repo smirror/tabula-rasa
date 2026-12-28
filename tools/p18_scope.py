@@ -80,5 +80,50 @@ def exercise(lab):
     }
 
 
+def multiple_failures(lab):
+    """A's first edit and B's last edit contribute the same invalid value."""
+    base = lab.seed({"check": b"ok", "other": b"old"})["head"]
+    lab.start()
+    h = lab.hub
+    lab.rpc("a", "fetch", base, "other")
+    lab.work("a", base, {"check": b""})
+    a = lab.save("a", "job", "next", {"other": b"new"})
+    b = lab.work("b", base, {"check": b""})
+    for who, head in [("a", a), ("b", b)]:
+        assert lab.rpc(who, "push", base, head, "job")["complete"]
+        h(who, "submit", head, "job")
+    both = h("op", "prepare")
+    assert both["included"] == ["hub/a/job", "hub/b/job"]
+    pair = both["candidate"]
+    h("op", "check", pair, fail=True)
+    for who in ("a", "b"):
+        assert h(who, "inspect", "job")["scope"] == [], who
+        h(who, "correct", "job", pair, answer("check", b"mine"), fail=True)
+    single = h("op", "select", "hub/b/job")["candidate"]
+    assert single != pair
+    h("op", "check", single, fail=True)
+    lab.restart()
+    notice = h("b", "inspect", "job")
+    assert (
+        notice["state"] == "failed"
+        and "candidate" not in notice
+        and "scope" not in notice
+    )
+    assert len(notice["failures"]) == 2
+    assert {f["candidate"]: f["scope"] for f in notice["failures"]} == {
+        pair: [],
+        single: ["check"],
+    }
+    assert h("a", "inspect", "job")["candidate"] == pair
+    h("b", "correct", "job", pair, answer("check", b"mine"), fail=True)
+    corrected = h("b", "correct", "job", single, answer("check", b"fixed"))
+    proof = h("op", "check", corrected["candidate"])["proof"]
+    tip = h("op", "publish", proof, "only-b")
+    assert h("b", "status", "job")["adopted"] == tip
+    assert h("a", "status", "job")["adopted"] is None
+    assert "failures" not in h("a", "inspect", "job")
+    return {"ambiguous_scopes_denied": 2, "current_failures": 2, "single_adopted": 1}
+
+
 if __name__ == "__main__":
     run(exercise)

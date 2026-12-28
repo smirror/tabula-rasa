@@ -6,6 +6,7 @@
 cargo build --release --locked --offline --features hub-trials --bin tabula-rasa
 TABULA_TRIAL_STATS=1 python3 -B tools/p18_faults.py target/release/tabula-rasa
 python3 -B tools/p18_scope.py target/release/tabula-rasa
+PYTHONPATH=tools python3 -B -c 'from p18_scope import multiple_failures,run; run(multiple_failures)' target/release/tabula-rasa
 cargo test --locked --offline --all-features --lib
 ```
 
@@ -23,3 +24,9 @@ cargo test --locked --offline --all-features --lib
 1. 回答のキーにも管理改訂を含める。2件中1件を回答した後、回答権を取り消して戻すと旧票では回答できず、2件とも新たに判断が必要。**同一改訂内**の無関係な先端変化ではP17の選択的再利用を維持する。
 2. 修正は本人が元の公開先端から実際に変えた検査入力だけに限定する。既に公開済みの版を再提出した票は修正範囲が空。複数の元票が同一変更の修正を主張できる場合も許可しない。適用済みの他者の値は保たれ、失敗を引き起こした変更側だけが直せた。
 3. 管理経路の確定結果をローカル操作と別の名前空間に記録する。現行の権限と同一の要求・入力であれば改訂後も**完了済みの結果**は返せる。新しい要求に期限切れの証拠は使えない。`publish` と `settle` の両方で照合した。
+
+## 最終レビューでの追加2点
+
+`c943245` で、Aが検査対象を空にしたあと別の変更を重ね、Bが同じ空値を1回で提出すると、両者を含む検査の失敗でBだけに修正権が出た（`target/p19/final/scope-old.err`）。修正後は最後の編集に限らず全提出の最終値を照合し、同じ値の寄与者が複数ならどちらも修正不可。直接編集に限定する条件と元の公開版・採用候補とのファイルID照合も維持する。
+
+同一先端・同一管理改訂でも同じ元票が別々の候補に含まれて失敗できる。`inspect` は現在有効な失敗を `failures` 配列（`candidate` と `scope`）で返し、ちょうど1件の時だけ従来の単数欄も返す。ハッシュの先頭を暗黙選択しない。`correct` は指定した候補の範囲だけを使う。`target/p19/recheck/multiple.json` で再起動後も共同候補と単独候補を区別し、単独候補だけ修正・再検証・採用、Aの元票は未採用、旧先端の失敗は無効と確認した。
