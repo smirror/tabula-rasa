@@ -1,6 +1,10 @@
 //! Receiver-driven delivery of single-parent work after an agreed immutable
 //! base. The wire description contains path transitions, not a full inventory.
 //! Never transmit a ref, a certificate or a command from the author.
+#[cfg(test)]
+#[path = "series_tests.rs"]
+mod tests;
+
 use super::{MAX_OBJECTS, MAX_TRANSFER};
 use crate::{
     Commit, Edit, Id, Origin, Repo, Rewrite,
@@ -42,6 +46,52 @@ struct Step {
 struct Series {
     steps: BTreeMap<Id, Step>,
     edits: BTreeMap<Id, Rewrite>,
+}
+
+impl Series {
+    // Verify exact membership independently of the sender's walk. Even a
+    // valid extra branch must not install a successor for an unrelated task.
+    fn validate_membership(&self, base: &str, head: &str) -> Result<()> {
+        let events: Vec<_> = self
+            .edits
+            .iter()
+            .map(|(id, event)| (id.clone(), event.clone()))
+            .collect();
+        let producers = Producers::new(&events)?;
+        let mut pending = vec![head];
+        let mut seen = BTreeSet::new();
+        let mut edits = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if id == base || !seen.insert(id) {
+                continue;
+            }
+            let step = self
+                .steps
+                .get(id)
+                .with_context(|| format!("missing series dependency {id}"))?;
+            pending.extend(step.commit.parents.iter().map(String::as_str));
+            if let Some((key, event)) = producers.get(id, &step.commit)?
+                && edits.insert(key)
+            {
+                pending.extend(event.old.iter().map(String::as_str));
+                if let Edit::Amend {
+                    draft: Some(draft), ..
+                } = &event.edit
+                {
+                    pending.push(draft);
+                }
+                ensure!(
+                    event.new.iter().all(|id| self.steps.contains_key(id)),
+                    "rewrite crosses series boundary"
+                );
+            }
+        }
+        ensure!(
+            seen.len() == self.steps.len() && edits.len() == self.edits.len(),
+            "unrelated branch or rewrite"
+        );
+        Ok(())
+    }
 }
 
 impl Step {
@@ -115,6 +165,7 @@ impl Repo {
                 {
                     pending.push(draft.clone());
                 }
+                bytes += serde_json::to_vec(event)?.len();
                 series.edits.insert(key.clone(), event.clone());
             }
             let [before, after] = self
@@ -165,11 +216,17 @@ impl Repo {
             "INSERT OR IGNORE INTO series_requests VALUES(?,?,?,?,0)",
             params![sender, request, base, head],
         )?;
-        let replay:bool=self.db.query_row("SELECT done FROM series_requests WHERE sender=? AND request=? AND base=? AND head=?",params![sender,request,base,head],|r|r.get(0)).context("series request reused with another base or head")?;
+        let replay:bool=self.db.query_row(
+            "SELECT done FROM series_requests WHERE sender=? AND request=? AND base=? AND head=?",
+            params![sender,request,base,head], |r|r.get(0),
+        ).context("series request reused with another base or head")?;
         let epoch = self.require_complete(base).with_context(|| {
             format!("receiver must restore base {base}; retry sync-since with the same IDs")
         })?;
-        let series=source.describe_series(base,head).with_context(||format!("supply the indicated dependencies on the source; retry {request} from {base} to {head}"))?;
+        let series=source.describe_series(base,head).with_context(||{
+            format!("supply the indicated dependencies on the source; retry {request} from {base} to {head}")
+        })?;
+        series.validate_membership(base, head)?;
         let manifest_bytes = serde_json::to_vec(&(sender, request, base, head, &series))?.len();
         ensure!(manifest_bytes <= MAX_BYTES, "series manifest exceeds limit");
         let mut report = SeriesReport {
@@ -212,7 +269,8 @@ impl Repo {
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)")?
                 .query_row([id], |r| r.get(0))?;
             if present {
-                self.get(BLOB, id)?;
+                self.get(BLOB, id)
+                    .with_context(|| format!("repair receiver body {id}; retry {request}"))?;
             } else {
                 needed.push((id, location));
             }
@@ -293,7 +351,14 @@ impl Repo {
         // uncommitted rows. Fall back to the exact object count if necessary.
         let cache = self.within_closure_bound()?.then_some(epoch);
         self.closure(head, &self.relations()?, cache)?;
-        ensure!(self.db.execute("UPDATE series_requests SET done=1 WHERE sender=? AND request=? AND base=? AND head=?",params![sender,request,base,head])?==1,"lost delivery binding");
+        for event in series.edits.values() {
+            self.validate_transformation(event)?;
+        }
+        let bound = self.db.execute(
+            "UPDATE series_requests SET done=1 WHERE sender=? AND request=? AND base=? AND head=?",
+            params![sender, request, base, head],
+        )?;
+        ensure!(bound == 1, "lost delivery binding");
         tx.commit()?;
         Ok(())
     }
