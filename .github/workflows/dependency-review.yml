@@ -1,16 +1,7 @@
-# Dependency Review Action
-#
-# This Action will scan dependency manifest files that change as part of a Pull Request, surfacing known-vulnerable versions of the packages declared or updated in the PR. Once installed, if the workflow run is marked as required, PRs introducing known-vulnerable packages will be blocked from merging.
-#
-# Source repository: https://github.com/actions/dependency-review-action
-# Public documentation: https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/about-dependency-review#dependency-review-enforcement
-name: 'Dependency Review'
+name: Dependency Review
+
 on:
   pull_request:
-    branches: [ "main" ]
-    paths-ignore:
-      - 'README.md'
-      - '.gitattributes'
 
 permissions:
   contents: read
@@ -19,7 +10,19 @@ jobs:
   dependency-review:
     runs-on: ubuntu-latest
     steps:
-      - name: 'Checkout Repository'
-        uses: actions/checkout@v7
-      - name: 'Dependency Review'
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Audit the entire lockfile even when the dependency graph API is unavailable.
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-audit@0.23.0
+          fallback: none
+      - name: Check Cargo.lock against RustSec advisories
+        run: cargo audit
+
+      - name: Review the dependency diff with GitHub Code Security
+        if: github.event.repository.visibility == 'public' || vars.CODE_SECURITY_ENABLED == 'true'
         uses: actions/dependency-review-action@v5.0.1
