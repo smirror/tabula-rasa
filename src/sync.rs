@@ -84,6 +84,30 @@ impl Repo {
                 COMMIT => {
                     let c: Commit = serde_json::from_slice(&body)?;
                     ensure!(c.parents.len() <= 2, "unsupported parents");
+                    // A false move can silently distort later three-way comparisons.
+                    // Check ordinary edges on full transfer/audit as well as on
+                    // sparse admission. Rewrites compose edges and are checked below.
+                    if c.origin == crate::Origin::Ordinary
+                        && let Some(edges) = &c.renames
+                        && !edges.is_empty()
+                    {
+                        let [parent] = c.parents.as_slice() else {
+                            anyhow::bail!("move without a unique parent")
+                        };
+                        let old = self.commit(parent)?.snapshot;
+                        let mut seen = BTreeSet::new();
+                        for (from, to) in edges {
+                            let source = self.lookup(&old, from)?.context("absent move source")?;
+                            ensure!(
+                                seen.insert(from)
+                                    && seen.insert(to)
+                                    && self.lookup(&old, to)?.is_none()
+                                    && self.lookup(&c.snapshot, from)?.is_none()
+                                    && self.lookup(&c.snapshot, to)? == Some(source),
+                                "invalid move {from} -> {to}"
+                            );
+                        }
+                    }
                     if let Some((rid, event)) = producers.get(&id, &c)? {
                         required.insert(rid.clone());
                         // Never expand from the first part of a split into a
@@ -353,7 +377,9 @@ impl Repo {
             self.put_json(REWRITE, event)?;
         }
         ensure!(
-            self.closure(&header.head, &relations, None)? == header.objects,
+            // Include existing producers: two valid but divergent bundles
+            // must not poison unrelated histories by reusing a rewrite ID.
+            self.closure(&header.head, &self.relations()?, None)? == header.objects,
             "incomplete or unrelated graph"
         );
         self.remember(

@@ -28,6 +28,46 @@ fn setup() -> Result<(TempDir, Repo, Repo, Tip)> {
 }
 
 #[test]
+fn diverged_backup_cannot_poison_prior_rewrite_origins() -> Result<()> {
+    let (tmp, hub, _, base) = setup()?;
+    let mut bundles = vec![];
+    for name in ["first-copy", "second-copy"] {
+        let path = tmp.path().join(name);
+        hub.archive_local(&base.head, &path)?;
+        // Simulate two independent restores of the same machine identity.
+        Connection::open(&path)?.execute(
+            "UPDATE identity SET actor='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+            [],
+        )?;
+        let source = Repo::open(path)?;
+        let task = source.branch("job", &base.head)?;
+        let head = source.rewrite(
+            "job",
+            &task,
+            "same-key",
+            Edit::Amend {
+                message: name.into(),
+                draft: None,
+            },
+        )?;
+        let mut data = Vec::new();
+        source.send(&head.head, &mut data)?;
+        bundles.push(data);
+    }
+    let first = hub.receive(bundles[0].as_slice(), "first")?;
+    let err = hub.receive(bundles[1].as_slice(), "second").unwrap_err();
+    assert!(
+        err.to_string().contains("ambiguous rewrite origin"),
+        "{err:#}"
+    );
+    assert_eq!(hub.successors(&base.head)?.len(), 1);
+    hub.audit_full(&first)?;
+    hub.audit_full(&base.head)?;
+    assert!(hub.submit("main", &first, "ok", &[])?.adopted.is_none());
+    Ok(())
+}
+
+#[test]
 fn superseded_verification_cannot_publish_even_after_reopen() -> Result<()> {
     let (tmp, hub, _, base) = setup()?;
     hub.submit("main", &base.head, "item", &[])?;

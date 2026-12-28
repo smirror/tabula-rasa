@@ -119,6 +119,15 @@ fn forged_path_declarations_or_moves_do_not_install_history() -> Result<()> {
     let path = tmp.path().join("forgery");
     hub.archive_local(&split.head, &path)?;
     let sender = Repo::open(path)?;
+    let invalid_move = sender.put_json(COMMIT, &forged)?;
+    assert!(
+        sender
+            .audit_full(&invalid_move)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid move")
+    );
+    assert!(sender.send(&invalid_move, Vec::new()).is_err());
     let mut first = sender.commit(&event.new[0])?;
     let mut second = sender.commit(&event.new[1])?;
     first.origin = Origin::Rewrite(event.intent()?);

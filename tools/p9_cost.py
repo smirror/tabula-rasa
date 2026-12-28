@@ -70,8 +70,15 @@ def summarize(cell, pairs):
 
 
 def compare(directory, suite):
-    matrix = suite == "matrix"
-    cells = itertools.product((4000, 40000, 400000), (1, 2, 10), (1, 4, 16)) if matrix else [(4000, 2, 1), (4000, 2, 4)]
+    matrix = suite != "primary"
+    if suite == "followup":
+        # Repeat every cell where the original matrix exceeded the 15% warning.
+        cells = [(4000, 2, 16), (40000, 1, 4), (40000, 1, 16), (40000, 2, 16),
+                 (40000, 10, 16), (400000, 1, 1), (400000, 1, 16)]
+    elif matrix:
+        cells = itertools.product((4000, 40000, 400000), (1, 2, 10), (1, 4, 16))
+    else:
+        cells = [(4000, 2, 1), (4000, 2, 4)]
     controls = {"p8": OUT / ("reference-extra" if matrix else "reference-record"),
                 "p9": ROOT / "target/release/examples/p9_record"}
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
@@ -85,7 +92,7 @@ def compare(directory, suite):
         for i, cell in enumerate(cells):
             pairs = []
             seed = Path(scratch) / str(cell[0]) if matrix else None
-            for pair in range(1 if matrix else 5):
+            for pair in range(1 if suite == "matrix" else 5):
                 order = APIS if (pair + i) % 2 == 0 else APIS[::-1]
                 pairs.append({api: sample(directory, api, cell, pair, 21 if matrix else 51, seed, controls[api],
                                           revision if api == "p9" else "2ef86a48") for api in order})
@@ -116,7 +123,7 @@ if __name__ == "__main__":
         raise RuntimeError("assertions required")
     signal.signal(signal.SIGTERM, stop)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("primary", "matrix", "table"))
+    parser.add_argument("suite", choices=("primary", "matrix", "followup", "table"))
     parser.add_argument("label")
     args = parser.parse_args()
     destination = OUT / Path(args.label).name

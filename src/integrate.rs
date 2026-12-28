@@ -46,6 +46,30 @@ pub struct PhaseStats {
     pub us: u128,
 }
 
+#[test]
+fn unversioned_proof_is_readable_but_cannot_start_a_new_publication() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = Repo::init(tmp.path().join("legacy"))?;
+    let initial = repo.tip("main")?;
+    let candidate = repo.propose("main", &initial.head)?;
+    let snapshot = repo.commit(&initial.head)?.snapshot;
+    let legacy=repo.put_json(VERIFIED,&serde_json::json!({"candidate":candidate,"snapshot":snapshot,"inputs":[],"absent":[],"command":["/usr/bin/true"]}))?;
+    repo.db
+        .execute_batch("CREATE TABLE failed_checks(candidate TEXT PRIMARY KEY,inputs TEXT)")?;
+    repo.db
+        .execute("INSERT INTO failed_checks VALUES(?,'[]')", [&candidate])?;
+    assert_eq!(repo.verification(&legacy)?.attempt, 0);
+    let error = repo.adopt(&legacy, "publish").unwrap_err();
+    assert!(
+        error.to_string().contains("legacy verification"),
+        "{error:#}"
+    );
+    assert_eq!(repo.tip("main")?, initial);
+    let fresh = repo.verify(&candidate, &[], &["/usr/bin/true".into()])?;
+    repo.adopt(&fresh, "publish")?;
+    Ok(())
+}
+
 /// A bounded, connection-local read cache, never a completeness proof.
 #[derive(Default)]
 pub(crate) struct Ancestry {
@@ -237,21 +261,23 @@ impl Repo {
     pub fn verification(&self, id: &str) -> Result<Verification> {
         Ok(serde_json::from_slice(&self.get(VERIFIED, id)?)?)
     }
-    /// Run a trusted local command, never commands received through synchronization.
-    /// This isolates inputs, not processes. Only input files named here are supplied.
     fn start_check(&self, id: &str) -> Result<i64> {
         // Persist invalidation *before* invoking the command. No writer lock
         // spans execution. A later check may supersede a slow earlier one.
         let tx = self.write()?;
         self.db.execute_batch(CHECK_ATTEMPTS)?;
-        let attempt=self.db.query_row("INSERT INTO check_attempts VALUES(?,1) ON CONFLICT(candidate) DO UPDATE SET attempt=attempt+1 RETURNING attempt",[id],|r|r.get(0))?;
+        let attempt=self.db.query_row(
+            "INSERT INTO check_attempts VALUES(?,1) ON CONFLICT(candidate) DO UPDATE SET attempt=attempt+1 RETURNING attempt",
+            [id],|r|r.get(0),
+        )?;
         tx.commit()?;
         Ok(attempt)
     }
     pub(crate) fn check_attempt(&self, id: &str, expected: i64) -> Result<()> {
-        // P8 evidence has no attempt number. It is valid only if there has
-        // been no subsequent verification of this candidate.
-        self.db.execute_batch(CHECK_ATTEMPTS)?;
+        // Older versions did not reliably track failures. Keep their evidence
+        // readable and adopted requests replayable, but demand a fresh proof
+        // for any new publication, even if no attempt row exists yet.
+        ensure!(expected > 0, "legacy verification; verify again");
         let current: i64 = self.db.query_row(
             "SELECT COALESCE((SELECT attempt FROM check_attempts WHERE candidate=?),0)",
             [id],
@@ -260,6 +286,8 @@ impl Repo {
         ensure!(current == expected, "superseded verification; verify again");
         Ok(())
     }
+    /// Run a trusted local command, never commands received through synchronization.
+    /// This isolates inputs, not processes. Only input files named here are supplied.
     pub fn verify(&self, id: &str, paths: &[String], command: &[String]) -> Result<Id> {
         self.verify_inputs(id, paths, &[], command)
     }
