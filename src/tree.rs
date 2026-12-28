@@ -58,18 +58,24 @@ impl Repo {
         Ok(serde_json::from_slice(&self.get(NODE, id)?)?)
     }
     pub(crate) fn lookup(&self, root: &str, p: &str) -> Result<Option<File<Id>>> {
-        self.lookup_mode(root, p, true)
+        self.lookup_with(root, p, true, |id, _| self.node(id))
     }
     /// Exact file membership for comparing trees. A directory is not a file;
     /// addition safety is checked on the resulting tree, after all deletions.
     pub(crate) fn entry_at(&self, root: &str, p: &str) -> Result<Option<File<Id>>> {
-        self.lookup_mode(root, p, false)
+        self.lookup_with(root, p, false, |id, _| self.node(id))
     }
-    fn lookup_mode(&self, root: &str, p: &str, strict: bool) -> Result<Option<File<Id>>> {
+    pub(crate) fn lookup_with(
+        &self,
+        root: &str,
+        p: &str,
+        strict: bool,
+        mut load: impl FnMut(&str, &str) -> Result<Node>,
+    ) -> Result<Option<File<Id>>> {
         crate::check_path(p)?;
         self.count(|s| s.path_lookups += 1);
-        let mut node = self.node(root)?;
-        for edge in p.bytes() {
+        let mut node = load(root, "")?;
+        for (offset, edge) in p.bytes().enumerate() {
             ensure!(
                 !strict || edge != b'/' || node.file.is_none(),
                 "file is an ancestor: {p}"
@@ -77,7 +83,7 @@ impl Repo {
             let Some(id) = node.children.get(&edge) else {
                 return Ok(None);
             };
-            node = self.node(id)?;
+            node = load(id, &p[..=offset])?;
         }
         ensure!(
             !strict || !node.children.contains_key(&b'/'),

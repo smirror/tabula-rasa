@@ -1,7 +1,11 @@
 //! Contracts shared by the reference model and the persistent implementation.
 mod cert;
+mod diff;
 mod discovery;
+mod file_log;
+pub use diff::{ContentDelta, PathDelta, WorkState, WorkStatus};
 pub use discovery::Discovery;
+pub use file_log::{FileCursor, FileEvent, FileLog};
 mod fetch;
 mod history;
 mod integrate;
