@@ -143,17 +143,8 @@ impl Repo {
         (self.commit(&candidate.head).ok()?.snapshot == old.snapshot).then_some(old)
     }
 
-    /// A prior proof is a hint, never a substitute for reading this snapshot.
-    /// Only the first attempt on another candidate can skip pure evaluation.
-    pub fn verify_rule(&self, id: &str, rule: &Rule, prior: Option<&str>) -> Result<Checked> {
-        let epoch = self.epoch()?;
-        let candidate = self.candidate(id)?;
-        let attempt = self.start_check(id)?;
-        #[cfg(feature = "hub-trials")]
-        if self.hub_guard.get().is_some() {
-            crate::hub::trials::gate("during-check");
-        }
-        let snapshot = self.commit(&candidate.head)?.snapshot;
+    fn observe_rule(&self, head: &str, rule: &Rule) -> Result<(Id, Vec<String>, Evidence)> {
+        let snapshot = self.commit(head)?.snapshot;
         let mut paths: BTreeSet<_> = rule.required.iter().cloned().collect();
         if let Some(pair) = &rule.forbid_pair {
             paths.extend(pair.iter().map(|(path, _)| path.clone()));
@@ -172,13 +163,35 @@ impl Repo {
                 Some(file) => {
                     // get checks both kind and digest even on a reuse hit.
                     self.get(BLOB, &file.data)?;
-                    let identity = self.file_identity(&candidate.head, path)?;
+                    let identity = self.file_identity(head, path)?;
                     Some((file, identity.file_id))
                 }
                 None => None,
             };
             evidence.insert(path.clone(), observed);
         }
+        Ok((snapshot, inputs, evidence))
+    }
+
+    pub(crate) fn decision_inputs(&self, head: &str, rule: &Rule) -> Result<Id> {
+        let (_, _, evidence) = self.observe_rule(head, rule)?;
+        Ok(digest(
+            "decision-inputs",
+            &serde_json::to_vec(&(ENGINE, rule, evidence))?,
+        ))
+    }
+
+    /// A prior proof is a hint, never a substitute for reading this snapshot.
+    /// Only the first attempt on another candidate can skip pure evaluation.
+    pub fn verify_rule(&self, id: &str, rule: &Rule, prior: Option<&str>) -> Result<Checked> {
+        let epoch = self.epoch()?;
+        let candidate = self.candidate(id)?;
+        let attempt = self.start_check(id)?;
+        #[cfg(feature = "hub-trials")]
+        if self.hub_guard.get().is_some() {
+            crate::hub::trials::gate("during-check");
+        }
+        let (snapshot, inputs, evidence) = self.observe_rule(&candidate.head, rule)?;
         let check = Verification {
             candidate: id.into(),
             attempt,
@@ -212,6 +225,9 @@ impl Repo {
         if let Err(error) = rule.evaluate(&check.inputs, &evidence) {
             if !candidate.submissions.is_empty() {
                 self.note_failure(id, attempt, &check.inputs, &check.absent)?;
+                if self.hub_guard.get().is_some() {
+                    self.remember_rejection(id, attempt, &check)?;
+                }
             }
             return Err(error.context("verification failed"));
         }

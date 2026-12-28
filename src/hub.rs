@@ -1,6 +1,7 @@
 //! Authenticated hub operations. The transport supplies a CA-verified leaf;
 //! there is deliberately no principal, command or policy in the wire request.
 mod policy;
+mod review;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "hub-trials")]
@@ -28,6 +29,26 @@ pub enum Call {
     },
     Status {
         request: String,
+    },
+    /// Retrieve the outstanding paths for one of your own receipts.
+    Inspect {
+        request: String,
+    },
+    /// Record a JSON path→file/null map for this comparison; never publishes.
+    Answer {
+        request: String,
+        ticket: Id,
+        answer: String,
+    },
+    /// Replace only your own failed verification inputs; needs a new check.
+    Correct {
+        request: String,
+        candidate: Id,
+        answer: String,
+    },
+    /// Operator: select a specific fully qualified receipt, respecting dependencies.
+    Select {
+        receipt: String,
     },
     /// Select eligible work; this neither verifies nor publishes it.
     Prepare {
@@ -66,6 +87,10 @@ impl Repo {
           CREATE TABLE IF NOT EXISTS hub_candidates(
             id TEXT NOT NULL, revision INTEGER NOT NULL, answers TEXT NOT NULL,
             PRIMARY KEY(id,revision)) WITHOUT ROWID;
+          CREATE TABLE IF NOT EXISTS hub_failures(
+            candidate TEXT NOT NULL, revision INTEGER NOT NULL, attempt INTEGER NOT NULL,
+            request TEXT NOT NULL, scope TEXT NOT NULL,
+            PRIMARY KEY(candidate,revision,request)) WITHOUT ROWID;
           CREATE TABLE IF NOT EXISTS hub_proofs(
             id TEXT PRIMARY KEY, revision INTEGER NOT NULL, verifier TEXT NOT NULL) WITHOUT ROWID;",
         )?;
@@ -175,6 +200,10 @@ impl Repo {
                 Call::Tip => "tip",
                 Call::Submit { .. } => "submit",
                 Call::Status { .. } => "status",
+                Call::Inspect { .. } => "inspect",
+                Call::Answer { .. } => "answer",
+                Call::Correct { .. } => "correct",
+                Call::Select { .. } => "select",
                 Call::Prepare { .. } => "prepare",
                 Call::Check { .. } => "check",
                 Call::Publish { .. } => "publish",
@@ -218,22 +247,47 @@ impl Repo {
                 }
                 Ok(json!(receipt))
             }
+            Call::Inspect { request } => self.inspect_receipt(s, &request),
+            Call::Answer {
+                request,
+                ticket,
+                answer,
+            } => {
+                let item = self.owned_pending(s, &request)?;
+                self.answer_managed(&item.request, &ticket, &serde_json::from_str(&answer)?)?;
+                Ok(json!({"accepted":true}))
+            }
+            Call::Correct {
+                request,
+                candidate,
+                answer,
+            } => self.correct_receipt(s, &request, &candidate, &serde_json::from_str(&answer)?),
+            Call::Select { receipt } => {
+                s.require("verify")?;
+                s.require("read")?;
+                let mut b = self.select_one(s, &receipt)?;
+                self.register_batch(s, &b)?;
+                b.details.clear();
+                Ok(json!(b))
+            }
             Call::Prepare { limit } => {
                 s.require("verify")?;
                 s.require("read")?;
-                let batch = self.managed_batch(s, limit)?;
+                let mut batch = self.managed_batch(s, limit)?;
                 self.register_batch(s, &batch)?;
+                batch.details.clear();
                 Ok(json!(batch))
             }
             Call::Retry { proof } => {
                 s.require("verify")?;
                 s.require("read")?;
                 let old = self.managed_proof(s, &proof)?;
-                let next = match self.retry_batch(&proof)? {
+                let mut next = match self.retry_batch(&proof)? {
                     Some(b) => b,
                     None => self.managed_batch(s, old.submissions.len())?,
                 };
                 self.register_batch(s, &next)?;
+                next.details.clear();
                 Ok(json!(next))
             }
             Call::Check { candidate, prior } => {

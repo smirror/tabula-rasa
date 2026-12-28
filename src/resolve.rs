@@ -10,6 +10,8 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod managed;
+
 const CONFLICT: &str = "conflict";
 const DECISION: &str = "decision";
 
@@ -376,6 +378,9 @@ impl Repo {
     /// Return either a fresh merge using an exact prior answer or a local
     /// ticket with only the disputed data. No decision crosses a store boundary.
     pub(crate) fn review(&self, mut ticket: Ticket, automatic: &Answer) -> Result<Review> {
+        if self.hub_guard.get().is_some() {
+            return self.review_managed(ticket, automatic);
+        }
         let tx = self.write()?;
         ticket.plan.patch.extend(self.store_answer(automatic)?);
         let key = ticket.key()?;
@@ -406,6 +411,10 @@ impl Repo {
         }
         let id = self.put_json(CONFLICT, &ticket)?;
         tx.commit()?;
+        self.pending_review(ticket, id)
+    }
+
+    fn pending_review(&self, ticket: Ticket, id: Id) -> Result<Review> {
         let mut paths = BTreeMap::new();
         let right = ticket.item.source;
         for (p, entry) in ticket.plan.paths {

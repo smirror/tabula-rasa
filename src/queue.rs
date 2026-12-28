@@ -183,6 +183,10 @@ impl Repo {
         self.pick_batch("main", limit, expected, todo, None)
     }
 
+    pub(crate) fn batch_item(&self, item: Submission) -> Result<Batch> {
+        self.pick_batch("main", 1, self.tip("main")?, vec![item], None)
+    }
+
     fn decode_pending(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Submission>> {
         let mut todo = Vec::new();
         while let Some(row) = rows.next()? {
