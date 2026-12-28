@@ -1,7 +1,7 @@
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use tabula_rasa::{work, Change, Edit, Plan, Repo, Tip};
+use tabula_rasa::{Change, Edit, Plan, Repo, Tip, work};
 
 #[derive(Parser)]
 #[command(about = "Scoped snapshot VCS (Unix prototype)")]
@@ -52,10 +52,11 @@ enum Cmd {
     Candidate {
         id: String,
     },
-    /// Run a trusted local check: verify ID PATH... -- PROGRAM ARGS...
+    /// Verify files or --absent PATH. Omit all paths only for an empty snapshot.
     Verify {
         id: String,
-        #[arg(required = true)]
+        #[arg(long)]
+        absent: Vec<String>,
         paths: Vec<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -66,6 +67,13 @@ enum Cmd {
     Adopt {
         proof: String,
         request: String,
+    },
+    /// Fetch just the given paths, their proofs and their contents.
+    FetchPaths {
+        source: PathBuf,
+        id: String,
+        #[arg(required = true)]
+        paths: Vec<String>,
     },
     /// Bring in just the metadata of one version from another store.
     FetchIndex {
@@ -89,6 +97,9 @@ enum Cmd {
     Check {
         task: String,
         root: PathBuf,
+        /// Require the generation of the pinned task before reading the view.
+        #[arg(long)]
+        at: Option<i64>,
         #[arg(long)]
         delete: Vec<String>,
         #[arg(long, value_name = "OLD:NEW")]
@@ -180,9 +191,17 @@ fn main() -> Result<()> {
         }
         Cmd::Propose { target, source } => print(repo.propose(&target, &source)?),
         Cmd::Candidate { id } => print(repo.candidate(&id)?),
-        Cmd::Verify { id, paths, command } => print(repo.verify(&id, &paths, &command)?),
+        Cmd::Verify {
+            id,
+            paths,
+            absent,
+            command,
+        } => print(repo.verify_inputs(&id, &paths, &absent, &command)?),
         Cmd::Proof { id } => print(repo.verification(&id)?),
         Cmd::Adopt { proof, request } => print(repo.adopt(&proof, &request)?),
+        Cmd::FetchPaths { source, id, paths } => {
+            repo.fetch_paths(&Repo::open(source)?, &id, &paths)
+        }
         Cmd::FetchIndex { source, id } => repo.fetch_index(&Repo::open(source)?, &id),
         Cmd::FetchBody { source, id, path } => repo.fetch_body(&Repo::open(source)?, &id, &path),
         Cmd::Tip { task } => print(repo.tip(&task)?),
@@ -190,10 +209,16 @@ fn main() -> Result<()> {
         Cmd::Check {
             task,
             root,
+            at,
             delete,
             rename,
             paths,
         } => {
+            let expected = repo.tip(&task)?;
+            ensure!(
+                at.is_none_or(|g| g == expected.generation),
+                "stale view generation"
+            );
             let mut edits = vec![];
             for p in paths {
                 let f = work::read(&root, &p)?;
@@ -208,7 +233,9 @@ fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("expected OLD:NEW"))?;
                 edits.push(Change::Rename(a.into(), b.into()));
             }
-            print(repo.confirm(&task, edits)?)
+            let plan = repo.confirm(&task, edits)?;
+            ensure!(plan.expected == expected, "tip changed during confirmation");
+            print(plan)
         }
         Cmd::Record {
             plan,

@@ -1,10 +1,10 @@
 //! Persistent byte radix tree. A directory exists iff its '/' edge exists.
 //! Batch path copying writes each affected prefix at most once.
 use crate::{
-    store::{BLOB, NODE},
     File, Id, Repo,
+    store::{BLOB, NODE},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -59,11 +59,11 @@ impl Repo {
         depth: usize,
     ) -> Result<Option<Id>> {
         let mut n = id.map(|k| self.node(k)).transpose()?.unwrap_or_default();
-        if let Some((p, file)) = edits.first() {
-            if p.len() == depth {
-                n.file = (*file).clone();
-                edits = &edits[1..];
-            }
+        if let Some((p, file)) = edits.first()
+            && p.len() == depth
+        {
+            n.file = (*file).clone();
+            edits = &edits[1..];
         }
         while let Some((p, _)) = edits.first() {
             let edge = p[depth];

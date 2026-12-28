@@ -1,6 +1,6 @@
 //! Cooperative single-writer, local Unix directories. Never replace an existing entry.
-use crate::{check_path, store::MAX_BYTES, File};
-use anyhow::{ensure, Result};
+use crate::{File, check_path, store::MAX_BYTES};
+use anyhow::{Result, ensure};
 use std::{
     fs,
     io::{Read, Write},
@@ -26,6 +26,21 @@ fn local(root: &Path, p: &str, create: bool) -> Result<PathBuf> {
         }
     }
     Ok(path)
+}
+
+pub(crate) fn check_absent(root: &Path, p: &str) -> Result<()> {
+    check_path(p)?;
+    ensure!(root.symlink_metadata()?.is_dir(), "invalid input root");
+    let mut path = root.to_owned();
+    for segment in p.split('/') {
+        path.push(segment);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+            Ok(m) => ensure!(m.is_dir(), "verification created or redirected {p}"),
+        }
+    }
+    anyhow::bail!("verification created {p}")
 }
 
 pub fn read(root: &Path, p: &str) -> Result<File<Vec<u8>>> {

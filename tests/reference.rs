@@ -1,4 +1,4 @@
-use tabula_rasa::{reference::*, Change::*, File};
+use tabula_rasa::{Change::*, File, reference::*};
 
 #[test]
 fn selected_only_and_atomic_rename() {

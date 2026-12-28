@@ -1,5 +1,11 @@
-use crate::{store::COMMIT, tree::Patch, work, Commit, Id, Repo, Tip, View};
-use anyhow::{bail, ensure, Context, Result};
+use crate::{
+    Commit, Id, Repo, Tip, View,
+    history::Producers,
+    store::COMMIT,
+    tree::{Index, Patch},
+    work,
+};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -23,27 +29,102 @@ pub struct Verification {
     pub candidate: Id,
     pub snapshot: Id,
     pub inputs: Vec<String>,
+    #[serde(default)]
+    pub absent: Vec<String>,
     pub command: Vec<String>,
 }
 
+type Moves = BTreeSet<(String, String)>;
+
+// A deletion of x in both snapshots does not prove agreement: one side
+// might have moved x. Compare explicit edges before merging path values.
+fn check_moves(
+    moves: &Moves,
+    peers: &Moves,
+    base: &Index,
+    ours: &Index,
+    theirs: &Index,
+) -> Result<()> {
+    let touched: BTreeSet<_> = peers.iter().flat_map(|(from, to)| [from, to]).collect();
+    for edge in moves {
+        let (from, to) = edge;
+        let same = peers.contains(edge);
+        for path in [from, to] {
+            let intersects = touched.contains(path);
+            if same {
+                ensure!(
+                    ours.get(path) == theirs.get(path),
+                    "conflict after rename {from} -> {to}: {path}"
+                );
+            } else {
+                ensure!(
+                    !intersects && base.get(path) == theirs.get(path),
+                    "conflict with rename {from} -> {to}: {path}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Repo {
-    /// Missing history is not an empty merge base. Reject criss-cross ambiguity.
-    fn ancestors(&self, head: &str) -> Result<HashMap<Id, Vec<Id>>> {
+    /// Physical parents decide fast-forwards. For three-way comparisons, trace
+    /// edits through their snapshot inputs instead: an amend's physical parent
+    /// can predate the very file that two drafts are changing.
+    fn ancestors(
+        &self,
+        head: &str,
+        producers: Option<&Producers<'_>>,
+    ) -> Result<HashMap<Id, Vec<Id>>> {
         let mut seen = HashMap::new();
         let mut stack = vec![head.to_string()];
         while let Some(id) = stack.pop() {
             if seen.contains_key(&id) {
                 continue;
             }
-            let parents = self.commit(&id)?.parents;
+            let commit = self.commit(&id)?;
+            let producer = match producers {
+                None => None,
+                Some(events) => events.get(&id, &commit)?,
+            };
+            let parents = if let Some((_, edit)) = producer {
+                let input = edit.comparison_input(&id)?;
+                ensure!(
+                    self.commit(input)?.snapshot == commit.snapshot,
+                    "inconsistent rewrite input: {id}"
+                );
+                vec![input.clone()]
+            } else {
+                commit.parents
+            };
             stack.extend(parents.iter().cloned());
             seen.insert(id, parents);
         }
         Ok(seen)
     }
-    fn merge_base(&self, left: &str, right: &str) -> Result<Id> {
-        let a = self.ancestors(left)?;
-        let b = self.ancestors(right)?;
+    // Only commits exclusive to this side contribute edges. A merge carries
+    // both parent histories, so do not stop at the first merge commit.
+    fn moves_since(
+        &self,
+        ours: &HashMap<Id, Vec<Id>>,
+        theirs: &HashMap<Id, Vec<Id>>,
+    ) -> Result<Moves> {
+        let mut moves = Moves::new();
+        for id in ours.keys().filter(|id| !theirs.contains_key(*id)) {
+            let c = self.commit(id)?;
+            // Rewrites repeat their inputs' rename metadata. Count only the
+            // original edges, or a move before the base looks like a new one.
+            if c.origin == crate::Origin::Ordinary && c.parents.len() == 1 {
+                moves.extend(c.renames.context("missing rename provenance")?);
+            }
+        }
+        Ok(moves)
+    }
+    fn merge_base(&self, left: &str, right: &str) -> Result<(Id, Moves, Moves)> {
+        let events = self.relations()?;
+        let producers = Producers::new(&events)?;
+        let a = self.ancestors(left, Some(&producers))?;
+        let b = self.ancestors(right, Some(&producers))?;
         let mut common: BTreeSet<_> = a.keys().filter(|id| b.contains_key(*id)).collect();
         for (id, parents) in &a {
             if b.contains_key(id) {
@@ -53,20 +134,33 @@ impl Repo {
             }
         }
         ensure!(common.len() == 1, "ambiguous or missing merge base");
-        Ok(common.pop_first().unwrap().clone())
+        let base = common.pop_first().unwrap().clone();
+        Ok((base, self.moves_since(&a, &b)?, self.moves_since(&b, &a)?))
     }
     /// Prepare an integration without moving either ref. Inputs are immutable IDs.
     pub fn propose(&self, target: &str, source: &str) -> Result<Id> {
         let expected = self.tip(target)?;
-        let base = self.merge_base(&expected.head, source)?;
-        let head = if base == expected.head {
-            source.into()
-        } else if base == source {
-            expected.head.clone()
+        // Logical ancestry is not permission to discard a physical parent.
+        // Only a real fast-forward needs no comparison of the two histories.
+        let (base, head) = if self.ancestors(source, None)?.contains_key(&expected.head) {
+            (expected.head.clone(), source.into())
+        } else if self.ancestors(&expected.head, None)?.contains_key(source) {
+            (source.into(), expected.head.clone())
         } else {
+            let (base, left_moves, right_moves) = self.merge_base(&expected.head, source)?;
             let ancestor = self.index(&base)?;
             let left = self.index(&expected.head)?;
             let right = self.index(source)?;
+            let validate = || -> Result<()> {
+                check_moves(&left_moves, &right_moves, &ancestor, &left, &right)?;
+                check_moves(&right_moves, &left_moves, &ancestor, &right, &left)
+            };
+            validate().with_context(|| {
+                format!(
+                    "rename conflict: base={base}, left={}, right={source}",
+                    expected.head
+                )
+            })?;
             let mut patch = Patch::new();
             for p in ancestor.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
                 let (a, l, r) = (ancestor.get(p), left.get(p), right.get(p));
@@ -91,10 +185,12 @@ impl Repo {
                     author: self.actor.clone(),
                     message: format!("merge into {target}"),
                     operation: "merge".into(),
+                    origin: crate::Origin::Ordinary,
+                    renames: None,
                 },
             )?;
             tx.commit()?;
-            merged
+            (base, merged)
         };
         self.put_json(
             CANDIDATE,
@@ -116,9 +212,33 @@ impl Repo {
     /// Run a trusted local command, never commands received through synchronization.
     /// This isolates inputs, not processes. Only input files named here are supplied.
     pub fn verify(&self, id: &str, paths: &[String], command: &[String]) -> Result<Id> {
+        self.verify_inputs(id, paths, &[], command)
+    }
+    /// Missing local objects do not prove absence. Zero declared inputs are
+    /// allowed only for the empty tree; never validate a nonempty tree that way.
+    pub fn verify_inputs(
+        &self,
+        id: &str,
+        paths: &[String],
+        absent: &[String],
+        command: &[String],
+    ) -> Result<Id> {
         let candidate = self.candidate(id)?;
         let program = command.first().context("missing command")?;
-        ensure!(!paths.is_empty(), "explicit inputs required");
+        let snapshot = self.commit(&candidate.head)?.snapshot;
+        if paths.is_empty() && absent.is_empty() {
+            let root = self.node(&snapshot)?;
+            ensure!(
+                root.file.is_none() && root.children.is_empty(),
+                "explicit inputs required for nonempty tree"
+            );
+        }
+        for path in absent {
+            ensure!(
+                self.lookup(&snapshot, path)?.is_none(),
+                "expected absent: {path}"
+            );
+        }
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("in");
         let out = dir.path().join("out");
@@ -147,13 +267,22 @@ impl Repo {
                 "verification changed {p}"
             );
         }
-        let snapshot = self.commit(&candidate.head)?.snapshot;
+        if paths.is_empty() && absent.is_empty() {
+            ensure!(
+                std::fs::read_dir(&root)?.next().is_none(),
+                "verification changed empty tree"
+            );
+        }
+        for p in absent {
+            work::check_absent(&root, p)?;
+        }
         self.put_json(
             VERIFIED,
             &Verification {
                 candidate: id.into(),
                 snapshot,
                 inputs: paths.to_vec(),
+                absent: absent.to_vec(),
                 command: command.to_vec(),
             },
         )

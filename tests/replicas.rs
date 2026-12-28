@@ -72,9 +72,10 @@ fn a08_split_squash_amend_undo_preserve_other_tasks() -> Result<()> {
     let undo = Edit::Undo {
         request: "amend".into(),
     };
-    assert!(r
-        .rewrite("other", &independent, "bad", undo.clone())
-        .is_err());
+    assert!(
+        r.rewrite("other", &independent, "bad", undo.clone())
+            .is_err()
+    );
     let restored = r.rewrite("work", &amended, "undo", undo.clone())?;
     assert_eq!(restored.head, squash.head);
     assert_ne!(restored.generation, squash.generation);
@@ -105,9 +106,11 @@ fn a08_two_offline_amends_are_distinct_operations() -> Result<()> {
     for r in [&a, &b] {
         let alternatives = r.successors(&base.head)?;
         assert_eq!(alternatives.len(), 2);
-        assert!(alternatives
-            .iter()
-            .all(|e| e.old.len() == 1 && e.new.len() == 1));
+        assert!(
+            alternatives
+                .iter()
+                .all(|e| e.old.len() == 1 && e.new.len() == 1)
+        );
         assert_eq!(r.commit(&b1.head)?.message, "right");
         assert_eq!(r.commit(&a1.head)?.message, "left");
     }

@@ -1,11 +1,11 @@
 use anyhow::Result;
 use std::{
     fs,
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     sync::{Arc, Barrier},
 };
-use tabula_rasa::{work, Change, File, Repo, Tip};
+use tabula_rasa::{Change, File, Repo, Tip, work};
 
 fn setup(root: &Path) -> Result<(Repo, Tip)> {
     let r = Repo::init(root.join("db"))?;
@@ -65,7 +65,14 @@ fn a03_parallel_records_and_a11_fixed_inputs() -> Result<()> {
     assert_eq!(repo.read(&a.head, "y")?.data, b"y");
     assert_eq!(repo.read(&b.head, "x")?.data, b"x");
     let first = repo.propose("feature", &a.head)?;
-    let proof=repo.verify(&first,&["x".into(),"y".into(),"dep".into()],&shell("test \"$(cat x y dep)\" = x4ydep; test ! -e unrelated; echo ok > \"$TABULA_OUT/result\""))?;
+    let check_inputs = shell(
+        r#"test "$(cat x y dep)" = x4ydep; test ! -e unrelated; echo ok > "$TABULA_OUT/result""#,
+    );
+    let proof = repo.verify(
+        &first,
+        &["x".into(), "y".into(), "dep".into()],
+        &check_inputs,
+    )?;
     let check = repo.verification(&proof)?;
     assert_eq!(check.snapshot, repo.commit(&a.head)?.snapshot);
     assert_eq!(check.inputs.len(), 3);
@@ -112,10 +119,11 @@ fn a04_a05_private_copies_editor_saves_and_links() -> Result<()> {
     }
     assert_eq!(fs::read(a.join("x"))?, b"in-place");
     let partial = root.join("partial");
-    assert!(repo
-        .view("a")?
-        .expand(&repo, &partial, &["x".into(), "absent".into()])
-        .is_err());
+    assert!(
+        repo.view("a")?
+            .expand(&repo, &partial, &["x".into(), "absent".into()])
+            .is_err()
+    );
     assert!(!partial.exists());
     Ok(())
 }

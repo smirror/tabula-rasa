@@ -1,6 +1,6 @@
 //! Intentionally slow oracle: no object IDs, sharing, index or workspace I/O.
-use crate::{scope, Change, File};
-use anyhow::{ensure, Result};
+use crate::{Change, File, scope};
+use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Snapshot = BTreeMap<String, File<Vec<u8>>>;

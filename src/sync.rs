@@ -1,18 +1,19 @@
 //! Offline transport between trusted peers. No refs, commands or verification
 //! receipts cross the boundary. Frames may arrive in any dependency order.
 use crate::{
-    history::REWRITE,
-    store::{digest, BLOB, COMMIT, MAX_BYTES, NODE},
-    Commit, Id, Repo, Rewrite, Tip,
+    Commit, Edit, Id, Origin, Repo, Rewrite, Tip,
+    history::{Producers, REWRITE},
+    store::{BLOB, COMMIT, MAX_BYTES, NODE, digest},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
 };
 
-const MAGIC: &[u8; 8] = b"TABULA01";
+// Older clients cannot enforce mandatory history dependencies.
+const MAGIC: &[u8; 8] = b"TABULA02";
 const MAX_OBJECTS: usize = 2_000_000;
 const MAX_TRANSFER: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -32,10 +33,8 @@ impl Repo {
         head: &str,
         events: &[(Id, Rewrite)],
     ) -> Result<BTreeMap<Id, (String, usize)>> {
-        let mut by_result: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (id, event) in events {
-            by_result.entry(&event.result.head).or_default().push(id);
-        }
+        let producers = Producers::new(events)?;
+        let mut required = BTreeSet::new();
         let mut pending = vec![(COMMIT, head.to_owned())];
         let mut found = BTreeMap::<Id, (String, usize)>::new();
         while let Some((kind, id)) = pending.pop() {
@@ -48,11 +47,17 @@ impl Repo {
                 COMMIT => {
                     let c: Commit = serde_json::from_slice(&body)?;
                     ensure!(c.parents.len() <= 2, "unsupported parents");
+                    if let Some((rid, event)) = producers.get(&id, &c)? {
+                        required.insert(rid.clone());
+                        // Never expand from the first part of a split into a
+                        // later, unrequested tip. Its event must be reachable
+                        // from the chosen history independently.
+                        if event.result.head == id {
+                            pending.push((REWRITE, rid.clone()));
+                        }
+                    }
                     pending.push((NODE, c.snapshot));
                     pending.extend(c.parents.into_iter().map(|p| (COMMIT, p)));
-                    if let Some(ids) = by_result.get(id.as_str()) {
-                        pending.extend(ids.iter().map(|rid| (REWRITE, (*rid).to_owned())));
-                    }
                 }
                 NODE => {
                     let n: crate::tree::Node = serde_json::from_slice(&body)?;
@@ -72,7 +77,69 @@ impl Repo {
                             && r.old.last() == Some(&r.expected.head),
                         "invalid relation"
                     );
-                    pending.extend(r.old.into_iter().chain(r.new).map(|c| (COMMIT, c)));
+                    ensure!(
+                        r.expected.generation.checked_add(1) == Some(r.result.generation),
+                        "invalid rewrite generation"
+                    );
+                    let output = self.commit(&r.result.head)?;
+                    ensure!(
+                        output.author == r.actor
+                            && output.operation == r.request
+                            && output.origin == Origin::Rewrite(r.intent()?),
+                        "rewrite producer mismatch"
+                    );
+                    let prior = self.commit(&r.expected.head)?;
+                    ensure!(prior.parents.len() == 1, "invalid rewrite parent");
+                    match &r.edit {
+                        Edit::Split { .. } => {
+                            ensure!(
+                                r.old.len() == 1
+                                    && r.new.len() == 2
+                                    && output.parents == r.new[..1],
+                                "invalid split dependency"
+                            );
+                            let first = self.commit(&r.new[0])?;
+                            ensure!(
+                                first.parents == prior.parents
+                                    && first.author == r.actor
+                                    && first.operation == r.request
+                                    && first.origin == output.origin
+                                    && output.snapshot == prior.snapshot,
+                                "inconsistent split"
+                            );
+                        }
+                        Edit::Squash { .. } => {
+                            ensure!(
+                                r.new.len() == 1
+                                    && r.old.len() == 2
+                                    && prior.parents == r.old[..1]
+                                    && self.commit(&r.old[0])?.parents == output.parents
+                                    && output.snapshot == prior.snapshot,
+                                "invalid squash dependency"
+                            );
+                        }
+                        Edit::Amend { draft, .. } => {
+                            ensure!(
+                                r.old.len() == 1
+                                    && r.new.len() == 1
+                                    && output.parents == prior.parents,
+                                "invalid amend dependency"
+                            );
+                            if let Some(draft) = draft {
+                                let input = self.commit(draft)?;
+                                ensure!(
+                                    input.parents == r.old && input.snapshot == output.snapshot,
+                                    "invalid draft dependency"
+                                );
+                                pending.push((COMMIT, draft.clone()));
+                            } else {
+                                ensure!(output.snapshot == prior.snapshot, "invalid amendment");
+                            }
+                        }
+                        Edit::Undo { .. } => anyhow::bail!("undo is local only"),
+                    }
+                    // New versions are already on the selected parent chain.
+                    pending.extend(r.old.into_iter().map(|c| (COMMIT, c)));
                 }
                 BLOB => {}
                 _ => anyhow::bail!("unknown type"),
@@ -80,10 +147,14 @@ impl Repo {
             found.insert(id, (kind.to_owned(), body.len()));
             ensure!(found.len() <= MAX_OBJECTS, "too many objects");
         }
+        ensure!(
+            required.iter().all(|rid| found.contains_key(rid)),
+            "incomplete split; select its final version"
+        );
         Ok(found)
     }
     pub(crate) fn require_complete(&self, head: &str) -> Result<()> {
-        self.closure(head, &[])?;
+        self.closure(head, &self.relations()?)?;
         Ok(())
     }
     /// Offline file or stream; the caller owns transport authentication.
@@ -155,6 +226,10 @@ impl Repo {
             ensure!(digest(kind, &body) == id, "corrupt frame");
             if kind == REWRITE {
                 let event: Rewrite = serde_json::from_slice(&body)?;
+                ensure!(
+                    !matches!(event.edit, Edit::Undo { .. }),
+                    "undo is local only"
+                );
                 ensure!(serde_json::to_vec(&event)? == body, "noncanonical event");
                 relations.push((id, event));
             } else {

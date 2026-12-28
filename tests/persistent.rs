@@ -1,6 +1,6 @@
 use anyhow::Result;
 use std::{fs, process::Command};
-use tabula_rasa::{reference, Change::*, File, Repo, Tip};
+use tabula_rasa::{Change::*, File, Repo, Tip, reference};
 
 #[test]
 fn a01_a02_a07_reference_partial_and_rename() -> Result<()> {
@@ -47,9 +47,11 @@ fn a01_a02_a07_reference_partial_and_rename() -> Result<()> {
         assert_eq!(&full.read(&remote.head, path)?, file);
     }
     for dest in ["docs", "docs/000002", "docs/000001/child"] {
-        assert!(sparse
-            .confirm("task", vec![Rename("docs/000000".into(), dest.into())])
-            .is_err());
+        assert!(
+            sparse
+                .confirm("task", vec![Rename("docs/000000".into(), dest.into())])
+                .is_err()
+        );
     }
     let ops = vec![
         Rename("docs/000003".into(), "moved".into()),
@@ -57,9 +59,11 @@ fn a01_a02_a07_reference_partial_and_rename() -> Result<()> {
         Put("new".into(), value.clone()),
     ];
     let plan = sparse.confirm("task", ops.clone())?;
-    assert!(sparse
-        .record(&plan, &["docs/000003".into()], "mv", "", |_| panic!())
-        .is_err());
+    assert!(
+        sparse
+            .record(&plan, &["docs/000003".into()], "mv", "", |_| panic!())
+            .is_err()
+    );
     assert_eq!(sparse.tip("task")?, t);
     let changed = sparse.record(&plan, &[], "mv", "", |_| Ok(value.clone()))?;
     sparse.fetch_body(&full, &changed.head, "moved")?;
@@ -110,7 +114,11 @@ fn cli_receipt_guards_versions_and_preserves_unselected() -> Result<()> {
     run(&["show", &t.head], true);
     run(&["restore", &t.head, "out", "y"], false);
     run(&["record", "plan", "work", "bad", "old", "y"], false);
-    fs::write(dir.join("p2"), run(&["check", "work", "work", "y"], true))?;
+    run(&["check", "work", "work", "--at", "0", "y"], false);
+    fs::write(
+        dir.join("p2"),
+        run(&["check", "work", "work", "--at", "1", "y"], true),
+    )?;
     let u: Tip = serde_json::from_slice(&run(&["record", "p2", "work", "r2", "two"], true))?;
     for p in ["x", "y"] {
         run(&["restore", &u.head, "out", p], true);

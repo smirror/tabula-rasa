@@ -1,6 +1,6 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,13 +12,30 @@ pub(crate) const NODE: &str = "node";
 pub(crate) const COMMIT: &str = "commit";
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 
+/// A rewrite cannot embed the final event ID (that event names the commit).
+/// Bind it to its input intent instead. The full graph must supply its output
+/// relation, even when the snapshot can be reconstructed from a partial fetch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum Origin {
+    #[default]
+    Unknown,
+    Ordinary,
+    Rewrite(Id),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Commit {
+    #[serde(default)]
+    pub origin: Origin,
     pub parents: Vec<Id>,
     pub snapshot: Id,
     pub author: String,
     pub message: String,
     pub operation: String,
+    /// Rename edges are part of the immutable commit, not inferred from equal
+    /// bytes. None denotes a legacy commit without provenance, or a non-linear tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renames: Option<Vec<(String, String)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -29,6 +46,9 @@ pub struct Tip {
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
 pub struct Stats {
+    pub lock_wait_us: u64,
+    pub object_bytes_read: u64,
+    pub object_bytes_written: u64,
     pub node_reads: u64,
     pub node_writes: u64,
     pub blob_bytes_read: u64,
@@ -64,7 +84,7 @@ impl Repo {
           CREATE TABLE objects(id TEXT PRIMARY KEY, kind TEXT NOT NULL, data BLOB NOT NULL) WITHOUT ROWID;
           CREATE TABLE refs(name TEXT PRIMARY KEY, head TEXT NOT NULL, generation INTEGER NOT NULL);
           CREATE TABLE operations(actor TEXT, request TEXT, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor,request));
-          PRAGMA user_version=1;")?;
+          PRAGMA user_version=2;")?;
         let repo = Self::load(db)?;
         let snapshot = repo.put_json(NODE, &crate::tree::Node::default())?;
         let genesis = repo.put_json(
@@ -74,6 +94,8 @@ impl Repo {
                 parents: vec![],
                 author: "tabula".into(),
                 operation: "init".into(),
+                origin: Origin::Ordinary,
+                renames: None,
                 message: "empty".into(),
             },
         )?;
@@ -94,7 +116,10 @@ impl Repo {
     }
     fn load(db: Connection) -> Result<Self> {
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version == 1, "unsupported store format");
+        ensure!(
+            version == 2,
+            "unsupported store format: expected v2 with history provenance"
+        );
         let actor = db.query_row("SELECT actor FROM identity", [], |r| r.get(0))?;
         Ok(Self {
             db,
@@ -109,10 +134,12 @@ impl Repo {
         self.stats.take()
     }
     pub(crate) fn write(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction::new_unchecked(
-            &self.db,
-            TransactionBehavior::Immediate,
-        )?)
+        let start = std::time::Instant::now();
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let mut stats = self.stats.get();
+        stats.lock_wait_us += start.elapsed().as_micros() as u64;
+        self.stats.set(stats);
+        Ok(tx)
     }
     pub(crate) fn put(&self, kind: &str, body: &[u8]) -> Result<Id> {
         ensure!(body.len() <= MAX_BYTES, "oversize object");
@@ -126,6 +153,7 @@ impl Repo {
             ensure!(self.get(kind, &id)? == body, "object mismatch");
         } else {
             let mut stats = self.stats.get();
+            stats.object_bytes_written += body.len() as u64;
             if kind == NODE {
                 stats.node_writes += 1;
             }
@@ -145,6 +173,7 @@ impl Repo {
             .with_context(|| format!("missing {kind}: {id}"))?;
         ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
         let mut stats = self.stats.get();
+        stats.object_bytes_read += bytes.len() as u64;
         if kind == NODE {
             stats.node_reads += 1;
         }
@@ -216,7 +245,11 @@ impl Repo {
     // Only called under a write transaction, together with the operation receipt.
     pub(crate) fn advance(&self, name: &str, expected: &Tip, head: &str) -> Result<Tip> {
         ensure!(!self.db.is_autocommit(), "missing transaction");
-        let changed=self.db.execute("UPDATE refs SET head=?,generation=generation+1 WHERE name=? AND head=? AND generation=?",params![head,name,expected.head,expected.generation])?;
+        let changed = self.db.execute(
+            "UPDATE refs SET head=?, generation=generation+1
+             WHERE name=? AND head=? AND generation=?",
+            params![head, name, expected.head, expected.generation],
+        )?;
         ensure!(changed == 1, "stale tip: {name}");
         self.tip(name)
     }
