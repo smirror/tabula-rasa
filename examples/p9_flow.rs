@@ -1,10 +1,11 @@
-//! P8/P9 terminal-to-hub experiment. All checks and SQL inventory queries
-//! on the fixture are outside the recorded sections. No network is inferred.
+//! P8/P9 terminal-to-hub experiment. Keep inventory, audits and recovery
+//! outside normal operation timings. No network or physical I/O is inferred.
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, time::Instant};
-use tabula_rasa::{Change, Discovery, File, Repo, Tip};
+use tabula_rasa::{Change, Discovery, Edit, File, Repo, Tip};
 
 type Inputs = BTreeMap<String, File<Vec<u8>>>;
 fn put(r: &Repo, task: &str, key: &str, files: &Inputs) -> Result<Tip> {
@@ -34,12 +35,19 @@ fn inventory(path: &Path) -> Result<Value> {
             [row.get::<_, i64>(1)?, row.get::<_, i64>(2)?],
         );
     }
-    let bytes = ["", "-wal", "-shm"]
+    let bound: i64 = db.query_row("SELECT n FROM object_bound", [], |r| r.get(0))?;
+    ensure!(
+        bound == result.values().map(|v| v[0]).sum::<i64>(),
+        "temporary objects removed"
+    );
+    Ok(json!({"objects":result,"store_bytes":size(path),"inserts":bound}))
+}
+fn size(path: &Path) -> u64 {
+    ["", "-wal", "-shm"]
         .iter()
         .filter_map(|suffix| std::fs::metadata(format!("{}{suffix}", path.display())).ok())
         .map(|m| m.len())
-        .sum::<u64>();
-    Ok(json!({"objects":result,"store_bytes":bytes}))
+        .sum()
 }
 fn section<T: serde::Serialize>(
     r: &Repo,
@@ -51,11 +59,13 @@ fn section<T: serde::Serialize>(
     r.take_stats();
     peer.take_stats();
     let start = Instant::now();
-    let result = f()?;
+    let result = f();
     let elapsed = start.elapsed().as_micros();
-    log[key] =
-        json!({"us":elapsed,"hub":r.take_stats(),"terminal":peer.take_stats(),"result":result});
-    Ok(result)
+    log[key] = json!({"us":elapsed,"hub":r.take_stats(),"terminal":peer.take_stats(),"result":result.as_ref().ok()});
+    if let Err(e) = &result {
+        log[key]["error"] = json!(format!("{e:#}"));
+    }
+    result
 }
 fn accept(hub: &Repo, tip: &Tip, id: &str) -> Result<Tip> {
     hub.submit("main", &tip.head, id, &[])?;
@@ -73,7 +83,25 @@ fn accept(hub: &Repo, tip: &Tip, id: &str) -> Result<Tip> {
     )?;
     hub.adopt(&proof, &format!("adopt-{id}"))
 }
-fn trial(n: usize, large: usize, h: usize, steps: usize) -> Result<Value> {
+fn check_files(repo: &Repo, head: &str, expected: &Inputs) -> Result<()> {
+    // audit_full has already checked every object's address. Compare all
+    // path -> (blob address, mode) pairs without a second per-path tree walk.
+    let index = repo.index(head)?;
+    ensure!(index.len() == expected.len(), "wrong file count");
+    for (name, file) in expected {
+        let hash = Sha256::new()
+            .chain_update(b"blob\0")
+            .chain_update(&file.data)
+            .finalize();
+        let entry = &index[name];
+        ensure!(
+            entry.executable == file.executable && entry.data == format!("{hash:x}"),
+            "wrong result: {name}"
+        );
+    }
+    Ok(())
+}
+fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool) -> Result<Value> {
     ensure!(n >= 8 && h >= 1 && steps >= 1, "bad fixture");
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -108,16 +136,21 @@ fn trial(n: usize, large: usize, h: usize, steps: usize) -> Result<Value> {
         base = put(&hub, "work", &key, &f)?;
         expected.extend(f);
     }
-    accept(&hub, &base, "base")?;
-    let mut output = json!({"n":n,"large":large,"h":h,"steps":steps});
+    hub.take_stats();
+    let start = Instant::now();
+    let adopted = accept(&hub, &base, "base")?;
+    let mut output = json!({"mode":mode,"n":n,"large":large,"h":h,"steps":steps,"amend":amend,
+        "basis":{"us":start.elapsed().as_micros(),"hub":hub.take_stats(),"head":base.head}});
+    ensure!(adopted.head == base.head, "unexpected basis");
+    let mut hub_peak = size(&root.join("hub"));
     drop(Repo::init(root.join("c"))?);
     let c = inventory(&root.join("c"))?;
     let mut originals = vec![];
-    let mut final_tip = None;
+    output["c"] = c.clone();
     for who in ["a", "b"] {
         let db = root.join(who);
         let dev = Repo::init(&db)?;
-        let mut log = json!({});
+        let mut log = json!({"empty":inventory(&db)?});
         section(&hub, &dev, &mut log, "fetch", || {
             if who == "b" {
                 dev.fetch_paths(&hub, &base.head, &["peer".into()])?;
@@ -137,13 +170,18 @@ fn trial(n: usize, large: usize, h: usize, steps: usize) -> Result<Value> {
             dev.read(&base.head, "large").is_err() && dev.commit(&old.head).is_err(),
             "terminal not sparse"
         );
-        dev.branch("job", &base.head)?;
+        section(&hub, &dev, &mut log, "branch", || {
+            dev.branch("job", &base.head)
+        })?;
         log["initial"] = inventory(&db)?;
         let mut tip = base.clone();
-        let mut times = vec![];
+        let mut records = vec![];
+        let mut peak = size(&db);
         for i in 1..=if who == "a" { steps } else { 1 } {
             let key = format!("{who}-{i}");
             let patch = if who == "a" {
+                // Same final snapshot at every granularity.
+                let i = if i == steps { 0 } else { i };
                 files(&[
                     ("docs/a.md", &format!("![photo](photo)\nrevision {i}")),
                     ("docs/b.md", &format!("note {i}")),
@@ -151,78 +189,149 @@ fn trial(n: usize, large: usize, h: usize, steps: usize) -> Result<Value> {
             } else {
                 files(&[("peer", "independent")])
             };
-            let start = Instant::now();
-            tip = put(&dev, "job", &key, &patch)?;
-            times.push(start.elapsed().as_micros());
+            let parent = tip.head.clone();
+            let mut row = json!({});
+            tip = section(&hub, &dev, &mut row, "put", || {
+                put(&dev, "job", &key, &patch)
+            })?;
+            records.push(row["put"].take());
+            peak = peak.max(size(&db));
+            ensure!(dev.commit(&tip.head)?.parents == [parent], "wrong parent");
             expected.extend(patch);
-            originals.push(tip.head.clone());
+            originals.push((tip.head.clone(), dev.commit(&tip.head)?));
         }
-        log["record_us"] = json!(times);
+        log["records"] = json!(records);
+        if amend && who == "a" {
+            tip = section(&hub, &dev, &mut log, "amend", || {
+                dev.rewrite(
+                    "job",
+                    &tip,
+                    "amend",
+                    Edit::Amend {
+                        message: "revised".into(),
+                        draft: None,
+                    },
+                )
+            })?;
+            originals.push((tip.head.clone(), dev.commit(&tip.head)?));
+        }
+        log["record_peak"] = json!(peak.max(size(&db)));
         log["offline"] = inventory(&db)?;
-        if who == "a" {
-            output[who] = log;
-            drop(dev);
-            continue;
-        }
-        // A is disconnected until B is durable on main.
-        let a = Repo::open(root.join("a"))?;
-        for (terminal, id, head, mut report) in [
-            (&dev, "b", tip, log),
-            (&a, "a", a.tip("job")?, output["a"].take()),
-        ] {
-            let db = root.join(id);
-            let previous = hub.tip("main")?;
-            let denied = section(&hub, terminal, &mut report, "without_fill", || {
-                Ok(hub.sync_from(terminal, &head.head, "probe", None).is_err())
-            })?;
-            ensure!(
-                denied && hub.tip("main")? == previous,
-                "unexpected partial acceptance"
-            );
-            let fill = section(&hub, terminal, &mut report, "fill", || {
+        output[who] = log;
+    }
+    // A is disconnected until B is durable on main.
+    for id in ["b", "a"] {
+        let db = root.join(id);
+        let terminal = Repo::open(&db)?;
+        let head = terminal.tip("job")?;
+        let report = &mut output[id];
+        let previous = hub.tip("main")?;
+        if mode == "p8" {
+            let fill = section(&hub, &terminal, report, "fill", || {
                 terminal.sync_from(&hub, &base.head, "fill", None)
-            })?;
-            ensure!(fill.complete, "incomplete basis");
+            });
+            match fill {
+                Err(e) if n == 400_000 && e.to_string() == "bundle too large" => {
+                    ensure!(
+                        id == "b" && hub.tip("main")? == previous,
+                        "unexpected publication"
+                    );
+                    ensure!(
+                        inventory(&db)?["objects"] == report["offline"]["objects"],
+                        "partial fill"
+                    );
+                    output["failed"] = json!("b.fill");
+                    return Ok(output);
+                }
+                other => ensure!(other?.complete, "incomplete basis"),
+            }
             report["ready"] = inventory(&db)?;
-            let transfer = section(&hub, terminal, &mut report, "transfer", || {
-                hub.sync_from(terminal, &head.head, id, None)
+            let transfer = section(&hub, &terminal, report, "transfer", || {
+                hub.sync_from(&terminal, &head.head, id, None)
             })?;
             ensure!(transfer.complete, "incomplete transfer");
-            let result = section(&hub, terminal, &mut report, "publication", || {
-                accept(&hub, &head, id)
+        } else {
+            let transfer = section(&hub, &terminal, report, "transfer", || {
+                hub.sync_since(&terminal, &base.head, &head.head, id, None)
             })?;
+            ensure!(transfer.complete && !transfer.replay, "incomplete series");
+        }
+        hub_peak = hub_peak.max(size(&root.join("hub")));
+        ensure!(hub.tip("main")? == previous, "transfer published");
+        let result = section(&hub, &terminal, report, "publication", || {
+            accept(&hub, &head, id)
+        })?;
+        hub_peak = hub_peak.max(size(&root.join("hub")));
+        ensure!(
+            hub.status("main", id)?.unwrap().adopted == Some(result.clone()),
+            "wrong receipt"
+        );
+        report["end"] = inventory(&db)?;
+        if mode == "p9" {
             ensure!(
-                hub.status("main", id)?.unwrap().adopted == Some(result.clone()),
-                "wrong receipt"
+                report["offline"]["objects"] == report["end"]["objects"]
+                    && terminal.read(&base.head, "large").is_err()
+                    && terminal.commit(&old.head).is_err(),
+                "terminal filled"
             );
-            report["end"] = inventory(&db)?;
-            output[id] = report;
-            final_tip = Some(result);
+        } else {
+            ensure!(
+                terminal.read(&base.head, "large")? == expected["large"]
+                    && terminal.commit(&old.head).is_ok(),
+                "missing full basis"
+            );
         }
     }
-    let tip = final_tip.unwrap();
+    output["hub_peak"] = json!(hub_peak);
+    let tip = hub.tip("main")?;
     ensure!(inventory(&root.join("c"))? == c, "offline C changed");
-    ensure!(hub.index(&tip.head)?.len() == n, "wrong file count");
-    for (name, file) in expected {
-        ensure!(hub.read(&tip.head, &name)? == file, "wrong result: {name}");
-    }
-    for head in originals {
-        hub.commit(&head)?;
-    }
+    let snapshot = hub.commit(&tip.head)?;
+    ensure!(
+        snapshot.parents
+            == [
+                output["b"]["publication"]["result"]["head"]
+                    .as_str()
+                    .unwrap(),
+                output["a"]["transfer"]["result"]["head"].as_str().unwrap()
+            ],
+        "missing merge parent"
+    );
+    output["snapshot"] = json!(snapshot.snapshot);
     hub.audit_full(&tip.head)?;
+    check_files(&hub, &tip.head, &expected)?;
+    for (id, commit) in &originals {
+        ensure!(hub.commit(id)? == *commit, "changed commit");
+    }
     output["checked"] = json!(true);
+    let fresh = Repo::init(root.join("fresh"))?;
+    let restore = section(&hub, &fresh, &mut output, "restore", || {
+        let mut bundle = vec![];
+        hub.send(&tip.head, &mut bundle)?;
+        let head = fresh.receive(&bundle[..], "restore")?;
+        Ok(json!({"head":head,"bytes":bundle.len()}))
+    });
+    match restore {
+        Err(e) if n == 400_000 && e.to_string() == "bundle too large" => return Ok(output),
+        other => ensure!(other?["head"] == tip.head, "wrong restore"),
+    }
+    fresh.audit_full(&tip.head)?;
+    check_files(&fresh, &tip.head, &expected)?;
+    for (id, commit) in originals {
+        ensure!(fresh.commit(&id)? == commit, "changed restored commit");
+    }
+    output["restored"] = json!(true);
     Ok(output)
 }
 fn main() -> Result<()> {
-    let args = std::env::args()
-        .skip(1)
+    let mut args = std::env::args().skip(1);
+    let mode = args.next().unwrap_or_default();
+    ensure!(matches!(mode.as_str(), "p8" | "p9"), "expected p8 or p9");
+    let args = args
         .map(|s| s.parse::<usize>())
         .collect::<Result<Vec<_>, _>>()?;
-    let [n, large, h, steps, reps] = args[..] else {
-        anyhow::bail!("N LARGE_BYTES HISTORY STEPS REPS")
+    let [n, large, h, steps, amend] = args[..] else {
+        anyhow::bail!("p8|p9 N LARGE_BYTES HISTORY STEPS AMEND")
     };
-    for _ in 0..reps {
-        println!("{}", trial(n, large, h, steps)?);
-    }
+    println!("{}", trial(&mode, n, large, h, steps, amend != 0)?);
     Ok(())
 }
