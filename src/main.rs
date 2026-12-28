@@ -1,7 +1,7 @@
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use tabula_rasa::{work, Change, Edit, Plan, Repo, Tip};
+use tabula_rasa::{Change, Edit, Plan, Repo, Tip, work};
 
 #[derive(Parser)]
 #[command(about = "Scoped snapshot VCS (Unix prototype)")]

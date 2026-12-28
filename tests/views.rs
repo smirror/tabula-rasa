@@ -1,11 +1,11 @@
 use anyhow::Result;
 use std::{
     fs,
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     sync::{Arc, Barrier},
 };
-use tabula_rasa::{work, Change, File, Repo, Tip};
+use tabula_rasa::{Change, File, Repo, Tip, work};
 
 fn setup(root: &Path) -> Result<(Repo, Tip)> {
     let r = Repo::init(root.join("db"))?;
@@ -119,10 +119,11 @@ fn a04_a05_private_copies_editor_saves_and_links() -> Result<()> {
     }
     assert_eq!(fs::read(a.join("x"))?, b"in-place");
     let partial = root.join("partial");
-    assert!(repo
-        .view("a")?
-        .expand(&repo, &partial, &["x".into(), "absent".into()])
-        .is_err());
+    assert!(
+        repo.view("a")?
+            .expand(&repo, &partial, &["x".into(), "absent".into()])
+            .is_err()
+    );
     assert!(!partial.exists());
     Ok(())
 }

@@ -1,6 +1,6 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

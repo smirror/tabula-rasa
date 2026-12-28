@@ -1,10 +1,11 @@
 use crate::{
+    Commit, Id, Repo, Tip, View,
     history::Producers,
     store::COMMIT,
     tree::{Index, Patch},
-    work, Commit, Id, Repo, Tip, View,
+    work,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},

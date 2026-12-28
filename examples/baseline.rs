@@ -1,5 +1,5 @@
 use std::time::Instant;
-use tabula_rasa::{reference, Change, File};
+use tabula_rasa::{Change, File, reference};
 
 fn main() -> anyhow::Result<()> {
     let n = 4000;

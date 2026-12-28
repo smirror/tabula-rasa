@@ -1,10 +1,10 @@
 //! Immutable rewrites of one explicit task tip. No propagation to descendants.
 use crate::{
-    store::{digest, COMMIT},
-    tree::Patch,
     Commit, Id, Repo, Tip,
+    store::{COMMIT, digest},
+    tree::Patch,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

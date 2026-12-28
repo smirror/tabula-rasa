@@ -1,6 +1,6 @@
 //! Cooperative single-writer, local Unix directories. Never replace an existing entry.
-use crate::{check_path, store::MAX_BYTES, File};
-use anyhow::{ensure, Result};
+use crate::{File, check_path, store::MAX_BYTES};
+use anyhow::{Result, ensure};
 use std::{
     fs,
     io::{Read, Write},

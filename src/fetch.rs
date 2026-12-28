@@ -1,6 +1,6 @@
 use crate::{
-    store::{BLOB, COMMIT, NODE},
     Repo,
+    store::{BLOB, COMMIT, NODE},
 };
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -44,10 +44,10 @@ impl Repo {
                 };
                 id = child;
             }
-            if let Some(file) = self.lookup(&root, p)? {
-                if seen.insert(file.data.clone()) {
-                    self.put(BLOB, &source.get(BLOB, &file.data)?)?;
-                }
+            if let Some(file) = self.lookup(&root, p)?
+                && seen.insert(file.data.clone())
+            {
+                self.put(BLOB, &source.get(BLOB, &file.data)?)?;
             }
         }
         tx.commit()?;

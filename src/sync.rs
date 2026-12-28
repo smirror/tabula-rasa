@@ -1,11 +1,11 @@
 //! Offline transport between trusted peers. No refs, commands or verification
 //! receipts cross the boundary. Frames may arrive in any dependency order.
 use crate::{
-    history::{Producers, REWRITE},
-    store::{digest, BLOB, COMMIT, MAX_BYTES, NODE},
     Commit, Edit, Id, Origin, Repo, Rewrite, Tip,
+    history::{Producers, REWRITE},
+    store::{BLOB, COMMIT, MAX_BYTES, NODE, digest},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},

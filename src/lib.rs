@@ -15,7 +15,7 @@ pub mod work;
 pub use record::Plan;
 pub use store::{Commit, Id, Origin, Repo, Stats, Tip};
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 

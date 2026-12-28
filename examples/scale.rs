@@ -1,6 +1,6 @@
 //! Emit JSON lines; invoke via tools/measure.py. Scratch stays inside the caller's directory.
-use anyhow::{ensure, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::MetadataExt,
@@ -9,7 +9,7 @@ use std::{
     thread,
     time::Instant,
 };
-use tabula_rasa::{work, Change, File, Repo, Tip};
+use tabula_rasa::{Change, File, Repo, Tip, work};
 
 fn path(i: usize) -> String {
     format!("docs/{:03}/{:03}", i / 1000, i % 1000)

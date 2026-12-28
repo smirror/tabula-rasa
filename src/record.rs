@@ -1,10 +1,9 @@
 use crate::{
-    scope,
-    store::{digest, BLOB, COMMIT, MAX_BYTES},
+    Change, Commit, File, Id, Repo, Tip, scope,
+    store::{BLOB, COMMIT, MAX_BYTES, digest},
     tree::Patch,
-    Change, Commit, File, Id, Repo, Tip,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 

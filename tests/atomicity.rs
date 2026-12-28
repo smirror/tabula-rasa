@@ -48,8 +48,8 @@ fn split_cannot_separate_rename_endpoints_even_after_sync() -> Result<()> {
             split(&a, &t, "bad", &[p]).is_err(),
             "split allowed {p} alone"
         );
-        assert!(b
-            .rewrite(
+        assert!(
+            b.rewrite(
                 "peer",
                 &local,
                 "bad",
@@ -57,7 +57,8 @@ fn split_cannot_separate_rename_endpoints_even_after_sync() -> Result<()> {
                     first: vec![p.into()]
                 }
             )
-            .is_err());
+            .is_err()
+        );
     }
     assert_eq!(a.tip("work")?, t);
     assert!(a.successors(&t.head)?.is_empty());
@@ -166,9 +167,11 @@ fn absence_must_be_proven_and_remain_absent() -> Result<()> {
     let c = sparse.propose("main", &head.head)?;
     let cmd = |script: &str| vec!["/bin/sh".into(), "-ec".into(), script.into()];
     for bad in ["x", "other", "../x"] {
-        assert!(sparse
-            .verify_inputs(&c, &[], &[bad.into()], &cmd(":"))
-            .is_err());
+        assert!(
+            sparse
+                .verify_inputs(&c, &[], &[bad.into()], &cmd(":"))
+                .is_err()
+        );
     }
     let absent = ["missing".into()];
     let proof = sparse.verify_inputs(
@@ -178,12 +181,16 @@ fn absence_must_be_proven_and_remain_absent() -> Result<()> {
         &cmd("test -s x && test ! -e missing"),
     )?;
     assert_eq!(sparse.verification(&proof)?.absent, absent);
-    assert!(sparse
-        .verify_inputs(&c, &[], &absent, &cmd("touch missing"))
-        .is_err());
-    assert!(sparse
-        .verify_inputs(&c, &[], &absent, &cmd("ln -s nothing missing"))
-        .is_err());
+    assert!(
+        sparse
+            .verify_inputs(&c, &[], &absent, &cmd("touch missing"))
+            .is_err()
+    );
+    assert!(
+        sparse
+            .verify_inputs(&c, &[], &absent, &cmd("ln -s nothing missing"))
+            .is_err()
+    );
     Ok(())
 }
 

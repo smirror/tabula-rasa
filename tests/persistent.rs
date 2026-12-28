@@ -1,6 +1,6 @@
 use anyhow::Result;
 use std::{fs, process::Command};
-use tabula_rasa::{reference, Change::*, File, Repo, Tip};
+use tabula_rasa::{Change::*, File, Repo, Tip, reference};
 
 #[test]
 fn a01_a02_a07_reference_partial_and_rename() -> Result<()> {
@@ -47,9 +47,11 @@ fn a01_a02_a07_reference_partial_and_rename() -> Result<()> {
         assert_eq!(&full.read(&remote.head, path)?, file);
     }
     for dest in ["docs", "docs/000002", "docs/000001/child"] {
-        assert!(sparse
-            .confirm("task", vec![Rename("docs/000000".into(), dest.into())])
-            .is_err());
+        assert!(
+            sparse
+                .confirm("task", vec![Rename("docs/000000".into(), dest.into())])
+                .is_err()
+        );
     }
     let ops = vec![
         Rename("docs/000003".into(), "moved".into()),
@@ -57,9 +59,11 @@ fn a01_a02_a07_reference_partial_and_rename() -> Result<()> {
         Put("new".into(), value.clone()),
     ];
     let plan = sparse.confirm("task", ops.clone())?;
-    assert!(sparse
-        .record(&plan, &["docs/000003".into()], "mv", "", |_| panic!())
-        .is_err());
+    assert!(
+        sparse
+            .record(&plan, &["docs/000003".into()], "mv", "", |_| panic!())
+            .is_err()
+    );
     assert_eq!(sparse.tip("task")?, t);
     let changed = sparse.record(&plan, &[], "mv", "", |_| Ok(value.clone()))?;
     sparse.fetch_body(&full, &changed.head, "moved")?;

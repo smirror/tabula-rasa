@@ -246,11 +246,12 @@ fn merged_and_published_move_still_conflicts_with_a_remote_deletion() -> Result<
         (&a, "main", &published, &deleted),
         (&b, "delete", &deleted, &published),
     ] {
-        assert!(r
-            .propose(name, &source.head)
-            .unwrap_err()
-            .to_string()
-            .contains("conflict"));
+        assert!(
+            r.propose(name, &source.head)
+                .unwrap_err()
+                .to_string()
+                .contains("conflict")
+        );
         assert_eq!(r.tip(name)?, *current);
         assert_eq!(r.read(&published.head, "y")?.data, [1]);
         assert_eq!(r.read(&published.head, "extra")?.data, [3]);
@@ -295,11 +296,12 @@ fn follow_full_split_and_squash_but_never_infer_an_input_for_half_a_split() -> R
         ("drop", &deleted.head, &first),
     ] {
         let before = b.branch(name, target)?;
-        assert!(b
-            .propose(name, source)
-            .unwrap_err()
-            .to_string()
-            .contains("incomplete split"));
+        assert!(
+            b.propose(name, source)
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete split")
+        );
         assert_eq!(b.tip(name)?, before);
     }
     Ok(())

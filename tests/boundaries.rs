@@ -69,12 +69,14 @@ fn simultaneous_records_one_generation_one_winner() -> Result<()> {
         .map(|t| t.join().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(results.iter().filter(|t| t.is_ok()).count(), 1);
-    assert!(results
-        .iter()
-        .find_map(|r| r.as_ref().err())
-        .unwrap()
-        .to_string()
-        .contains("stale tip"));
+    assert!(
+        results
+            .iter()
+            .find_map(|r| r.as_ref().err())
+            .unwrap()
+            .to_string()
+            .contains("stale tip")
+    );
     let tip = repo.tip("work")?;
     assert_eq!(tip.generation, 1);
     assert_eq!(repo.index(&tip.head)?.len(), 1);
@@ -105,9 +107,10 @@ fn reject_bad_formats_and_oversize_inputs() -> Result<()> {
     }
     let f = File::plain(vec![0; 16 * 1024 * 1024 + 1]);
     assert!(repo.confirm("work", vec![Put("large".into(), f)]).is_err());
-    assert!(repo
-        .confirm("work", vec![Put("a".repeat(241), File::plain(vec![]))])
-        .is_err());
+    assert!(
+        repo.confirm("work", vec![Put("a".repeat(241), File::plain(vec![]))])
+            .is_err()
+    );
     assert_eq!(repo.tip("work")?, tip);
     drop(repo);
     rusqlite::Connection::open(&db)?.pragma_update(None, "user_version", 999)?;

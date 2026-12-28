@@ -1,6 +1,6 @@
 //! A view references a fixed snapshot. Only explicit edits become writable files.
-use crate::{work, File, Repo, Tip};
-use anyhow::{ensure, Result};
+use crate::{File, Repo, Tip, work};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
