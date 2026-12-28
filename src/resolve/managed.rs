@@ -4,7 +4,7 @@ use super::{Answer, ConflictPath, File, Id, Patch, Repo, Review, Ticket};
 use crate::store::{BLOB, digest};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -20,6 +20,20 @@ struct Identities {
 
 type Group = BTreeMap<String, Identities>;
 type Groups = BTreeMap<Id, Group>;
+
+// A missing input prevents recomputing the keys. Keep just enough of the
+// original presentation to refuse stale, partial or conflicting answers
+// even on that error path. These hints can never authorize a successful write.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Presentation {
+    Scoped {
+        revision: i64,
+        groups: BTreeMap<Id, Vec<String>>,
+        automatic: Vec<String>,
+    },
+    Legacy(Vec<Id>),
+}
 
 #[derive(Serialize)]
 struct Point<'a> {
@@ -189,6 +203,58 @@ impl Repo {
         Ok(tx)
     }
 
+    fn save_presentation(
+        &self,
+        ticket: &Ticket,
+        groups: &Groups,
+        automatic: &Answer,
+    ) -> Result<Id> {
+        let scope = Presentation::Scoped {
+            revision: self.hub_guard.get().context("unmanaged ticket")?,
+            groups: groups
+                .iter()
+                .map(|(key, paths)| (key.clone(), paths.keys().cloned().collect()))
+                .collect(),
+            automatic: automatic.keys().cloned().collect(),
+        };
+        self.put_json(TICKET, &(ticket, scope))
+    }
+
+    fn check_repair_answer(
+        &self,
+        groups: &BTreeMap<Id, Vec<String>>,
+        answer: &Answer,
+    ) -> Result<()> {
+        for (key, paths) in groups {
+            if !paths.iter().any(|p| answer.contains_key(p)) {
+                continue;
+            }
+            ensure!(
+                paths.iter().all(|p| answer.contains_key(p)),
+                "incomplete decision group"
+            );
+            if let Some(old) = self.decision_id(key)? {
+                let part: Patch = paths
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.clone(),
+                            answer[p].as_ref().map(|f| File {
+                                data: digest(BLOB, &f.data),
+                                executable: f.executable,
+                            }),
+                        )
+                    })
+                    .collect();
+                ensure!(
+                    digest(DECISION, &serde_json::to_vec(&(key, part))?) == old,
+                    "conflict already answered differently"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn open_decisions(
         &self,
         request: &str,
@@ -197,8 +263,15 @@ impl Repo {
     ) -> Result<(Transaction<'_>, Ticket, Groups)> {
         let epoch = self.epoch()?;
         // An unknown or foreign ticket is not proof of a dependency.
-        let (ticket, keys): (Ticket, Vec<Id>) = serde_json::from_slice(&self.get(TICKET, id)?)?;
+        let (ticket, presentation): (Ticket, Presentation) =
+            serde_json::from_slice(&self.get(TICKET, id)?)?;
         ensure!(ticket.item.request == request, "wrong receipt");
+        if let Presentation::Scoped { revision, .. } = &presentation {
+            ensure!(
+                self.hub_guard.get() == Some(*revision),
+                "stale ticket revision"
+            );
+        }
         if let Some(answer) = answer {
             ensure!(self.may_reuse_answer(request)?, "inactive answer");
             ensure!(
@@ -211,33 +284,54 @@ impl Repo {
                 // Check freshness even on this early exit. The transaction
                 // rolls back; the caller must replay the exact answer.
                 let _tx = self.lock_decisions(&ticket, epoch)?;
-                let op = if answer.is_some() {
+                let Presentation::Scoped {
+                    groups, automatic, ..
+                } = &presentation
+                else {
+                    anyhow::bail!("legacy ticket needs fresh inspection");
+                };
+                let op = if let Some(answer) = answer {
+                    self.check_repair_answer(groups, answer)?;
                     "answer"
                 } else {
                     "compare"
                 };
-                return Err(crate::gap::Need::for_operation(e, op, id));
+                return Err(crate::gap::Need::decision_input(
+                    e,
+                    op,
+                    id,
+                    &ticket.item.source,
+                    automatic,
+                ));
             }
             other => other?,
         };
         ensure!(
-            groups.keys().eq(&keys),
+            match &presentation {
+                Presentation::Legacy(keys) => groups.keys().eq(keys),
+                Presentation::Scoped { groups: prior, .. } => groups.keys().eq(prior.keys()),
+            },
             "stale decision inputs; prepare again"
         );
         let tx = self.lock_decisions(&ticket, epoch)?;
         Ok((tx, ticket, groups))
     }
 
-    fn group_answer(&self, key: &str, group: &Group) -> Result<Option<Patch>> {
-        let id: Option<Id> = self
+    fn decision_id(&self, key: &str) -> Result<Option<Id>> {
+        Ok(self
             .db
             .query_row(
                 "SELECT decision FROM hub_decisions WHERE comparison=?",
                 [key],
                 |r| r.get(0),
             )
-            .optional()?;
-        let Some(id) = id else { return Ok(None) };
+            .optional()?)
+    }
+
+    fn group_answer(&self, key: &str, group: &Group) -> Result<Option<Patch>> {
+        let Some(id) = self.decision_id(key)? else {
+            return Ok(None);
+        };
         let bytes = self
             .get(DECISION, &id)
             .map_err(|e| crate::gap::Missing::decision(e, None))?;
@@ -272,8 +366,7 @@ impl Repo {
                         // An independent advance may have invalidated the
                         // original ticket without changing this group's key.
                         // Persist only a fresh ticket, never a partial answer.
-                        let id =
-                            self.put_json(TICKET, &(&ticket, groups.keys().collect::<Vec<_>>()))?;
+                        let id = self.save_presentation(&ticket, &groups, automatic)?;
                         tx.commit()?;
                         return Err(crate::gap::Need::for_operation(e, "reuse-answer", &id));
                     }
@@ -294,7 +387,7 @@ impl Repo {
         }
         // Keep the entire comparison for replay and inspection; only filter
         // the presentation. Never fold a partial decision into plan.patch.
-        let id = self.put_json(TICKET, &(&ticket, groups.keys().collect::<Vec<_>>()))?;
+        let id = self.save_presentation(&ticket, &groups, automatic)?;
         tx.commit()?;
         ticket.plan.paths.retain(|p, _| !answered.contains_key(p));
         ticket
@@ -429,6 +522,13 @@ fn independent_path_and_move_into_a_directory_are_separate_decisions() -> Result
     let issue = prepare()?.details.remove(request).unwrap();
     let ticket = &issue.id;
     let keys = hub.decision_info(request, ticket)?;
+    // Existing complete presentations still validate without migration.
+    let (saved, scope): (Ticket, Presentation) = serde_json::from_slice(&hub.get(TICKET, ticket)?)?;
+    let Presentation::Scoped { groups, .. } = scope else {
+        panic!("missing scope")
+    };
+    let legacy = hub.put_json(TICKET, &(saved, groups.into_keys().collect::<Vec<_>>()))?;
+    assert_eq!(hub.decision_info(request, &legacy)?, keys);
     let paths = &keys["paths"];
     assert_eq!(paths["dir"]["key"], paths["dir/y"]["key"]);
     assert_eq!(paths["dir"]["key"], paths["old"]["key"]);
@@ -446,7 +546,7 @@ fn independent_path_and_move_into_a_directory_are_separate_decisions() -> Result
     partial.insert("old".into(), None);
     assert!(hub.answer_managed(request, ticket, &partial).is_err());
     assert_eq!(hub.decision_info(request, ticket)?, keys);
-    hub.answer_managed(request, ticket, &keep_left)?;
+    hub.answer_managed(request, &legacy, &keep_left)?;
     hub.answer_managed(request, ticket, &keep_left)?;
     let pending = prepare()?.details.remove(request).unwrap();
     assert!(pending.paths.keys().eq(x.keys()) && pending.right_moves.is_empty());

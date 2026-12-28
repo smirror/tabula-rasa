@@ -120,6 +120,27 @@ impl Need {
                 p.len() <= 240 && p.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
             })
     }
+    pub(crate) fn decision_input(
+        mut error: anyhow::Error,
+        op: &str,
+        ticket: &str,
+        source: &str,
+        automatic: &[String],
+    ) -> anyhow::Error {
+        // A disjoint-line merge can produce a blob in neither parent.
+        // Re-inspection regenerates it; no source push can repair it.
+        if let Some(m) = error.downcast_mut::<Missing>()
+            && m.kind == "blob"
+            && m.at.as_deref() == Some(source)
+            && m.prefix
+                .as_ref()
+                .is_some_and(|path| automatic.contains(path))
+        {
+            m.at = None;
+            return Self::for_operation(error, "reinspect", ticket);
+        }
+        Self::for_operation(error, op, ticket)
+    }
     pub(crate) fn for_operation(
         error: anyhow::Error,
         operation: &str,

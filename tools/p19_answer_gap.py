@@ -7,6 +7,7 @@ import shutil
 import time
 from pathlib import Path
 
+from p17_cases import change, file
 from p17_flow import answer
 from p19_resume import Probe, partial_copy
 
@@ -122,6 +123,9 @@ def exercise(lab, case):
     repaired = 0
     uses = 0
     answers = 0
+    if case == "both":
+        opaque("a", *command(b"overwrite"))
+        assert count() == 2
     if not saved or case == "both":
         h("a", *original, fail=True)
         assert lab.gap == need, (case, "answer", lab.gap and lab.gap["kind"])
@@ -213,6 +217,121 @@ def exercise(lab, case):
         "opaque_denials": denied,
         "repair_push_bytes": repaired,
         "decision_replayed": saved,
+        "verified_adoption": 1,
+        "restored": 4,
+    }
+
+
+def presentation_controls(lab, case):
+    # A changed policy invalidates old tickets even when grants are identical.
+    # Derived bodies have no source version; only a new inspection repairs them.
+    move = case == "move"
+    seed = (
+        {"check": b"ok", "old": b"seed"}
+        if move
+        else {"check": b"ok", "doc": b"base", "auto": b"one\ntwo\nthree\n"}
+    )
+    base = lab.seed(seed)["head"]
+    lab.start()
+    h = lab.hub
+    if move:
+        left = change(lab, "b", base, "delete", "--delete", "old")
+        right = change(lab, "a", base, "move", "--rename", "old:new")
+        response = json.dumps({"old": None, "new": file(b"seed")})
+    else:
+        left = lab.work("b", base, {"doc": b"left", "auto": b"one\ntwo\nB\n"})
+        right = lab.work("a", base, {"doc": b"right", "auto": b"A\ntwo\nthree\n"})
+        response = answer("doc", b"joined")
+    for who, head in [("b", left), ("a", right)]:
+        assert lab.rpc(who, "push", base, head, "send")["complete"]
+        h(who, "submit", head, "job")
+        if who == "b":
+            prior = h("op", "settle", "hub/b/job", "first")["adopted"]
+    ticket = h("a", "inspect", "job")["conflict"]["id"]
+    lab.stop()
+
+    def obj(k):
+        return json.loads(lab.scalar("hub", f"SELECT data FROM objects WHERE id='{k}'"))
+
+    path = "ne" if move else "doc"
+    node = obj(right)["snapshot"]
+    for b in path.encode():
+        node = obj(node)["children"][str(b)]
+    lost = node if move else obj(node)["file"]["data"]
+    if case == "automatic":
+        lost = obj(ticket)[0]["plan"]["patch"]["auto"]["data"]
+    partial_copy(lab, {lost})
+    lab.start()
+    args = ("answer", "job", ticket, response)
+    if case == "revision":
+        lab.configure()
+        h("a", *args, fail=True)
+        assert lab.gap is None
+    elif move:
+        h("a", *args[:-1], answer("new", b"seed"), fail=True)
+        assert lab.gap is None
+        h("a", *args, fail=True)
+        assert lab.gap == {
+            "operation": "answer",
+            "kind": "node",
+            "boundary": ticket,
+            "object": lost,
+            "prefix": "ne",
+            "version": right,
+        }
+    else:
+        h("a", *args, fail=True)
+        assert lab.gap == {
+            "operation": "reinspect",
+            "kind": "blob",
+            "boundary": ticket,
+            "object": lost,
+            "prefix": "auto",
+            "version": None,
+        }
+    assert (
+        h("op", "tip") == prior
+        and lab.scalar("hub", "SELECT count(*) FROM hub_decisions") == 0
+    )
+    sent = 0
+    if case != "automatic":
+        report = lab.rpc("a", "push", base, right, "repair")
+        sent = report["blob_bytes"]
+        assert report["complete"] and sent == (0 if move else 5)
+    lab.restart()
+    current = h("a", "inspect", "job")["conflict"]["id"]
+    assert (current != ticket) == (case == "revision")
+    assert h("a", "answer", "job", current, response)["accepted"]
+    tip = h("op", "settle", "hub/a/job", "final")["adopted"]
+    assert (
+        tip["generation"] == prior["generation"] + 1
+        and h("a", "status", "job")["adopted"] == tip
+    )
+    assert lab.rpc("op2", "pull", tip["head"], "restore")["complete"]
+    lab.stop()
+    for name, version in [
+        ("base", base),
+        ("left", left),
+        ("right", right),
+        ("last", tip["head"]),
+    ]:
+        lab.cli("op2", "audit", version)
+        lab.cli("op2", "restore-all", version, name)
+    out = lab.root / "op2" / "last"
+    if move:
+        assert (out / "new").read_bytes() == b"seed" and not (out / "old").exists()
+    else:
+        assert (out / "doc").read_bytes() == b"joined" and (
+            out / "auto"
+        ).read_bytes() == b"A\ntwo\nB\n"
+    return {
+        "case": case,
+        "answer_notices": int(move),
+        "reinspect_notices": int(case == "automatic"),
+        "reuse_notices": 0,
+        "opaque_denials": int(case != "automatic"),
+        "repair_push_bytes": sent,
+        "decision_replayed": False,
         "verified_adoption": 1,
         "restored": 4,
     }
@@ -319,6 +438,9 @@ def main():
         "both",
         "advanced",
         "correction",
+        "automatic",
+        "revision",
+        "move",
     ]:
         assert (
             os.getloadavg()[0] < (os.cpu_count() or 1)
@@ -326,7 +448,12 @@ def main():
         )
         start = time.monotonic()
         with Probe.open(args.binary) as lab:
-            row = correction(lab) if case == "correction" else exercise(lab, case)
+            if case == "correction":
+                row = correction(lab)
+            elif case in ("automatic", "revision", "move"):
+                row = presentation_controls(lab, case)
+            else:
+                row = exercise(lab, case)
         row["seconds"] = time.monotonic() - start
         assert row["seconds"] < 60
         rows.append(row)
