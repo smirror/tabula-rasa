@@ -50,6 +50,11 @@ pub enum Call {
     Select {
         receipt: String,
     },
+    /// Operator only: select one, run the managed check and attempt publication.
+    Settle {
+        receipt: String,
+        request: String,
+    },
     /// Select eligible work; this neither verifies nor publishes it.
     Prepare {
         #[arg(long, default_value_t = 16)]
@@ -189,6 +194,75 @@ impl Repo {
         self.managed_candidate(s, &self.verification(id)?.candidate)
     }
 
+    fn verify_managed(
+        &self,
+        s: &Session,
+        candidate: &str,
+        prior: Option<&str>,
+    ) -> Result<crate::Checked> {
+        s.require("verify")?;
+        let c = self.managed_candidate(s, candidate)?;
+        ensure!(self.tip("main")? == c.expected, "stale candidate");
+        let reusable = prior.filter(|id| self.managed_proof(s, id).is_ok());
+        let check = self.verify_rule(candidate, &s.policy.rule, reusable)?;
+        let tx = self.write()?;
+        self.check_attempt(candidate, self.verification(&check.proof)?.attempt)?;
+        self.db.execute(
+            "INSERT INTO hub_proofs VALUES(?,?,?)",
+            params![check.proof, s.revision, s.principal],
+        )?;
+        tx.commit()?;
+        Ok(check)
+    }
+
+    fn publish_managed(&self, s: &Session, proof: &str, key: &str) -> Result<crate::Tip> {
+        s.require("adopt")?;
+        self.managed_proof(s, proof)?;
+        // The immediate transaction also checks the immutable policy revision.
+        let tip = self.adopt(proof, key)?;
+        #[cfg(feature = "hub-trials")]
+        trials::gate("after-publish");
+        Ok(tip)
+    }
+
+    fn settle(&self, s: &Session, receipt: &str, request: &str) -> Result<Value> {
+        for grant in ["read", "verify", "adopt"] {
+            s.require(grant)?;
+        }
+        parts(receipt)?;
+        let key = format!("settle/{}", s.key(request)?);
+        // Replay the exact successful operation, not a different publication
+        // which merely happens to contain the same work.
+        let old: Option<String> = self
+            .db
+            .query_row(
+                "SELECT payload FROM operations WHERE actor=? AND request=?",
+                params![self.actor, key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(payload) = old {
+            let proof = payload
+                .strip_prefix("adopt:")
+                .context("unexpected operation")?;
+            let c = self.managed_proof(s, proof)?;
+            ensure!(
+                c.submissions.len() == 1 && c.submissions[0].request == receipt,
+                "different receipt"
+            );
+            let tip = self
+                .replay(&self.actor, &key, &payload)?
+                .context("missing publication")?;
+            return Ok(json!({"adopted":tip,"proof":proof,"replay":true}));
+        }
+        let batch = self.select_one(s, receipt)?;
+        self.register_batch(s, &batch)?;
+        let candidate = batch.candidate.as_deref().context("not ready")?;
+        let check = self.verify_managed(s, candidate, None)?;
+        let tip = self.publish_managed(s, &check.proof, &key)?;
+        Ok(json!({"adopted":tip,"proof":check.proof,"replay":false}))
+    }
+
     pub(crate) fn hub(&self, s: &Session, call: Value) -> Result<Value> {
         ensure!(self.hub_guard.get() == Some(s.revision), "unbound session");
         s.current(self)?;
@@ -204,6 +278,7 @@ impl Repo {
                 Call::Answer { .. } => "answer",
                 Call::Correct { .. } => "correct",
                 Call::Select { .. } => "select",
+                Call::Settle { .. } => "settle",
                 Call::Prepare { .. } => "prepare",
                 Call::Check { .. } => "check",
                 Call::Publish { .. } => "publish",
@@ -290,34 +365,17 @@ impl Repo {
                 next.details.clear();
                 Ok(json!(next))
             }
-            Call::Check { candidate, prior } => {
-                s.require("verify")?;
-                let c = self.managed_candidate(s, &candidate)?;
-                ensure!(self.tip("main")? == c.expected, "stale candidate");
-                let reusable = prior
-                    .as_deref()
-                    .filter(|id| self.managed_proof(s, id).is_ok());
-                let check = self.verify_rule(&candidate, &s.policy.rule, reusable)?;
-                let tx = self.write()?;
-                self.check_attempt(&candidate, self.verification(&check.proof)?.attempt)?;
-                self.db.execute(
-                    "INSERT INTO hub_proofs VALUES(?,?,?)",
-                    params![check.proof, s.revision, s.principal],
-                )?;
-                tx.commit()?;
-                Ok(json!(check))
-            }
-            Call::Publish { proof, request } => {
-                s.require("adopt")?;
-                self.managed_proof(s, &proof)?;
-                let key = format!("publish/{}", s.key(&request)?);
-                // adopt's immediate transaction also checks the immutable policy
-                // revision. A concurrent policy update invalidates this session.
-                let tip = self.adopt(&proof, &key)?;
-                #[cfg(feature = "hub-trials")]
-                trials::gate("after-publish");
-                Ok(json!(tip))
-            }
+            Call::Check { candidate, prior } => Ok(json!(self.verify_managed(
+                s,
+                &candidate,
+                prior.as_deref()
+            )?)),
+            Call::Publish { proof, request } => Ok(json!(self.publish_managed(
+                s,
+                &proof,
+                &format!("publish/{}", s.key(&request)?)
+            )?)),
+            Call::Settle { receipt, request } => self.settle(s, &receipt, &request),
         }
     }
 }

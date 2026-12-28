@@ -101,6 +101,8 @@ class Local(Lab):
         self.calls = []
         self.origin = time.monotonic_ns()
         self.env = {**os.environ, "TMPDIR": str(root)}
+        # P15 does not expose trial counters; neither local control enables them.
+        self.env.pop("TABULA_TRIAL_STATS", None)
         (root / "hub").mkdir()
 
 
