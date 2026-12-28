@@ -12,6 +12,9 @@ use std::{
     io::{Read, Write},
 };
 
+mod delta;
+pub use delta::SyncReport;
+
 // Older clients cannot enforce mandatory history dependencies.
 const MAGIC: &[u8; 8] = b"TABULA02";
 const MAX_OBJECTS: usize = 2_000_000;
@@ -35,6 +38,9 @@ impl Repo {
         cached: Option<i64>,
     ) -> Result<BTreeMap<Id, (String, usize)>> {
         let producers = Producers::new(events)?;
+        // Verified events may still be staged. Use their canonical bytes so
+        // the receiver can validate the graph before taking a writer lock.
+        let relations: BTreeMap<_, _> = events.iter().map(|(id, event)| (id, event)).collect();
         let mut required = BTreeSet::new();
         let mut pending = vec![(COMMIT, head.to_owned())];
         let mut found = BTreeMap::<Id, (String, usize)>::new();
@@ -52,7 +58,13 @@ impl Repo {
             {
                 continue;
             }
-            let body = self.get(kind, &id)?;
+            let body = if kind == REWRITE {
+                let bytes = serde_json::to_vec(relations.get(&id).context("missing event")?)?;
+                ensure!(digest(kind, &bytes) == id, "noncanonical rewrite");
+                bytes
+            } else {
+                self.get(kind, &id)?
+            };
             match kind {
                 COMMIT => {
                     let c: Commit = serde_json::from_slice(&body)?;
@@ -182,8 +194,7 @@ impl Repo {
         )?;
         Ok(epoch)
     }
-    /// Offline file or stream; the caller owns transport authentication.
-    pub fn send(&self, head: &str, mut out: impl Write) -> Result<usize> {
+    fn manifest(&self, head: &str) -> Result<(Header, Vec<u8>)> {
         let header = Header {
             actor: self.actor.clone(),
             head: head.into(),
@@ -200,6 +211,11 @@ impl Repo {
                     <= MAX_TRANSFER,
             "bundle too large"
         );
+        Ok((header, bytes))
+    }
+    /// Offline file or stream; the caller owns transport authentication.
+    pub fn send(&self, head: &str, mut out: impl Write) -> Result<usize> {
+        let (header, bytes) = self.manifest(head)?;
         out.write_all(MAGIC)?;
         out.write_all(&(bytes.len() as u32).to_be_bytes())?;
         out.write_all(&bytes)?;

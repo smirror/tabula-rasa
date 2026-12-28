@@ -28,6 +28,19 @@ enum Cmd {
     Successors {
         id: String,
     },
+    /// Transfer missing objects from another trusted local store. Repeat to resume.
+    Sync {
+        source: PathBuf,
+        id: String,
+        request: String,
+        #[arg(long)]
+        max_objects: Option<usize>,
+    },
+    /// Expand one full snapshot into a new directory without touching task refs.
+    RestoreAll {
+        id: String,
+        root: PathBuf,
+    },
     /// Bypass completeness certificates and verify all dependencies.
     Audit {
         id: String,
@@ -201,6 +214,32 @@ fn main() -> Result<()> {
             print(repo.rewrite(&task, &Tip { head, generation }, &request, op)?)
         }
         Cmd::Successors { id } => print(repo.successors(&id)?),
+        Cmd::Sync {
+            source,
+            id,
+            request,
+            max_objects,
+        } => {
+            let transfer = repo.sync_from(&Repo::open(source)?, &id, &request, max_objects)?;
+            let complete = transfer.complete;
+            print(transfer)?;
+            ensure!(
+                complete,
+                "sync paused; repeat the same source, ID and request to resume"
+            );
+            Ok(())
+        }
+        Cmd::RestoreAll { id, root } => {
+            let paths = repo.index(&id)?.into_keys().collect::<Vec<_>>();
+            let snapshot = tabula_rasa::View {
+                task: "restore".into(),
+                pinned: Tip {
+                    head: id,
+                    generation: 0,
+                },
+            };
+            snapshot.expand(&repo, &root, &paths)
+        }
         Cmd::Audit { id } => repo.audit_full(&id),
         Cmd::Send { id, bundle } => {
             let parent = bundle
