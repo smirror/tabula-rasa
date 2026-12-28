@@ -160,6 +160,117 @@ fn split_and_content_amend_map_to_the_actual_inputs() -> Result<()> {
 }
 
 #[test]
+fn one_sided_move_over_old_name_and_recreation_survive_merge_and_transport() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let r = Repo::init(dir.path().join("source"))?;
+    let base = record(
+        &r,
+        "work",
+        "seed",
+        vec![
+            put("a", "moved"),
+            put("b", "retired"),
+            put("c", "same"),
+            put("d", "old"),
+            put("unrelated", "0"),
+        ],
+    )?;
+    r.branch("other", &base.head)?;
+    let untouched = record(&r, "other", "orthogonal", vec![put("unrelated", "1")])?;
+    record(
+        &r,
+        "work",
+        "retire",
+        ["b", "c", "d"].map(|p| Change::Delete(p.into())).to_vec(),
+    )?;
+    let changes = record(
+        &r,
+        "work",
+        "replace",
+        vec![
+            Change::Rename("a".into(), "b".into()),
+            put("c", "same"),
+            put("d", "different"),
+        ],
+    )?;
+    let amended = r.rewrite(
+        "work",
+        &changes,
+        "reword",
+        Edit::Amend {
+            message: "updated".into(),
+            draft: None,
+        },
+    )?;
+    for (i, (target, source)) in [("work", &untouched.head), ("other", &amended.head)]
+        .into_iter()
+        .enumerate()
+    {
+        let merged = r.candidate(&r.propose(target, source)?)?.head;
+        assert_eq!(r.commit(&merged)?.parents.len(), 2);
+        let sparse = Repo::init(dir.path().join(format!("sparse-{i}")))?;
+        let replica = Repo::init(dir.path().join(format!("replica-{i}")))?;
+        assert!(replica.sync_from(&r, &merged, "pull", None)?.complete);
+        replica.gc_apply(&replica.gc_plan()?.token)?;
+        let mut bundle = vec![];
+        replica.send(&merged, &mut bundle)?;
+        let restored = Repo::init(dir.path().join(format!("restored-{i}")))?;
+        restored.receive(&bundle[..], "restore")?;
+        restored.audit_full(&merged)?;
+        for (name, expected, body) in [
+            ("b", birth(&base.head, "a"), "moved"),
+            ("c", birth(&changes.head, "c"), "same"),
+            ("d", birth(&changes.head, "d"), "different"),
+        ] {
+            assert_eq!(r.file_identity(&amended.head, name)?.file_id, expected);
+            let trace = r.file_identity(&merged, name)?;
+            assert_eq!(trace.file_id, expected, "identity lost on {target}:{name}");
+            assert_ne!(trace.file_id, birth(&base.head, name));
+            assert_eq!(sparse.fetch_identity(&r, &merged, name)?, trace);
+            assert_eq!(sparse.file_identity(&merged, name)?, trace);
+            assert_eq!(replica.file_identity(&merged, name)?, trace);
+            assert_eq!(restored.file_identity(&merged, name)?, trace);
+            assert_eq!(restored.read(&merged, name)?.data, body.as_bytes());
+        }
+        assert_eq!(sparse.take_stats().blob_bytes_written, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn two_independent_recreations_do_not_inherit_the_retired_base_id() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let r = Repo::init(dir.path().join("source"))?;
+    let base = record(&r, "work", "seed", vec![put("c", "same")])?;
+    r.branch("other", &base.head)?;
+    for task in ["work", "other"] {
+        record(
+            &r,
+            task,
+            &format!("remove-{task}"),
+            vec![Change::Delete("c".into())],
+        )?;
+        record(
+            &r,
+            task,
+            &format!("replace-{task}"),
+            vec![put("c", "same"), put(task, "1")],
+        )?;
+    }
+    let merged = r
+        .candidate(&r.propose("work", &r.tip("other")?.head)?)?
+        .head;
+    let trace = r.file_identity(&merged, "c")?;
+    assert_eq!(trace.file_id, birth(&merged, "c"));
+    let step = trace.lineage.last().unwrap();
+    assert_eq!(step.relation, "join");
+    assert_eq!(step.compared_to.as_ref().unwrap().id, base.head);
+    let copy = Repo::init(dir.path().join("copy"))?;
+    assert_eq!(copy.fetch_identity(&r, &merged, "c")?, trace);
+    Ok(())
+}
+
+#[test]
 fn merge_uses_both_parents_and_does_not_equate_independent_additions() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let r = Repo::init(tmp.path().join("r"))?;

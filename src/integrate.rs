@@ -70,6 +70,23 @@ fn unversioned_proof_is_readable_but_cannot_start_a_new_publication() -> Result<
     Ok(())
 }
 
+/// Compare the same logical parent edges for merging and for sparse file
+/// provenance. Never select an arbitrary ancestor in a criss-cross graph.
+pub(crate) fn unique_base(a: &HashMap<Id, Vec<Id>>, b: &HashMap<Id, Vec<Id>>) -> Option<Id> {
+    let mut common: BTreeSet<_> = a.keys().filter(|id| b.contains_key(*id)).collect();
+    for (id, parents) in a {
+        if b.contains_key(id) {
+            for parent in parents {
+                common.remove(parent);
+            }
+        }
+    }
+    if common.len() != 1 {
+        return None;
+    }
+    common.pop_first().cloned()
+}
+
 /// A bounded, connection-local read cache, never a completeness proof.
 #[derive(Default)]
 pub(crate) struct Ancestry {
@@ -152,18 +169,9 @@ impl Repo {
         let producers = Producers::new(&events)?;
         let a = self.ancestors(left, Some(&producers))?;
         let b = self.ancestors(right, Some(&producers))?;
-        let mut common: BTreeSet<_> = a.keys().filter(|id| b.contains_key(*id)).collect();
-        for (id, parents) in &a {
-            if b.contains_key(id) {
-                for parent in parents {
-                    common.remove(parent);
-                }
-            }
-        }
-        if common.len() != 1 {
+        let Some(base) = unique_base(&a, &b) else {
             return Ok(None);
-        }
-        let base = common.pop_first().unwrap().clone();
+        };
         // Two independent replacements of the same old version can have
         // identical physical parents. Use only events on these two histories.
         let mut amended = [false; 2];

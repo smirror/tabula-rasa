@@ -10,13 +10,15 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct IdentityStep {
     pub version: FileCursor,
     pub file_id: Id,
     pub via: Vec<FileCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compared_to: Option<FileCursor>,
     pub relation: &'static str,
 }
 
@@ -191,6 +193,44 @@ impl Walk {
         }
     }
 
+    // Sparse replicas do not install rewrite relations. Recover the same
+    // comparison edges used by Repo::ancestors from authenticated intents.
+    fn comparison_graph(&mut self, r: &Repo, head: &str) -> Result<HashMap<Id, Vec<Id>>> {
+        let mut graph = HashMap::new();
+        let mut todo = vec![head.to_owned()];
+        while let Some(id) = todo.pop() {
+            if graph.contains_key(&id) {
+                continue;
+            }
+            ensure!(graph.len() < 65536, "comparison graph too large");
+            let c: Commit = self.meta.read(r, COMMIT, &id)?;
+            ensure!(c.parents.len() <= 2, "invalid parent count");
+            let parents = match &c.origin {
+                Origin::Unknown => bail!("unknown history provenance at {id}"),
+                Origin::Ordinary => c.parents,
+                Origin::Rewrite(intent) => {
+                    let (_, expected, edit) = self.intent(r, intent)?;
+                    let input = match edit {
+                        Edit::Amend {
+                            draft: Some(draft), ..
+                        } => draft,
+                        Edit::Undo { .. } => bail!("undo cannot produce a commit"),
+                        _ => expected.head,
+                    };
+                    let prior: Commit = self.meta.read(r, COMMIT, &input)?;
+                    ensure!(
+                        prior.snapshot == c.snapshot,
+                        "incomplete or inconsistent rewrite at {id}"
+                    );
+                    vec![input]
+                }
+            };
+            todo.extend(parents.iter().cloned());
+            graph.insert(id, parents);
+        }
+        Ok(graph)
+    }
+
     fn trace(&mut self, r: &Repo, head: &str, path: &str) -> Result<FileIdentity> {
         crate::check_path(path)?;
         let start = FileCursor {
@@ -217,16 +257,48 @@ impl Walk {
                 stack.extend(parents.into_iter().rev().map(|p| (p, None)));
                 continue;
             };
-            active.remove(&at);
-            let sources = via.iter().map(|p| &done[p]).collect::<BTreeSet<_>>();
-            // A collision of independent creations is a join, not evidence
-            // that either input was the other. Retain both lineages.
-            let (file_id, birth) = if sources.len() == 1 {
-                (*sources.first().unwrap()).clone()
-            } else {
-                if sources.len() > 1 {
-                    relation = "join";
+            let mut compared_to = None;
+            let mut inherit = via.first();
+            if let [left, right] = via.as_slice()
+                && done[left] != done[right]
+            {
+                let base = FileCursor {
+                    id: crate::integrate::unique_base(
+                        &self.comparison_graph(r, &left.id)?,
+                        &self.comparison_graph(r, &right.id)?,
+                    )
+                    .context("ambiguous identity merge base")?,
+                    path: at.path.clone(),
+                };
+                inherit = None;
+                relation = "join";
+                if let Some(old) = self.entry(r, &base.id, &at.path)? {
+                    // Both sides may have deleted the old file. If so it is
+                    // not necessarily in the path lineage walked so far.
+                    if !done.contains_key(&base) {
+                        stack.push((at, Some(("merge", via))));
+                        stack.push((base, None));
+                        continue;
+                    }
+                    let merged = self.entry(r, &at.id, &at.path)?;
+                    for (unchanged, changed) in [(left, right), (right, left)] {
+                        // Compare identity AND value: recreation can preserve
+                        // every byte and the executable bit at the old name.
+                        if done[unchanged] == done[&base]
+                            && self.entry(r, &unchanged.id, &at.path)?.as_ref() == Some(&old)
+                            && self.entry(r, &changed.id, &at.path)? == merged
+                        {
+                            inherit = Some(changed);
+                            relation = "replace";
+                        }
+                    }
                 }
+                compared_to = Some(base);
+            }
+            active.remove(&at);
+            let (file_id, birth) = if let Some(parent) = inherit {
+                done[parent].clone()
+            } else {
                 let bytes = serde_json::to_vec(&(&at.id, &at.path))?;
                 (digest("file-id-v1", &bytes), at.clone())
             };
@@ -235,6 +307,7 @@ impl Walk {
                 version: at,
                 file_id,
                 via,
+                compared_to,
                 relation,
             });
         }
