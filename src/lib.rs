@@ -17,7 +17,7 @@ mod sync;
 pub use history::{Edit, Rewrite};
 pub use queue::{Batch, Submission, SubmissionStatus};
 pub use resolve::{Answer, Conflict, ConflictKind, ConflictPath};
-pub use sync::{SeriesReport, SyncReport};
+pub use sync::{SeriesReport, SyncReport, net};
 mod view;
 pub use integrate::{Candidate, PhaseStats, Verification};
 pub use view::View;

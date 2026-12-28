@@ -14,6 +14,7 @@ use std::{
 
 mod delta;
 mod manifest;
+pub mod net;
 mod series;
 pub use delta::SyncReport;
 pub use series::SeriesReport;

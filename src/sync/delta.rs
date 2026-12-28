@@ -60,11 +60,23 @@ impl Repo {
         request: &str,
         max_objects: Option<usize>,
     ) -> Result<SyncReport> {
+        self.receive_delta(source.manifest(head)?, request, max_objects, |kind, id| {
+            source.get(kind, id)
+        })
+    }
+
+    pub(super) fn receive_delta(
+        &self,
+        header: super::Header,
+        request: &str,
+        max_objects: Option<usize>,
+        mut read: impl FnMut(&str, &str) -> Result<Vec<u8>>,
+    ) -> Result<SyncReport> {
         crate::check_path(request)?;
-        ensure!(self.actor != source.actor, "expected independent stores");
+        ensure!(self.actor != header.actor, "expected independent stores");
+        let head = header.head.as_str();
         let limit = max_objects.unwrap_or(usize::MAX);
         ensure!(limit > 0, "expected positive object limit");
-        let header = source.manifest(head)?;
         let (payload, manifest_bytes) = header.fingerprint("delta")?;
         let sender = &header.actor;
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS incoming_edits(id TEXT PRIMARY KEY, data BLOB NOT NULL);
@@ -109,7 +121,7 @@ impl Repo {
                 report.remaining += 1;
                 continue;
             }
-            let body = source.get(kind, id)?;
+            let body = read(kind, id)?;
             ensure!(
                 body.len() == *size && digest(kind, &body) == *id,
                 "invalid incoming frame"

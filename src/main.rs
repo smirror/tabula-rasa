@@ -1,3 +1,4 @@
+mod remote_cli;
 mod resolve_cli;
 
 use anyhow::{Result, ensure};
@@ -17,6 +18,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(flatten)]
+    Network(remote_cli::Network),
     #[command(flatten)]
     Resolution(resolve_cli::ResolutionCmd),
     Init,
@@ -350,6 +353,7 @@ fn main() -> Result<()> {
             Some(token) => repo.gc_apply(&token)?,
             None => repo.gc_plan()?,
         }),
+        Cmd::Network(cmd) => cmd.run(&repo),
         Cmd::Audit { id } => repo.audit_full(&id),
         Cmd::ArchiveLocal { id, destination } => print(repo.archive_local(&id, destination)?),
         Cmd::Send { id, bundle } => {
