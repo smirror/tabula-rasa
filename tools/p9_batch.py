@@ -1,4 +1,4 @@
-"""Pair the same release harness with unmodified P8 and a snapshot of P9."""
+"""Pair the same release harness with P8/P9 or a specified baseline and current tree."""
 
 import argparse
 import hashlib
@@ -109,11 +109,11 @@ def summarize(group):
     return summary
 
 
-def measure(out, scratch, runs):
-    groups = {(label, w, mode): [] for label in ("p8", "p9") for w, mode in CASES}
+def measure(out, scratch, runs, labels=("p8", "p9")):
+    groups = {(label, w, mode): [] for label in labels for w, mode in CASES}
     with (out / "requests.jsonl").open("x") as raw:
         for i in range(runs):
-            for label in (("p9", "p8") if i % 2 else ("p8", "p9")):
+            for label in (labels[::-1] if i % 2 else labels):
                 with tempfile.TemporaryDirectory(dir=scratch) as tmp:
                     data = subprocess.check_output([out / label], cwd=tmp, timeout=180,
                                                    env={**os.environ, "TMPDIR": tmp})
@@ -132,7 +132,8 @@ def measure(out, scratch, runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--p9-ref", help="Git revision (default: current working tree)")
+    parser.add_argument("--baseline", help="Compare this Git revision with the current tree instead of P8 vs P9")
+    parser.add_argument("--p9-ref", "--current-ref", help="Git revision (default: current working tree)")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -145,10 +146,11 @@ def main():
         os.environ["TMPDIR"] = tmp
         scratch = Path(tmp)
         shutil.copy2(ROOT / HARNESS, scratch / HARNESS.name)
-        for label, ref in (("p9", args.p9_ref), ("p8", P8)):
+        labels = ("baseline", "current") if args.baseline else ("p8", "p9")
+        for label, ref in ((labels[1], args.p9_ref), (labels[0], args.baseline or P8)):
             meta[label] = build(label, ref, scratch, out)
         (out / "versions.json").write_text(json.dumps(meta, indent=2) + "\n")
-        summary = measure(out, scratch, args.runs)
+        summary = measure(out, scratch, args.runs, labels)
     if scratch.exists():
         raise RuntimeError("scratch not removed")
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

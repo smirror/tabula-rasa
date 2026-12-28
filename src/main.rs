@@ -1,3 +1,4 @@
+mod remote_cli;
 mod resolve_cli;
 
 use anyhow::{Result, ensure};
@@ -17,6 +18,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(flatten)]
+    Network(remote_cli::Network),
     #[command(flatten)]
     Resolution(resolve_cli::ResolutionCmd),
     Init,
@@ -53,6 +56,11 @@ enum Cmd {
     RestoreAll {
         id: String,
         root: PathBuf,
+    },
+    /// Plan cache reclamation. Only --apply TOKEN evicts certificates and compacts.
+    Gc {
+        #[arg(long)]
+        apply: Option<String>,
     },
     /// Bypass completeness certificates and verify all dependencies.
     Audit {
@@ -191,6 +199,49 @@ enum Cmd {
         message: String,
         only: Vec<String>,
     },
+    /// Inspect only named working files against a fixed commit, never infer deletes.
+    WorkStatus {
+        id: String,
+        root: PathBuf,
+        #[arg(required = true)]
+        paths: Vec<String>,
+        #[arg(long)]
+        text: bool,
+    },
+    /// Compare snapshot entries. --text reads bodies of explicitly named paths only.
+    Diff {
+        from: String,
+        to: String,
+        #[arg(long)]
+        text: bool,
+        paths: Vec<String>,
+    },
+    /// Explain the stable identity of a file at this version.
+    FileId {
+        id: String,
+        path: String,
+    },
+    /// Copy only metadata proving a file identity, without admitting rewrites.
+    FetchIdentity {
+        source: PathBuf,
+        id: String,
+        path: String,
+    },
+    /// Trace a local file across physical parent edges and ordinary moves.
+    FileLog {
+        id: String,
+        path: String,
+        #[arg(long, default_value_t = 32)]
+        depth: usize,
+    },
+    /// Fetch the commits and path proofs needed for file-log, never file bodies.
+    FetchHistory {
+        source: PathBuf,
+        id: String,
+        path: String,
+        #[arg(long, default_value_t = 32)]
+        depth: usize,
+    },
     /// Show commit metadata including snapshot ID.
     Show {
         id: String,
@@ -309,6 +360,15 @@ fn main() -> Result<()> {
             };
             snapshot.expand(&repo, &root, &paths)
         }
+        Cmd::Gc { apply } => print(match apply {
+            Some(token) => repo.gc_apply(&token)?,
+            None => repo.gc_plan()?,
+        }),
+        Cmd::FileId { id, path } => print(repo.file_identity(&id, &path)?),
+        Cmd::FetchIdentity { source, id, path } => {
+            print(repo.fetch_identity(&Repo::open(source)?, &id, &path)?)
+        }
+        Cmd::Network(cmd) => cmd.run(&repo),
         Cmd::Audit { id } => repo.audit_full(&id),
         Cmd::ArchiveLocal { id, destination } => print(repo.archive_local(&id, destination)?),
         Cmd::Send { id, bundle } => {
@@ -419,6 +479,25 @@ fn main() -> Result<()> {
             let plan: Plan = serde_json::from_slice(&std::fs::read(plan)?)?;
             print(repo.record(&plan, &only, &request, &message, |p| work::read(&root, p))?)
         }
+        Cmd::WorkStatus {
+            id,
+            root,
+            paths,
+            text,
+        } => print(repo.work_status(&id, &root, &paths, text)?),
+        Cmd::Diff {
+            from,
+            to,
+            text,
+            paths,
+        } => print(repo.diff(&from, &to, &paths, text)?),
+        Cmd::FileLog { id, path, depth } => print(repo.file_log(&id, &path, depth)?),
+        Cmd::FetchHistory {
+            source,
+            id,
+            path,
+            depth,
+        } => print(repo.fetch_history(&Repo::open(source)?, &id, &path, depth)?),
         Cmd::Show { id } => print(repo.commit(&id)?),
         Cmd::Restore { id, root, path } => work::restore(&root, &path, &repo.read(&id, &path)?),
     }

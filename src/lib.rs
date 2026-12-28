@@ -1,7 +1,15 @@
 //! Contracts shared by the reference model and the persistent implementation.
 mod cert;
+mod diff;
 mod discovery;
+mod file_log;
+mod gc;
+mod identity;
+pub use diff::{ContentDelta, PathDelta, WorkState, WorkStatus};
 pub use discovery::Discovery;
+pub use file_log::{FileCursor, FileEvent, FileLog};
+pub use gc::GcPlan;
+pub use identity::{FileIdentity, IdentityStep};
 mod fetch;
 mod history;
 mod integrate;
@@ -11,7 +19,7 @@ mod sync;
 pub use history::{Edit, Rewrite};
 pub use queue::{Batch, Submission, SubmissionStatus};
 pub use resolve::{Answer, Conflict, ConflictKind, ConflictPath};
-pub use sync::{SeriesReport, SyncReport};
+pub use sync::{SeriesReport, SyncReport, net};
 mod view;
 pub use integrate::{Candidate, PhaseStats, Verification};
 pub use view::View;

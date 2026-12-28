@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Serialize)]
@@ -36,19 +36,34 @@ pub struct SeriesReport {
     pub remaining: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Step {
     commit: Commit,
     before: Index,
     after: Index,
 }
-#[derive(Default, Serialize)]
-struct Series {
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Series {
     steps: BTreeMap<Id, Step>,
     edits: BTreeMap<Id, Rewrite>,
 }
 
+pub(super) struct Delivery<'a> {
+    pub sender: &'a str,
+    pub base: &'a str,
+    pub head: &'a str,
+    pub request: &'a str,
+    pub max_blobs: Option<usize>,
+}
+
 impl Series {
+    pub(super) fn outputs(&self) -> BTreeSet<&str> {
+        self.steps
+            .values()
+            .flat_map(|s| s.after.values().map(|f| f.data.as_str()))
+            .collect()
+    }
+
     // Verify exact membership independently of the sender's walk. Even a
     // valid extra branch must not install a successor for an unrelated task.
     fn validate_membership(&self, base: &str, head: &str) -> Result<()> {
@@ -135,7 +150,7 @@ impl Step {
     }
 }
 impl Repo {
-    fn describe_series(&self, base: &str, head: &str) -> Result<Series> {
+    pub(super) fn describe_series(&self, base: &str, head: &str) -> Result<Series> {
         let events = self.relations()?;
         let producers = Producers::new(&events)?;
         let mut series = Series::default();
@@ -203,15 +218,40 @@ impl Repo {
         request: &str,
         max_blobs: Option<usize>,
     ) -> Result<SeriesReport> {
+        self.receive_series(
+            Delivery {
+                sender: &source.actor,
+                base,
+                head,
+                request,
+                max_blobs,
+            },
+            || source.describe_series(base, head),
+            |id| source.get(BLOB, id),
+        )
+    }
+
+    pub(super) fn receive_series(
+        &self,
+        delivery: Delivery<'_>,
+        describe: impl FnOnce() -> Result<Series>,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<SeriesReport> {
+        let Delivery {
+            sender,
+            base,
+            head,
+            request,
+            max_blobs,
+        } = delivery;
         crate::check_path(request)?;
         ensure!(
-            self.actor != source.actor && base != head,
+            self.actor != sender && base != head,
             "expected independent stores and nonempty work"
         );
         let limit = max_blobs.unwrap_or(usize::MAX);
         ensure!(limit > 0, "positive --max-blobs required");
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS series_requests(sender TEXT,request TEXT,base TEXT NOT NULL,head TEXT NOT NULL,done INTEGER NOT NULL,PRIMARY KEY(sender,request)) WITHOUT ROWID;")?;
-        let sender = &source.actor;
         self.db.execute(
             "INSERT OR IGNORE INTO series_requests VALUES(?,?,?,?,0)",
             params![sender, request, base, head],
@@ -223,7 +263,7 @@ impl Repo {
         let epoch = self.require_complete(base).with_context(|| {
             format!("receiver must restore base {base}; retry sync-since with the same IDs")
         })?;
-        let series=source.describe_series(base,head).with_context(||{
+        let series=describe().with_context(||{
             format!("supply the indicated dependencies on the source; retry {request} from {base} to {head}")
         })?;
         series.validate_membership(base, head)?;
@@ -279,8 +319,7 @@ impl Repo {
             serde_json::to_vec(&needed.iter().map(|x| x.0).collect::<Vec<_>>())?.len();
         report.remaining = needed.len().saturating_sub(limit);
         for (id, (version, path)) in needed.into_iter().take(limit) {
-            let body = source
-                .get(BLOB, id)
+            let body = read(id)
                 .with_context(|| format!("supply {version}:{path} on source; retry {request}"))?;
             report.blob_bytes += body.len();
             report.blobs += 1;
@@ -288,7 +327,8 @@ impl Repo {
                 report.blob_bytes as u64 <= MAX_TRANSFER,
                 "series payload exceeds limit"
             );
-            ensure!(self.put(BLOB, &body)? == *id, "wrong body");
+            ensure!(crate::store::digest(BLOB, &body) == *id, "wrong body");
+            self.put(BLOB, &body)?;
         }
         if report.remaining > 0 {
             return Ok(report);
