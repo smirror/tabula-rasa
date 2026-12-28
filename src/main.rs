@@ -216,6 +216,17 @@ enum Cmd {
         text: bool,
         paths: Vec<String>,
     },
+    /// Explain the stable identity of a file at this version.
+    FileId {
+        id: String,
+        path: String,
+    },
+    /// Copy only metadata proving a file identity, without admitting rewrites.
+    FetchIdentity {
+        source: PathBuf,
+        id: String,
+        path: String,
+    },
     /// Trace a local file across physical parent edges and ordinary moves.
     FileLog {
         id: String,
@@ -353,6 +364,10 @@ fn main() -> Result<()> {
             Some(token) => repo.gc_apply(&token)?,
             None => repo.gc_plan()?,
         }),
+        Cmd::FileId { id, path } => print(repo.file_identity(&id, &path)?),
+        Cmd::FetchIdentity { source, id, path } => {
+            print(repo.fetch_identity(&Repo::open(source)?, &id, &path)?)
+        }
         Cmd::Network(cmd) => cmd.run(&repo),
         Cmd::Audit { id } => repo.audit_full(&id),
         Cmd::ArchiveLocal { id, destination } => print(repo.archive_local(&id, destination)?),

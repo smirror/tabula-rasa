@@ -62,6 +62,8 @@ pub enum Network {
 }
 #[derive(Subcommand)]
 pub enum Action {
+    /// Fetch only the metadata proving a file identity.
+    Identity { head: String, path: String },
     /// Fetch selected path proofs and bodies only.
     Fetch {
         head: String,
@@ -110,6 +112,7 @@ impl Network {
                 action,
             } => {
                 let op = match action {
+                    Action::Identity { head, path } => Remote::Identity { head, path },
                     Action::Fetch { head, paths } => Remote::Fetch { head, paths },
                     Action::Pull {
                         head,

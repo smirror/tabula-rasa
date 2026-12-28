@@ -38,13 +38,13 @@ pub struct FileLog {
 }
 
 #[derive(Default)]
-struct Metadata {
-    objects: BTreeMap<Id, (&'static str, Vec<u8>)>,
+pub(crate) struct Metadata {
+    pub(crate) objects: BTreeMap<Id, (&'static str, Vec<u8>)>,
     bytes: usize,
 }
 
 impl Metadata {
-    fn read<T: DeserializeOwned>(
+    pub(crate) fn read<T: DeserializeOwned>(
         &mut self,
         repo: &Repo,
         kind: &'static str,
@@ -64,7 +64,12 @@ impl Metadata {
         Ok(serde_json::from_slice(raw)?)
     }
 
-    fn entry(&mut self, repo: &Repo, c: &Commit, path: &str) -> Result<Option<File<Id>>> {
+    pub(crate) fn entry(
+        &mut self,
+        repo: &Repo,
+        c: &Commit,
+        path: &str,
+    ) -> Result<Option<File<Id>>> {
         repo.lookup_with(&c.snapshot, path, false, |id, prefix| {
             let node: Node = self.read(repo, NODE, id)?;
             node.validate_at(prefix)?;

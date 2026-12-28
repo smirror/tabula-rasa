@@ -1,6 +1,7 @@
 """Real one-shot TLS peers. Synthetic stores, loopback and ephemeral keys only."""
 
 import argparse
+import hashlib
 import json
 import selectors
 import sqlite3
@@ -234,6 +235,11 @@ def exercise(lab):
         lab.scalar("a", "SELECT max(length(data)) FROM objects WHERE kind='blob'") == 5
     )
     c("hub", "audit", head)
+    expected = hashlib.sha256(f'file-id-v1\0["{base}","x"]'.encode()).hexdigest()
+    trace = net("other", "identity", head, "x")
+    assert trace["file_id"] == expected
+    assert c("other", "file-id", head, "x") == trace == c("hub", "file-id", head, "x")
+    assert lab.scalar("other", "SELECT count(*) FROM objects WHERE kind='blob'") == 0
     part = net("copy", "pull", head, "full", "--limit", "1")
     assert part["transferred"] == 1 and not part["complete"]
     net("copy", "pull", base, "full", fail=True)
@@ -242,6 +248,7 @@ def exercise(lab):
     replay = net("copy", "pull", head, "full")
     assert replay["replay"] and replay["transferred"] == 0
     c("copy", "audit", head)
+    assert c("copy", "file-id", head, "x") == trace
     c("copy", "restore-all", head, "out")
     assert {p.name: p.read_bytes() for p in (lab.root / "copy" / "out").iterdir()} == {
         "x": b"alpha",

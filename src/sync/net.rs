@@ -42,6 +42,10 @@ pub struct Credentials {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Remote {
+    Identity {
+        head: Id,
+        path: String,
+    },
     Fetch {
         head: Id,
         paths: Vec<String>,
@@ -274,6 +278,10 @@ impl Repo {
         let action: Remote = take(&mut io, CONTROL)?;
         let sender = format!("tls/{}", digest("peer", peer.as_ref()));
         let result = match action {
+            Remote::Identity { head, path } => {
+                send(&mut io, &self.identity_witness(&head, &path)?)?;
+                json!({"head":head,"path":path})
+            }
             Remote::Fetch { head, paths } => {
                 let objects = sparse(self, &head, &paths, |kind, id| {
                     let data = self.get(kind, id)?;
@@ -367,6 +375,15 @@ impl Repo {
         let mut io = StreamOwned::new(conn, sock);
         put(&mut io, &action)?;
         let result = match action {
+            Remote::Identity { head, path } => {
+                let proof = recv(&mut io, MAX_BYTES)?;
+                let receipt: Value = take(&mut io, CONTROL)?;
+                ensure!(
+                    receipt == json!({"head":head,"path":path}),
+                    "wrong identity receipt"
+                );
+                serde_json::to_value(self.import_identity(&head, &path, &proof)?)?
+            }
             Remote::Fetch { head, paths } => {
                 let objects = sparse(self, &head, &paths, |_, _| recv(&mut io, MAX_BYTES))?;
                 let result: Value = take(&mut io, CONTROL)?;
