@@ -1,7 +1,7 @@
 use anyhow::{ensure, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use tabula_rasa::{work, Change, Plan, Repo};
+use tabula_rasa::{work, Change, Edit, Plan, Repo, Tip};
 
 #[derive(Parser)]
 #[command(about = "Scoped snapshot VCS (Unix prototype)")]
@@ -16,6 +16,28 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     Init,
+    /// Edit an expected task tip; both HEAD and GENERATION come from tip.
+    Rewrite {
+        task: String,
+        head: String,
+        generation: i64,
+        request: String,
+        #[command(subcommand)]
+        edit: RewriteCmd,
+    },
+    Successors {
+        id: String,
+    },
+    /// Send one immutable history to a new offline bundle.
+    Send {
+        id: String,
+        bundle: PathBuf,
+    },
+    /// Receive objects only. Use propose, verify and adopt separately.
+    Receive {
+        bundle: PathBuf,
+        request: String,
+    },
     /// Materialize only selected paths of a pinned task into a fresh directory.
     View {
         task: String,
@@ -92,6 +114,23 @@ enum Cmd {
         path: String,
     },
 }
+#[derive(Subcommand)]
+enum RewriteCmd {
+    Amend {
+        message: String,
+        #[arg(long)]
+        draft: Option<String>,
+    },
+    Split {
+        first: Vec<String>,
+    },
+    Squash {
+        message: String,
+    },
+    Undo {
+        original: String,
+    },
+}
 fn print(value: impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string(&value)?);
     Ok(())
@@ -104,6 +143,36 @@ fn main() -> Result<()> {
     let repo = Repo::open(cli.db)?;
     match cli.cmd {
         Cmd::Init => unreachable!(),
+        Cmd::Rewrite {
+            task,
+            head,
+            generation,
+            request,
+            edit,
+        } => {
+            let op = match edit {
+                RewriteCmd::Amend { message, draft } => Edit::Amend { message, draft },
+                RewriteCmd::Split { first } => Edit::Split { first },
+                RewriteCmd::Squash { message } => Edit::Squash { message },
+                RewriteCmd::Undo { original } => Edit::Undo { request: original },
+            };
+            print(repo.rewrite(&task, &Tip { head, generation }, &request, op)?)
+        }
+        Cmd::Successors { id } => print(repo.successors(&id)?),
+        Cmd::Send { id, bundle } => {
+            let parent = bundle
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            let n = repo.send(&id, &mut tmp)?;
+            tmp.persist_noclobber(bundle)?;
+            print(n)
+        }
+        Cmd::Receive { bundle, request } => print(repo.receive(
+            std::io::BufReader::new(std::fs::File::open(bundle)?),
+            &request,
+        )?),
         Cmd::View { task, root, paths } => {
             let v = repo.view(&task)?;
             v.expand(&repo, &root, &paths)?;

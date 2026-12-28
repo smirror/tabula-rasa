@@ -37,3 +37,17 @@ printf 'later\n' > w/b
 3. `adopt PROOF_ID REQUEST` で検証した対象の期待旧版・世代が一致するときだけ採用。B の統合、main への反映も `propose` から繰り返す。作業ファイルは書き換えない。
 
 `cargo test --test views`：2接続で各4回の記録、別案の保存・置換・chmod・リンク拒否、競合、固定した依存と古い検証結果の拒否（A03〜A06・A11）。
+
+## P3：履歴編集と独立したストア間の交換
+
+`tip work` の `head` と `generation` を指定して `rewrite work HEAD GENERATION REQUEST` の後に次の操作を付ける。対象は親が一つの作業先端に限定する。過去の版なら `branch` で別案を作る。操作 ID はストア内で再利用しない。
+
+- `amend MESSAGE` はメッセージ修正。`--draft CHILD_ID` で、元の版から別作業に記録した直接の子の内容も反映する。
+- `split x y` は先に x,y の変更を記録し、残りを後段にする。`squash MESSAGE` は直前の直線的な2件をまとめる。空の分割・merge をまたぐ編集は拒否する。
+- `undo ORIGINAL_REQUEST` は直前のローカルな履歴編集を取り消す。`successors OLD_ID` は操作ごとに旧版と後継列を返す。同じ版を並行 amend した場合は両案が残る。後続の自動移植はしない。
+
+別々に `init` した A、B の DB 間で、A 側 `send HEAD new.bundle` → B 側 `receive new.bundle REQUEST`。内容・索引・親履歴・後継の旧版を含む完全な履歴を渡す。出力は新規ファイル限定。要求の識別範囲は受信 DB と送信ストア ID、同じ要求 ID に異なる内容は拒否。受信した ID から `branch` または `propose` を実行するまで先端は変わらない。未完了の転送で残り得るのはハッシュ検証済みの不変データであり、公開や検証の結果は転送しない。`main` 採用時は親を含め全参照先を確認するため、大きい履歴では全件処理になる。
+
+信頼する相手とのオフライン交換用。認証・ネットワーク・GC は提供しない。機密情報を含む履歴を渡さないこと。1オブジェクトと転送ヘッダ各16 MiB、転送内容2 GiB、200万オブジェクトが上限。大規模な部分取得には `fetch-index` / `fetch-body` を使う。
+
+`cargo test --test replicas`：分割、統合、内容修正、取消し、別ストアでの並行 amend と分岐、切断・逆順・再送・破損・不足、検証後に main が進んだ場合の採用拒否と再検証（A08・A10）。
