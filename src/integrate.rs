@@ -1,7 +1,7 @@
 use crate::{
     Commit, Edit, Id, Repo, Tip, View,
     history::Producers,
-    resolve::{Combination, MergeBase, Moves},
+    resolve::{BaseIssue, Combination, MergeBase, Moves},
     work,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -164,13 +164,19 @@ impl Repo {
         }
         Ok(moves)
     }
-    fn merge_base(&self, left: &str, right: &str) -> Result<Option<MergeBase>> {
+    fn merge_base(&self, left: &str, right: &str) -> Result<Result<MergeBase, BaseIssue>> {
         let events = self.relations()?;
         let producers = Producers::new(&events)?;
         let a = self.ancestors(left, Some(&producers))?;
         let b = self.ancestors(right, Some(&producers))?;
+        // Missing objects have already stopped the walk with a typed error.
+        // No amount of re-fetching fixes a complete disjoint or criss-cross DAG.
         let Some(base) = unique_base(&a, &b) else {
-            return Ok(None);
+            return Ok(Err(if a.keys().any(|id| b.contains_key(id)) {
+                BaseIssue::Multiple
+            } else {
+                BaseIssue::Disjoint
+            }));
         };
         // Two independent replacements of the same old version can have
         // identical physical parents. Use only events on these two histories.
@@ -181,7 +187,7 @@ impl Repo {
                 amended[1] |= b.contains_key(&event.result.head);
             }
         }
-        Ok(Some(MergeBase {
+        Ok(Ok(MergeBase {
             base,
             left_moves: self.moves_since(&a, &b)?,
             right_moves: self.moves_since(&b, &a)?,
@@ -201,7 +207,7 @@ impl Repo {
         let (base, head) = match self.combine(target, &expected.head, source, full)? {
             Combination::Ready(base, head) => (base, head),
             Combination::Blocked(plan, _) => bail!("{}", plan.reason(&expected.head, source)),
-            Combination::Ambiguous => bail!("ambiguous or missing merge base"),
+            Combination::NoBase(issue) => bail!("{}", issue.reason()),
         };
         self.save_candidate(&Candidate {
             target: target.into(),
@@ -236,7 +242,14 @@ impl Repo {
             Combination::Ready(left_tip.into(), source.into())
         } else if self.ancestors(left_tip, None)?.contains_key(source) {
             Combination::Ready(source.into(), left_tip.into())
-        } else if let Some(common) = self.merge_base(left_tip, source)? {
+        } else {
+            let common = match self.merge_base(left_tip, source)? {
+                Ok(common) => common,
+                Err(issue) => {
+                    self.check_epoch(epoch)?;
+                    return Ok(Combination::NoBase(issue));
+                }
+            };
             let indexes = if full {
                 [
                     self.index(&common.base)?,
@@ -257,8 +270,6 @@ impl Repo {
             } else {
                 Combination::Blocked(Box::new(plan), automatic)
             }
-        } else {
-            Combination::Ambiguous
         };
         self.check_epoch(epoch)?;
         Ok(result)

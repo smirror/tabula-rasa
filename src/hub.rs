@@ -309,7 +309,13 @@ impl Repo {
                         self.managed_owner(&dep.submission)?;
                     }
                 }
-                let receipt = self.submit("main", &head, &key, &after)?;
+                let receipt = self.submit("main", &head, &key, &after).map_err(|e| {
+                    if s.require("read").is_ok() {
+                        crate::gap::Need::for_operation(e, "submit", &head)
+                    } else {
+                        e
+                    }
+                })?;
                 ensure!(
                     self.managed_owner(&receipt.submission)? == s.principal,
                     "not owner"

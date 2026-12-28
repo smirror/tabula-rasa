@@ -5,6 +5,7 @@ mod diff;
 mod discovery;
 pub use closed::{Checked, Rule};
 mod file_log;
+mod gap;
 mod gc;
 mod identity;
 #[cfg(feature = "model-lab")]

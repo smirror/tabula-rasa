@@ -51,7 +51,21 @@ pub struct Conflict {
 pub(crate) enum Combination {
     Ready(Id, Id),
     Blocked(Box<MergePlan>, Answer),
-    Ambiguous,
+    NoBase(BaseIssue),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BaseIssue {
+    Disjoint,
+    Multiple,
+}
+impl BaseIssue {
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::Disjoint => "no common merge base: disjoint histories",
+            Self::Multiple => "ambiguous merge base: multiple common ancestors",
+        }
+    }
 }
 
 pub(crate) enum Review {

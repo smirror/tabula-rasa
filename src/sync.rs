@@ -81,13 +81,18 @@ impl Repo {
         // the receiver can validate the graph before taking a writer lock.
         let relations: BTreeMap<_, _> = events.iter().map(|(id, event)| (id, event)).collect();
         let mut required = BTreeSet::new();
-        let mut pending = vec![(COMMIT, head.to_owned(), String::new())];
+        let mut pending = vec![(
+            COMMIT,
+            head.to_owned(),
+            String::new(),
+            None::<std::rc::Rc<str>>,
+        )];
         let mut found = BTreeMap::<Id, (String, usize)>::new();
         // Only the first validated prefix per node is persisted. Remember
         // additional aliases for this walk, without counting extra objects.
         let mut prefixes = BTreeMap::<Id, String>::new();
         let mut aliases = BTreeSet::new();
-        while let Some((kind, id, prefix)) = pending.pop() {
+        while let Some((kind, id, prefix, version)) = pending.pop() {
             if let Some((seen, _)) = found.get(&id) {
                 ensure!(seen == kind, "dependency type mismatch");
                 if kind != NODE
@@ -102,7 +107,7 @@ impl Repo {
             // and explicit audits always enumerate their entire closure.
             if let Some(epoch) = cached
                 && (matches!(kind, NODE | BLOB) || (kind == COMMIT && events.is_empty()))
-                && self.certified(epoch, &id, kind, &prefix)?
+                && self.certified(epoch, &id, kind, if kind == NODE { &prefix } else { "" })?
             {
                 continue;
             }
@@ -111,7 +116,8 @@ impl Repo {
                 ensure!(digest(kind, &bytes) == id, "noncanonical rewrite");
                 bytes
             } else {
-                self.get(kind, &id)?
+                self.get(kind, &id)
+                    .map_err(|e| crate::gap::Missing::locate(e, version.as_deref(), &prefix))?
             };
             match kind {
                 COMMIT => {
@@ -147,23 +153,32 @@ impl Repo {
                         // later, unrequested tip. Its event must be reachable
                         // from the chosen history independently.
                         if event.result.head == id {
-                            pending.push((REWRITE, rid.clone(), String::new()));
+                            pending.push((REWRITE, rid.clone(), String::new(), None));
                         }
                     }
-                    pending.push((NODE, c.snapshot, String::new()));
-                    pending.extend(c.parents.into_iter().map(|p| (COMMIT, p, String::new())));
+                    pending.push((
+                        NODE,
+                        c.snapshot,
+                        String::new(),
+                        Some(std::rc::Rc::from(id.as_str())),
+                    ));
+                    pending.extend(
+                        c.parents
+                            .into_iter()
+                            .map(|p| (COMMIT, p, String::new(), None)),
+                    );
                 }
                 NODE => {
                     let n: crate::tree::Node = serde_json::from_slice(&body)?;
                     n.validate_at(&prefix)?;
                     if let Some(f) = n.file {
                         self.count(|s| s.closure_files += 1);
-                        pending.push((BLOB, f.data, String::new()));
+                        pending.push((BLOB, f.data, prefix.clone(), version.clone()));
                     }
                     for (edge, child) in n.children {
                         let mut path = prefix.clone();
                         path.push(edge.into());
-                        pending.push((NODE, child, path));
+                        pending.push((NODE, child, path, version.clone()));
                     }
                     prefixes.entry(id.clone()).or_insert(prefix);
                 }
@@ -228,7 +243,7 @@ impl Repo {
                                     input.parents == r.old && input.snapshot == output.snapshot,
                                     "invalid draft dependency"
                                 );
-                                pending.push((COMMIT, draft.clone(), String::new()));
+                                pending.push((COMMIT, draft.clone(), String::new(), None));
                             } else {
                                 ensure!(output.snapshot == prior.snapshot, "invalid amendment");
                             }
@@ -237,7 +252,7 @@ impl Repo {
                     }
                     self.validate_transformation(&r)?;
                     // New versions are already on the selected parent chain.
-                    pending.extend(r.old.into_iter().map(|c| (COMMIT, c, String::new())));
+                    pending.extend(r.old.into_iter().map(|c| (COMMIT, c, String::new(), None)));
                 }
                 BLOB => {}
                 _ => anyhow::bail!("unknown type"),

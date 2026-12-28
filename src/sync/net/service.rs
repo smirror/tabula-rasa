@@ -94,11 +94,16 @@ fn handle(db: &Path, stream: TcpStream, config: Arc<ServerConfig>) -> Result<()>
 }
 
 fn reply(repo: &Repo, session: &Session, call: Value) -> Result<Vec<u8>> {
-    let result = repo.hub(session, call)?;
+    let response = match repo.hub(session, call) {
+        Ok(result) => HubReply::Success(result),
+        // Only the operation which has checked ownership and grants can
+        // construct a Need. Everything else still goes through Refused.
+        Err(e) => HubReply::Need(e.downcast::<crate::gap::Need>()?),
+    };
     // Bound serialization itself, not only the length sent to the client.
     let mut bytes = vec![0; HUB_REPLY];
     let mut remaining = bytes.as_mut_slice();
-    serde_json::to_writer(&mut remaining, &HubReply::Success(result))?;
+    serde_json::to_writer(&mut remaining, &response)?;
     let len = HUB_REPLY - remaining.len();
     bytes.truncate(len);
     session.current(repo)?;

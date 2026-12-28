@@ -270,7 +270,18 @@ impl Repo {
             .prepare_cached("SELECT data FROM objects WHERE id=? AND kind=? AND length(data)<=?")?
             .query_row(params![id, kind, MAX_BYTES as i64], |r| r.get(0))
             .optional()?
-            .with_context(|| format!("missing {kind}: {id}"))?;
+            .ok_or_else(|| -> anyhow::Error {
+                // Do not advertise an oversized or wrongly typed object as
+                // resumable absence. The ordinary success path is unchanged.
+                match self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                ) {
+                    Ok(false) => crate::gap::Missing::new(kind, id).into(),
+                    _ => anyhow::anyhow!("invalid stored {kind}: {id}"),
+                }
+            })?;
         ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
         let mut stats = self.stats.get();
         stats.object_bytes_read += bytes.len() as u64;

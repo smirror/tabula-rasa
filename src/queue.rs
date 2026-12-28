@@ -237,10 +237,8 @@ impl Repo {
                 report.rows_compared += 1;
                 let (b, next) = match self.combine(target, &head, &item.source, false)? {
                     Combination::Ready(b, next) => (b, next),
-                    Combination::Ambiguous => {
-                        report
-                            .conflicts
-                            .insert(item.request, "ambiguous or missing merge base".into());
+                    Combination::NoBase(issue) => {
+                        report.conflicts.insert(item.request, issue.reason().into());
                         continue;
                     }
                     Combination::Blocked(plan, automatic) => {

@@ -1,0 +1,158 @@
+//! Distinguish proven absence of an input from malformed evidence and denial.
+//! Only an authorized operation can turn a local Missing into a wire Need.
+use crate::Id;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug)]
+pub(crate) struct Missing {
+    kind: String,
+    id: Id,
+    at: Option<Id>,
+    prefix: Option<String>,
+}
+
+impl Missing {
+    pub(crate) fn new(kind: &str, id: &str) -> Self {
+        Self {
+            kind: kind.into(),
+            id: id.into(),
+            at: None,
+            prefix: None,
+        }
+    }
+
+    pub(crate) fn locate(
+        mut error: anyhow::Error,
+        at: Option<&str>,
+        prefix: &str,
+    ) -> anyhow::Error {
+        if let Some(m) = error.downcast_mut::<Self>() {
+            m.at = at.map(str::to_owned);
+            m.prefix = at.map(|_| prefix.to_owned());
+        }
+        error
+    }
+}
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "missing {}: {}", self.kind, self.id)?;
+        if let (Some(version), Some(prefix)) = (&self.at, &self.prefix) {
+            write!(f, " at {version} prefix {prefix:?}")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for Missing {}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Need {
+    pub boundary: Id,
+    operation: String,
+    kind: String,
+    object: Id,
+    version: Option<Id>,
+    prefix: Option<String>,
+}
+fn valid(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+impl Need {
+    pub(crate) fn for_operation(
+        error: anyhow::Error,
+        operation: &str,
+        boundary: &str,
+    ) -> anyhow::Error {
+        if let Some(m) = error.downcast_ref::<Missing>()
+            && valid(boundary)
+            && valid(&m.id)
+            && m.at.as_deref().is_none_or(valid)
+            && matches!(
+                m.kind.as_str(),
+                "commit" | "blob" | "node" | "rewrite-intent"
+            )
+            && m.prefix.as_ref().is_none_or(|s| {
+                s.len() <= 240 && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            })
+        {
+            return Self {
+                operation: operation.into(),
+                boundary: boundary.into(),
+                kind: m.kind.clone(),
+                object: m.id.clone(),
+                version: m.at.clone(),
+                prefix: m.prefix.clone(),
+            }
+            .into();
+        }
+        error
+    }
+}
+impl fmt::Display for Need {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "hub needs {}",
+            serde_json::to_string(self).map_err(|_| fmt::Error)?
+        )
+    }
+}
+impl std::error::Error for Need {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Repo,
+        resolve::{BaseIssue, Combination},
+        store::COMMIT,
+    };
+
+    #[test]
+    fn complete_dags_and_incomplete_inputs_are_distinct() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo::init(dir.path().join("dag"))?;
+        let root = repo.tip("main")?.head;
+        let add = |message: &str, parents: Vec<Id>| {
+            let mut c = repo.commit(&root)?;
+            c.message = message.into();
+            c.renames = (parents.len() == 1).then(Vec::new);
+            c.parents = parents;
+            repo.put_json(COMMIT, &c)
+        };
+        let a = add("a", vec![root.clone()])?;
+        let b = add("b", vec![root.clone()])?;
+        let left = add("left", vec![a.clone(), b.clone()])?;
+        let right = add("right", vec![b.clone(), a.clone()])?;
+        let separate = add("other", vec![])?;
+        for full in [false, true] {
+            for (l, r, expected) in [
+                (&a, &b, None),
+                (&left, &right, Some(BaseIssue::Multiple)),
+                (&left, &separate, Some(BaseIssue::Disjoint)),
+            ] {
+                match repo.combine("main", l, r, full)? {
+                    Combination::Ready(base, _) => {
+                        assert_eq!(expected, None);
+                        assert_eq!(base, root);
+                    }
+                    Combination::NoBase(issue) => assert_eq!(Some(issue), expected),
+                    _ => panic!("unexpected content conflict"),
+                }
+            }
+            let unknown = "a".repeat(64);
+            let Err(err) = repo.combine("main", &left, &unknown, full) else {
+                panic!("missing version treated as history")
+            };
+            let missing = err.downcast_ref::<Missing>().unwrap();
+            assert_eq!(missing.id, unknown);
+            assert_eq!(missing.kind, "commit");
+        }
+        assert_eq!(repo.tip("main")?.head, root);
+        Ok(())
+    }
+}

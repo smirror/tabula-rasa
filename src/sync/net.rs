@@ -77,6 +77,7 @@ pub enum Remote {
 #[derive(Serialize, Deserialize)]
 enum HubReply {
     Success(Value),
+    Need(crate::gap::Need),
     Refused,
 }
 
@@ -244,11 +245,19 @@ fn supply(
     repo: &Repo,
     io: &mut (impl Read + Write),
     mut allowed: BTreeMap<&str, &str>,
+    push_base: Option<&str>,
     check: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let mut bytes = 0;
     loop {
-        let id = recv(io, 64)?;
+        let id = recv(io, if push_base.is_some() { 2048 } else { 64 })?;
+        if id.len() > 64 {
+            let HubReply::Need(need) = serde_json::from_slice(&id)? else {
+                anyhow::bail!("invalid request frame")
+            };
+            ensure!(push_base == Some(&need.boundary), "unrelated base response");
+            return Err(need.into());
+        }
         if id.is_empty() {
             return Ok(());
         }
@@ -393,6 +402,7 @@ impl Repo {
                         .iter()
                         .map(|(id, (kind, _))| (id.as_str(), kind.as_str()))
                         .collect(),
+                    None,
                     || peer.current(self),
                 )?;
                 json!({"head":head})
@@ -431,7 +441,23 @@ impl Repo {
                         peer.current(self)?;
                         Ok(body)
                     },
-                )?;
+                );
+                let report = match report {
+                    Ok(report) => report,
+                    Err(error) => {
+                        if let Peer::Service(session) = &peer
+                            && session.require("read").is_ok()
+                            && let Some(need) = error.downcast_ref::<crate::gap::Need>()
+                            && need.boundary == base
+                        {
+                            session.current(self)?;
+                            let reply = HubReply::Need(error.downcast::<crate::gap::Need>()?);
+                            put(&mut io, &reply)?;
+                            anyhow::bail!("incomplete delivery base");
+                        }
+                        return Err(error);
+                    }
+                };
                 send(&mut io, &[])?;
                 serde_json::to_value(report)?
             }
@@ -534,6 +560,7 @@ impl Repo {
                     self,
                     &mut io,
                     series.outputs().into_iter().map(|id| (id, BLOB)).collect(),
+                    Some(&base),
                     || Ok(()),
                 )?;
                 let report: Value = take(&mut io, CONTROL)?;
@@ -553,6 +580,7 @@ impl Repo {
             }
             Remote::Hub { .. } => match take(&mut io, HUB_REPLY)? {
                 HubReply::Success(value) => value,
+                HubReply::Need(need) => return Err(need.into()),
                 HubReply::Refused => anyhow::bail!("hub request refused"),
             },
         };

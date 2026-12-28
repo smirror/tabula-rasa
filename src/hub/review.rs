@@ -64,7 +64,14 @@ impl Repo {
             r.adopted.is_none() && s.allows(&self.managed_owner(&r.submission)?, "submit"),
             "not active"
         );
-        self.batch_item(r.submission)
+        let source = r.submission.source.clone();
+        self.batch_item(r.submission).map_err(|e| {
+            if s.require("read").is_ok() {
+                crate::gap::Need::for_operation(e, "compare", &source)
+            } else {
+                e
+            }
+        })
     }
     pub(super) fn inspect_receipt(&self, s: &Session, request: &str) -> Result<Value> {
         s.require("read")?;

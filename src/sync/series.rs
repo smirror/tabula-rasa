@@ -260,9 +260,12 @@ impl Repo {
             "SELECT done FROM series_requests WHERE sender=? AND request=? AND base=? AND head=?",
             params![sender,request,base,head], |r|r.get(0),
         ).context("series request reused with another base or head")?;
-        let epoch = self.require_complete(base).with_context(|| {
-            format!("receiver must restore base {base}; retry sync-since with the same IDs")
-        })?;
+        let epoch = self
+            .require_complete(base)
+            .map_err(|e| crate::gap::Need::for_operation(e, "push-base", base))
+            .with_context(|| {
+                format!("receiver must restore base {base}; retry sync-since with the same IDs")
+            })?;
         let series=describe().with_context(||{
             format!("supply the indicated dependencies on the source; retry {request} from {base} to {head}")
         })?;
