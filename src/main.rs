@@ -44,6 +44,25 @@ enum Cmd {
         root: PathBuf,
         paths: Vec<String>,
     },
+    /// Durably accept a complete immutable version, without publishing it.
+    Submit {
+        target: String,
+        source: String,
+        request: String,
+        #[arg(long)]
+        after: Vec<String>,
+    },
+    /// Query a target-local submission receipt, including its publication tip.
+    Status {
+        target: String,
+        request: String,
+    },
+    /// Combine ready submissions and report conflicts without moving the target.
+    Batch {
+        target: String,
+        #[arg(long, default_value_t = 16)]
+        limit: usize,
+    },
     /// Compute a candidate without moving the target (source is a commit ID).
     Propose {
         target: String,
@@ -189,6 +208,14 @@ fn main() -> Result<()> {
             v.expand(&repo, &root, &paths)?;
             print(v)
         }
+        Cmd::Submit {
+            target,
+            source,
+            request,
+            after,
+        } => print(repo.submit(&target, &source, &request, &after)?),
+        Cmd::Status { target, request } => print(repo.status(&target, &request)?),
+        Cmd::Batch { target, limit } => print(repo.batch(&target, limit)?),
         Cmd::Propose { target, source } => print(repo.propose(&target, &source)?),
         Cmd::Candidate { id } => print(repo.candidate(&id)?),
         Cmd::Verify {
