@@ -42,7 +42,7 @@ impl Repo {
         let inputs = self.decision_inputs(&ticket.left, &policy.rule)?;
         Ok(digest(
             "decision-context",
-            &serde_json::to_vec(&(owner, deps, inputs))?,
+            &serde_json::to_vec(&(self.hub_guard.get(), owner, deps, inputs))?,
         ))
     }
     pub(super) fn owned_pending(&self, s: &Session, request: &str) -> Result<Submission> {
@@ -113,6 +113,7 @@ impl Repo {
         let rev = self.hub_guard.get().context("expected managed session")?;
         let epoch = self.epoch()?;
         let c = self.candidate(id)?;
+        let published = self.commit(&c.expected.head)?.snapshot;
         let mut scopes = Vec::new();
         for sub in &c.submissions {
             // Correction authority is deliberately narrower than visibility.
@@ -127,7 +128,9 @@ impl Repo {
                 let base = self.commit(parent)?.snapshot;
                 for path in v.inputs.iter().chain(&v.absent) {
                     let value = self.entry_at(&source.snapshot, path)?;
-                    if value != self.entry_at(&base, path)?
+                    let old = self.entry_at(&base, path)?;
+                    if value != old
+                        && old == self.entry_at(&published, path)?
                         && value == self.entry_at(&v.snapshot, path)?
                         && (value.is_none()
                             || self.file_identity(&sub.source, path)?.file_id
@@ -137,14 +140,27 @@ impl Repo {
                     }
                 }
             }
-            scopes.push((&sub.request, serde_json::to_string(&scope)?));
+            scopes.push((&sub.request, scope));
+        }
+        // If multiple submissions claim the same edit, no one author may
+        // silently replace it on behalf of the others.
+        let mut claimed = BTreeSet::new();
+        let mut ambiguous = BTreeSet::new();
+        for (_, scope) in &scopes {
+            for path in scope {
+                if !claimed.insert(*path) {
+                    ambiguous.insert(*path);
+                }
+            }
         }
         // file_identity opens its own snapshot. Fence those reads before
         // associating a correction scope with the current failed attempt.
         let tx = self.write()?;
         self.check_epoch(epoch)?;
         self.check_attempt(id, attempt)?;
-        for (request, scope) in scopes {
+        for (request, mut scope) in scopes {
+            scope.retain(|p| !ambiguous.contains(p));
+            let scope = serde_json::to_string(&scope)?;
             self.db.execute(
                 "INSERT OR REPLACE INTO hub_failures VALUES(?,?,?,?,?)",
                 params![id, rev, attempt, request, scope],

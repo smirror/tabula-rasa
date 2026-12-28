@@ -217,6 +217,11 @@ impl Repo {
 
     fn publish_managed(&self, s: &Session, proof: &str, key: &str) -> Result<crate::Tip> {
         s.require("adopt")?;
+        // A successful response is historical data, not a fresh grant to
+        // publish. Return it only for this principal and this exact payload.
+        if let Some(tip) = self.replay(self.publication_actor(), key, &format!("adopt:{proof}"))? {
+            return Ok(tip);
+        }
         self.managed_proof(s, proof)?;
         // The immediate transaction also checks the immutable policy revision.
         let tip = self.adopt(proof, key)?;
@@ -237,7 +242,7 @@ impl Repo {
             .db
             .query_row(
                 "SELECT payload FROM operations WHERE actor=? AND request=?",
-                params![self.actor, key],
+                params![self.publication_actor(), key],
                 |row| row.get(0),
             )
             .optional()?;
@@ -245,13 +250,13 @@ impl Repo {
             let proof = payload
                 .strip_prefix("adopt:")
                 .context("unexpected operation")?;
-            let c = self.managed_proof(s, proof)?;
+            let c = self.candidate(&self.verification(proof)?.candidate)?;
             ensure!(
                 c.submissions.len() == 1 && c.submissions[0].request == receipt,
                 "different receipt"
             );
             let tip = self
-                .replay(&self.actor, &key, &payload)?
+                .replay(self.publication_actor(), &key, &payload)?
                 .context("missing publication")?;
             return Ok(json!({"adopted":tip,"proof":proof,"replay":true}));
         }

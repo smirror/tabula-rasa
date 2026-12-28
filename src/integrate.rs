@@ -412,6 +412,15 @@ impl Repo {
         };
         Ok((tip, check.context("already adopted")?, publish))
     }
+    // Separate authenticated publication requests from the local operation
+    // ledger. Local actors are hex IDs; no legacy client can own this row.
+    pub(crate) fn publication_actor(&self) -> &str {
+        if self.hub_guard.get().is_some() {
+            "hub:publication:v1"
+        } else {
+            &self.actor
+        }
+    }
     fn adopt_impl(
         &self,
         proof: &str,
@@ -422,7 +431,8 @@ impl Repo {
         let verification = self.verification(proof)?;
         let c = self.candidate(&verification.candidate)?;
         let payload = format!("adopt:{proof}");
-        if let Some(t) = self.replay(&self.actor, request, &payload)? {
+        let actor = self.publication_actor();
+        if let Some(t) = self.replay(actor, request, &payload)? {
             return Ok(t);
         }
         // Work can be partial. A published main may not depend on a missing object.
@@ -438,11 +448,15 @@ impl Repo {
             None
         };
         checked();
+        #[cfg(feature = "hub-trials")]
+        if self.hub_guard.get().is_some() {
+            crate::hub::trials::gate("before-publish");
+        }
         let tx = self.write()?;
         if let Some(epoch) = epoch {
             self.check_epoch(epoch)?;
         }
-        if let Some(t) = self.replay(&self.actor, request, &payload)? {
+        if let Some(t) = self.replay(actor, request, &payload)? {
             return Ok(t);
         }
         self.check_attempt(&verification.candidate, verification.attempt)?;
@@ -452,7 +466,11 @@ impl Repo {
         );
         let result = self.advance(&c.target, &c.expected, &c.head)?;
         self.finish_batch(&c, &result)?;
-        self.remember(&self.actor, request, &payload, &result)?;
+        self.remember(actor, request, &payload, &result)?;
+        #[cfg(feature = "hub-trials")]
+        if self.hub_guard.get().is_some() {
+            crate::hub::trials::gate("in-publish");
+        }
         #[cfg(test)]
         crate::queue::stop("before-adopt");
         tx.commit()?;

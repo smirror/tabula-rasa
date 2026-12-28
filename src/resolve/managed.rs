@@ -293,7 +293,11 @@ impl Repo {
         // key. Validate the proposed tree without creating a merge or candidate.
         ticket.plan.patch.extend(patch);
         self.patch(&self.commit(&ticket.left)?.snapshot, &ticket.plan.patch)?;
+        #[cfg(feature = "hub-trials")]
+        crate::hub::trials::gate("in-answer");
         tx.commit()?;
+        #[cfg(feature = "hub-trials")]
+        crate::hub::trials::gate("after-answer");
         Ok(())
     }
 
