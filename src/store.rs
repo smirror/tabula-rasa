@@ -121,6 +121,13 @@ impl Repo {
             "unsupported store format: expected v2 with history provenance"
         );
         let actor = db.query_row("SELECT actor FROM identity", [], |r| r.get(0))?;
+        // Additive v2 extension. Receipts and refs share one transaction.
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS submissions(
+                target TEXT NOT NULL, request TEXT NOT NULL, payload TEXT NOT NULL,
+                adopted TEXT, PRIMARY KEY(target,request));
+             CREATE INDEX IF NOT EXISTS pending_submissions ON submissions(target) WHERE adopted IS NULL;"
+        )?;
         Ok(Self {
             db,
             actor,

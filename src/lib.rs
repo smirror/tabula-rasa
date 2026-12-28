@@ -2,8 +2,10 @@
 mod fetch;
 mod history;
 mod integrate;
+mod queue;
 mod sync;
 pub use history::{Edit, Rewrite};
+pub use queue::{Batch, Submission, SubmissionStatus};
 mod view;
 pub use integrate::{Candidate, Verification};
 pub use view::View;

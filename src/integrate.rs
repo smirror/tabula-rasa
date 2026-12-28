@@ -22,6 +22,8 @@ pub struct Candidate {
     pub source: Id,
     pub base: Id,
     pub head: Id,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub submissions: Vec<crate::Submission>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,26 +142,37 @@ impl Repo {
     /// Prepare an integration without moving either ref. Inputs are immutable IDs.
     pub fn propose(&self, target: &str, source: &str) -> Result<Id> {
         let expected = self.tip(target)?;
+        let (base, head) = self.combine(target, &expected.head, source)?;
+        self.save_candidate(&Candidate {
+            target: target.into(),
+            expected,
+            source: source.into(),
+            base,
+            head,
+            submissions: vec![],
+        })
+    }
+    pub(crate) fn save_candidate(&self, candidate: &Candidate) -> Result<Id> {
+        self.put_json(CANDIDATE, candidate)
+    }
+    pub(crate) fn combine(&self, target: &str, left_tip: &str, source: &str) -> Result<(Id, Id)> {
         // Logical ancestry is not permission to discard a physical parent.
         // Only a real fast-forward needs no comparison of the two histories.
-        let (base, head) = if self.ancestors(source, None)?.contains_key(&expected.head) {
-            (expected.head.clone(), source.into())
-        } else if self.ancestors(&expected.head, None)?.contains_key(source) {
-            (source.into(), expected.head.clone())
+        let (base, head) = if self.ancestors(source, None)?.contains_key(left_tip) {
+            (left_tip.into(), source.into())
+        } else if self.ancestors(left_tip, None)?.contains_key(source) {
+            (source.into(), left_tip.into())
         } else {
-            let (base, left_moves, right_moves) = self.merge_base(&expected.head, source)?;
+            let (base, left_moves, right_moves) = self.merge_base(left_tip, source)?;
             let ancestor = self.index(&base)?;
-            let left = self.index(&expected.head)?;
+            let left = self.index(left_tip)?;
             let right = self.index(source)?;
             let validate = || -> Result<()> {
                 check_moves(&left_moves, &right_moves, &ancestor, &left, &right)?;
                 check_moves(&right_moves, &left_moves, &ancestor, &right, &left)
             };
             validate().with_context(|| {
-                format!(
-                    "rename conflict: base={base}, left={}, right={source}",
-                    expected.head
-                )
+                format!("rename conflict: base={base}, left={left_tip}, right={source}")
             })?;
             let mut patch = Patch::new();
             for p in ancestor.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
@@ -168,20 +181,17 @@ impl Repo {
                     continue;
                 }
                 if a != l {
-                    bail!(
-                        "conflict: {p}; base={base}, left={}, right={source}",
-                        expected.head
-                    );
+                    bail!("conflict: {p}; base={base}, left={left_tip}, right={source}");
                 }
                 patch.insert(p.clone(), r.cloned());
             }
             let tx = self.write()?;
-            let snapshot = self.patch(&self.commit(&expected.head)?.snapshot, &patch)?;
+            let snapshot = self.patch(&self.commit(left_tip)?.snapshot, &patch)?;
             let merged = self.put_json(
                 COMMIT,
                 &Commit {
                     snapshot,
-                    parents: vec![expected.head.clone(), source.into()],
+                    parents: vec![left_tip.into(), source.into()],
                     author: self.actor.clone(),
                     message: format!("merge into {target}"),
                     operation: "merge".into(),
@@ -192,16 +202,7 @@ impl Repo {
             tx.commit()?;
             (base, merged)
         };
-        self.put_json(
-            CANDIDATE,
-            &Candidate {
-                target: target.into(),
-                expected,
-                source: source.into(),
-                base,
-                head,
-            },
-        )
+        Ok((base, head))
     }
     pub fn candidate(&self, id: &str) -> Result<Candidate> {
         Ok(serde_json::from_slice(&self.get(CANDIDATE, id)?)?)
@@ -308,8 +309,13 @@ impl Repo {
             "different inputs"
         );
         let result = self.advance(&c.target, &c.expected, &c.head)?;
+        self.finish_batch(&c, &result)?;
         self.remember(&self.actor, request, &payload, &result)?;
+        #[cfg(test)]
+        crate::queue::stop("before-adopt");
         tx.commit()?;
+        #[cfg(test)]
+        crate::queue::stop("after-adopt");
         Ok(result)
     }
 }
