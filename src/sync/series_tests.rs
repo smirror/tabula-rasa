@@ -1,6 +1,61 @@
 use super::*;
 use crate::{Change, File};
 
+pub(super) fn stop(stage: &str) {
+    if std::env::var("P9_SERIES_STOP").as_deref() == Ok(stage) {
+        std::process::exit(84)
+    }
+}
+
+#[test]
+fn admission_crash_and_lost_response() -> Result<()> {
+    if let Some(root) = std::env::var_os("P9_SERIES_CHILD") {
+        let root = std::path::Path::new(&root);
+        let sender = Repo::open(root.join("sender"))?;
+        let hub = Repo::open(root.join("hub"))?;
+        hub.sync_since(
+            &sender,
+            &hub.tip("work")?.head,
+            &sender.tip("job")?.head,
+            "pull",
+            None,
+        )?;
+        panic!("did not stop")
+    }
+    for stage in ["before", "after"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let hub = Repo::init(root.join("hub"))?;
+        let sender = Repo::init(root.join("sender"))?;
+        let file = File::plain(vec![9]);
+        let plan = hub.confirm("work", vec![Change::Put("private".into(), file.clone())])?;
+        let base = hub.record(&plan, &[], "seed", "seed", |_| Ok(file.clone()))?;
+        sender.fetch_paths(&hub, &base.head, &["x".into()])?;
+        sender.branch("job", &base.head)?;
+        let file = File::plain(vec![11]);
+        let plan = sender.confirm("job", vec![Change::Put("x".into(), file.clone())])?;
+        let head = sender.record(&plan, &[], "one", "one", |_| Ok(file.clone()))?;
+        drop(hub);
+        let rc = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "sync::series::tests::admission_crash_and_lost_response",
+            ])
+            .env("P9_SERIES_CHILD", root)
+            .env("P9_SERIES_STOP", stage)
+            .status()?;
+        assert_eq!(rc.code(), Some(84));
+        let hub = Repo::open(root.join("hub"))?;
+        assert_eq!(hub.commit(&head.head).is_ok(), stage == "after");
+        assert!(hub.status("main", "pull")?.is_none());
+        let report = hub.sync_since(&sender, &base.head, &head.head, "pull", None)?;
+        assert!(report.complete && report.blobs == 0);
+        assert_eq!(report.replay, stage == "after");
+        hub.audit_full(&head.head)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn forged_path_declarations_or_moves_do_not_install_history() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -57,8 +112,45 @@ fn forged_path_declarations_or_moves_do_not_install_history() -> Result<()> {
     event.edit = Edit::Split {
         first: vec!["y".into()],
     };
-    let tx = hub.write()?;
-    assert!(hub.validate_transformation(&event).is_err());
-    tx.rollback()?;
+    // Give every altered object its real address. The structural checks
+    // (parents, intent, message, final tree) alone would accept the forgery.
+    // Exercise the full-transfer validation on an independent complete
+    // fixture, not by backfilling the sparse terminal.
+    let path = tmp.path().join("forgery");
+    hub.archive_local(&split.head, &path)?;
+    let sender = Repo::open(path)?;
+    let mut first = sender.commit(&event.new[0])?;
+    let mut second = sender.commit(&event.new[1])?;
+    first.origin = Origin::Rewrite(event.intent()?);
+    second.origin = first.origin.clone();
+    event.new[0] = sender.put_json(COMMIT, &first)?;
+    second.parents[0] = event.new[0].clone();
+    event.new[1] = sender.put_json(COMMIT, &second)?;
+    event.result.head = event.new[1].clone();
+    sender
+        .db
+        .execute("DELETE FROM objects WHERE kind=?", [REWRITE])?;
+    sender.put_json(REWRITE, &event)?;
+    let bad = &event.result.head;
+    let other = Repo::init(tmp.path().join("other"))?;
+    other.sync_from(&hub, &base, "seed", None)?;
+    let rejected = other
+        .sync_since(&sender, &base, bad, "bad", None)
+        .unwrap_err();
+    assert!(
+        rejected.to_string().contains("incorrect split"),
+        "{rejected:#}"
+    );
+    assert!(other.commit(bad).is_err());
+    assert!(
+        sender
+            .audit_full(bad)
+            .unwrap_err()
+            .to_string()
+            .contains("incorrect split")
+    );
+    assert!(other.sync_from(&sender, bad, "full", None).is_err());
+    assert!(sender.send(bad, Vec::new()).is_err());
+    assert!(other.successors(&head)?.is_empty());
     hub.audit_full(&split.head)
 }

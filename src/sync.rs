@@ -178,6 +178,7 @@ impl Repo {
                         }
                         Edit::Undo { .. } => anyhow::bail!("undo is local only"),
                     }
+                    self.validate_transformation(&r)?;
                     // New versions are already on the selected parent chain.
                     pending.extend(r.old.into_iter().map(|c| (COMMIT, c, String::new())));
                 }

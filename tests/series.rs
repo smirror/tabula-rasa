@@ -28,6 +28,61 @@ fn setup() -> Result<(TempDir, Repo, Repo, Tip)> {
 }
 
 #[test]
+fn superseded_verification_cannot_publish_even_after_reopen() -> Result<()> {
+    let (tmp, hub, _, base) = setup()?;
+    hub.submit("main", &base.head, "item", &[])?;
+    let candidate = hub.batch("main", 1)?.candidate.unwrap();
+    let check = |repo: &Repo, cmd: &str| repo.verify(&candidate, &["x".into()], &[cmd.into()]);
+    let old = check(&hub, "/usr/bin/true")?;
+    let prior = hub.tip("main")?;
+    assert!(check(&hub, "/usr/bin/false").is_err());
+    drop(hub);
+    let hub = Repo::open(tmp.path().join("hub"))?;
+    assert!(hub.adopt(&old, "publish").is_err());
+    assert_eq!(hub.tip("main")?, prior);
+    assert!(hub.status("main", "item")?.unwrap().adopted.is_none());
+    let new = check(&hub, "/usr/bin/true")?;
+    assert_ne!(old, new);
+    assert!(hub.adopt(&old, "publish").is_err());
+    let tip = hub.adopt(&new, "publish")?;
+    assert!(check(&hub, "/usr/bin/false").is_err());
+    assert_eq!(hub.adopt(&new, "publish")?, tip);
+    Ok(())
+}
+
+#[test]
+fn squashed_file_directory_transitions_replay_as_one_tree_change() -> Result<()> {
+    for (initial, next) in [("x", "x/y"), ("x/y", "x")] {
+        let tmp = tempfile::tempdir()?;
+        let hub = Repo::init(tmp.path().join("hub"))?;
+        let a = Repo::init(tmp.path().join("a"))?;
+        let base = put(&hub, "work", "base", &[(initial, 1), ("private", 2)])?;
+        a.fetch_paths(&hub, &base.head, &[initial.into()])?;
+        a.branch("job", &base.head)?;
+        let remove = a.confirm("job", vec![Change::Delete(initial.into())])?;
+        a.record(&remove, &[], "remove", "remove", |_| unreachable!())?;
+        let add = put(&a, "job", "replace", &[(next, 3)])?;
+        let head = a.rewrite(
+            "job",
+            &add,
+            "squash",
+            Edit::Squash {
+                message: "replace".into(),
+            },
+        )?;
+        assert!(
+            hub.sync_since(&a, &base.head, &head.head, "pull", None)?
+                .complete
+        );
+        assert_eq!(hub.read(&head.head, next)?.data, [3]);
+        assert_eq!(hub.read(&head.head, "private")?.data, [2]);
+        assert_eq!(hub.read(&base.head, initial)?.data, [1]);
+        hub.audit_full(&head.head)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn resume_binds_sender_and_request_to_the_original_series() -> Result<()> {
     let (tmp, hub, a, base) = setup()?;
     let first = put(&a, "job", "first", &[("x", 4)])?;

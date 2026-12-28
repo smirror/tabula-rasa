@@ -212,11 +212,18 @@ impl Repo {
         let (message, moves) = match &r.edit {
             Edit::Split { first } => {
                 let (patch, (selected, remaining)) = self.split_plan(&input, first)?;
-                let middle = self.patch(&self.commit(parent)?.snapshot, &patch)?;
                 let part = self.commit(r.new.first().context("missing first part")?)?;
+                // A full audit must not write even provisional index nodes.
+                let [before, after] =
+                    self.changed_indexes(&self.commit(parent)?.snapshot, &part.snapshot)?;
+                let actual: Patch = before
+                    .keys()
+                    .chain(after.keys())
+                    .map(|p| (p.clone(), after.get(p).cloned()))
+                    .collect();
                 ensure!(
-                    middle != input.snapshot
-                        && part.snapshot == middle
+                    part.snapshot != input.snapshot
+                        && actual == patch
                         && part.renames == Some(selected)
                         && part.message == format!("{} (1/2)", input.message),
                     "incorrect split contents"

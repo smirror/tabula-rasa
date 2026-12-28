@@ -58,12 +58,20 @@ impl Repo {
         Ok(serde_json::from_slice(&self.get(NODE, id)?)?)
     }
     pub(crate) fn lookup(&self, root: &str, p: &str) -> Result<Option<File<Id>>> {
+        self.lookup_mode(root, p, true)
+    }
+    /// Exact file membership for comparing trees. A directory is not a file;
+    /// addition safety is checked on the resulting tree, after all deletions.
+    pub(crate) fn entry_at(&self, root: &str, p: &str) -> Result<Option<File<Id>>> {
+        self.lookup_mode(root, p, false)
+    }
+    fn lookup_mode(&self, root: &str, p: &str, strict: bool) -> Result<Option<File<Id>>> {
         crate::check_path(p)?;
         self.count(|s| s.path_lookups += 1);
         let mut node = self.node(root)?;
         for edge in p.bytes() {
             ensure!(
-                edge != b'/' || node.file.is_none(),
+                !strict || edge != b'/' || node.file.is_none(),
                 "file is an ancestor: {p}"
             );
             let Some(id) = node.children.get(&edge) else {
@@ -71,7 +79,10 @@ impl Repo {
             };
             node = self.node(id)?;
         }
-        ensure!(!node.children.contains_key(&b'/'), "directory: {p}");
+        ensure!(
+            !strict || !node.children.contains_key(&b'/'),
+            "directory: {p}"
+        );
         Ok(node.file)
     }
     pub fn read(&self, commit: &str, path: &str) -> Result<File<Vec<u8>>> {

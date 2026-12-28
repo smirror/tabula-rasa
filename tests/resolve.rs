@@ -509,3 +509,109 @@ fn do_not_infer_line_alignment_or_merge_ambiguous_bytes_and_modes() -> Result<()
     assert_eq!(batch.details["entry"].paths.len(), 5);
     Ok(())
 }
+
+#[test]
+fn transient_move_under_a_former_file_is_not_a_missing_proof() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let r = Repo::init(tmp.path().join("hub"))?;
+    let base = save(&r, "work", "seed", vec![put("x", "original")])?;
+    r.branch("remote", &base.head)?;
+    for (from, to) in [("x", "y"), ("y", "x/sub"), ("x/sub", "z")] {
+        save(&r, "work", to, vec![Change::Rename(from.into(), to.into())])?;
+    }
+    let moved = r.tip("work")?;
+    publish(&r, &moved.head, "first")?;
+    let deleted = save(&r, "remote", "delete", vec![Change::Delete("x".into())])?;
+    r.submit("main", &deleted.head, "remove", &[])?;
+    let batch = r.batch("main", 1)?;
+    let c = &batch.details["remove"];
+    assert_eq!(c.paths.len(), 4);
+    for p in ["y", "x/sub"] {
+        let f = &c.paths[p];
+        assert_eq!(f.kind, ConflictKind::Rename);
+        assert!(f.base.is_none() && f.left.is_none() && f.right.is_none());
+    }
+    let answer = c
+        .paths
+        .iter()
+        .map(|(p, f)| (p.clone(), f.left.clone()))
+        .collect();
+    let id = r.resolve(&c.id, &answer)?;
+    let t = r.adopt(&verify(&r, &id)?, "publish")?;
+    assert_eq!(r.index(&t.head)?, r.index(&moved.head)?);
+    Ok(())
+}
+
+#[test]
+fn rename_answer_cannot_replace_new_descendants_or_an_ancestor_file() -> Result<()> {
+    for (source, blocker) in [("x", "x/child"), ("x/child", "x")] {
+        let tmp = tempfile::tempdir()?;
+        let r = Repo::init(tmp.path().join("hub"))?;
+        let base = save(&r, "work", "seed", vec![put(source, "original")])?;
+        r.branch("remote", &base.head)?;
+        let moved = save(
+            &r,
+            "work",
+            "move",
+            vec![Change::Rename(source.into(), "y".into())],
+        )?;
+        publish(&r, &moved.head, "first")?;
+        let deleted = save(&r, "remote", "delete", vec![Change::Delete(source.into())])?;
+        let receipt = r.submit("main", &deleted.head, "remove", &[])?;
+        let old = r.batch("main", 1)?.details.remove("remove").unwrap();
+        let restore = Answer::from([(source.into(), Some(file("original"))), ("y".into(), None)]);
+        let original = r.resolve(&old.id, &restore)?;
+        let stale = verify(&r, &original)?;
+        let newer = save(&r, "work", "later", vec![put(blocker, "new")])?;
+        publish(&r, &newer.head, "advance")?;
+        assert!(r.adopt(&stale, "lose").is_err());
+        let other = save(&r, "work", "extra", vec![put("independent", "other")])?;
+        r.submit("main", &other.head, "free", &[])?;
+        let batch = r.batch("main", 2)?;
+        assert_eq!(batch.included, ["free"]);
+        assert!(batch.reused.is_empty());
+        let issue = &batch.details["remove"];
+        assert_ne!(issue.id, old.id);
+        assert!(!issue.paths.contains_key(blocker));
+        assert!(r.resolve(&issue.id, &restore).is_err());
+        let keep = Answer::from([(source.into(), None), ("y".into(), Some(file("original")))]);
+        r.resolve(&issue.id, &keep)?;
+        // This advance does not change either the endpoint or its blocker.
+        let free = batch.candidate.unwrap();
+        r.adopt(&verify(&r, &free)?, "independent")?;
+        assert_eq!(r.status("main", "remove")?, Some(receipt));
+        let fresh = r.batch("main", 1)?;
+        assert_eq!(fresh.reused, ["remove"]);
+        let id = fresh.candidate.unwrap();
+        let t = r.adopt(&verify(&r, &id)?, "publish")?;
+        assert_eq!(r.read(&t.head, blocker)?, file("new"));
+        assert_eq!(r.read(&t.head, "independent")?, file("other"));
+        assert_eq!(r.read(&t.head, "y")?, file("original"));
+    }
+    Ok(())
+}
+
+#[test]
+fn cross_branch_file_directory_collision_holds_only_the_conflicting_submission() -> Result<()> {
+    for (first, second) in [("p", "p/q"), ("p/q", "p")] {
+        let tmp = tempfile::tempdir()?;
+        let r = Repo::init(tmp.path().join("hub"))?;
+        let base = r.tip("main")?;
+        for (name, path) in [("one", first), ("two", second), ("three", "other")] {
+            r.branch(name, &base.head)?;
+            let t = save(&r, name, name, vec![put(path, name)])?;
+            r.submit("main", &t.head, name, &[])?;
+        }
+        let batch = r.batch("main", 3)?;
+        assert_eq!(batch.included, ["one", "three"]);
+        let c = &batch.details["two"];
+        assert_eq!(c.paths[first].kind, ConflictKind::Namespace);
+        assert_eq!(c.paths[second].kind, ConflictKind::Namespace);
+        let id = batch.candidate.unwrap();
+        let t = r.adopt(&verify(&r, &id)?, "publish")?;
+        assert_eq!(r.read(&t.head, first)?, file("one"));
+        assert_eq!(r.read(&t.head, "other")?, file("three"));
+        assert!(r.status("main", "two")?.unwrap().adopted.is_none());
+    }
+    Ok(())
+}

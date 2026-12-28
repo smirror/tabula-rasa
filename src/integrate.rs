@@ -25,9 +25,14 @@ pub struct Candidate {
     pub submissions: Vec<crate::Submission>,
 }
 
+const CHECK_ATTEMPTS: &str = "CREATE TABLE IF NOT EXISTS check_attempts(candidate TEXT PRIMARY KEY, attempt INTEGER NOT NULL) WITHOUT ROWID;";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verification {
     pub candidate: Id,
+    /// A new verification supersedes older evidence, even on failure or crash.
+    #[serde(default)]
+    pub attempt: i64,
     pub snapshot: Id,
     pub inputs: Vec<String>,
     #[serde(default)]
@@ -234,6 +239,27 @@ impl Repo {
     }
     /// Run a trusted local command, never commands received through synchronization.
     /// This isolates inputs, not processes. Only input files named here are supplied.
+    fn start_check(&self, id: &str) -> Result<i64> {
+        // Persist invalidation *before* invoking the command. No writer lock
+        // spans execution. A later check may supersede a slow earlier one.
+        let tx = self.write()?;
+        self.db.execute_batch(CHECK_ATTEMPTS)?;
+        let attempt=self.db.query_row("INSERT INTO check_attempts VALUES(?,1) ON CONFLICT(candidate) DO UPDATE SET attempt=attempt+1 RETURNING attempt",[id],|r|r.get(0))?;
+        tx.commit()?;
+        Ok(attempt)
+    }
+    pub(crate) fn check_attempt(&self, id: &str, expected: i64) -> Result<()> {
+        // P8 evidence has no attempt number. It is valid only if there has
+        // been no subsequent verification of this candidate.
+        self.db.execute_batch(CHECK_ATTEMPTS)?;
+        let current: i64 = self.db.query_row(
+            "SELECT COALESCE((SELECT attempt FROM check_attempts WHERE candidate=?),0)",
+            [id],
+            |r| r.get(0),
+        )?;
+        ensure!(current == expected, "superseded verification; verify again");
+        Ok(())
+    }
     pub fn verify(&self, id: &str, paths: &[String], command: &[String]) -> Result<Id> {
         self.verify_inputs(id, paths, &[], command)
     }
@@ -248,6 +274,7 @@ impl Repo {
     ) -> Result<Id> {
         let candidate = self.candidate(id)?;
         let program = command.first().context("missing command")?;
+        let attempt = self.start_check(id)?;
         let snapshot = self.commit(&candidate.head)?.snapshot;
         if paths.is_empty() && absent.is_empty() {
             let root = self.node(&snapshot)?;
@@ -285,7 +312,7 @@ impl Repo {
             .status()?;
         if !result.success() {
             if !candidate.submissions.is_empty() {
-                self.note_failure(id, paths, absent)?;
+                self.note_failure(id, attempt, paths, absent)?;
             }
             bail!("verification failed: {result}");
         }
@@ -304,16 +331,21 @@ impl Repo {
         for p in absent {
             work::check_absent(&root, p)?;
         }
-        self.put_json(
+        let tx = self.write()?;
+        self.check_attempt(id, attempt)?;
+        let proof = self.put_json(
             VERIFIED,
             &Verification {
                 candidate: id.into(),
+                attempt,
                 snapshot,
                 inputs: paths.to_vec(),
                 absent: absent.to_vec(),
                 command: command.to_vec(),
             },
-        )
+        )?;
+        tx.commit()?;
+        Ok(proof)
     }
     /// Only a local successful verification can move its exact target.
     pub fn adopt(&self, proof: &str, request: &str) -> Result<Tip> {
@@ -377,6 +409,7 @@ impl Repo {
         if let Some(t) = self.replay(&self.actor, request, &payload)? {
             return Ok(t);
         }
+        self.check_attempt(&verification.candidate, verification.attempt)?;
         ensure!(
             self.commit(&c.head)?.snapshot == verification.snapshot,
             "different inputs"

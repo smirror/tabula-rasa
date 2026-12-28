@@ -69,6 +69,8 @@ pub(crate) struct MergePlan {
     pub base: Id,
     pub patch: Patch,
     pub paths: BTreeMap<String, ConflictPath<Id>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    namespace: Option<Id>,
     left_moves: Moves,
     right_moves: Moves,
 }
@@ -100,18 +102,22 @@ impl Ticket {
     // the decision is portable, and only across identical conflict inputs.
     fn key(&self) -> Result<Id> {
         let plan = &self.plan;
-        Ok(digest(
-            "comparison",
-            &serde_json::to_vec(&(
-                &self.target,
-                &self.item,
-                &plan.base,
-                &plan.patch,
-                &plan.paths,
-                &plan.left_moves,
-                &plan.right_moves,
-            ))?,
-        ))
+        let inputs = (
+            &self.target,
+            &self.item,
+            &plan.base,
+            &plan.patch,
+            &plan.paths,
+            &plan.left_moves,
+            &plan.right_moves,
+        );
+        // Only absent left endpoints need the stronger key. Existing content
+        // decisions remain replayable; old unguarded absence decisions do not.
+        let bytes = match &plan.namespace {
+            None => serde_json::to_vec(&inputs)?,
+            Some(namespace) => serde_json::to_vec(&(inputs, namespace))?,
+        };
+        Ok(digest("comparison", &bytes))
     }
 }
 
@@ -186,6 +192,41 @@ fn disputed_moves(
             pending.extend(next);
         }
     }
+}
+
+fn namespace_guard(
+    base: &Index,
+    left: &Index,
+    paths: &BTreeMap<String, ConflictPath<Id>>,
+) -> Result<Option<Id>> {
+    // An absent endpoint might be a directory or below a file. Bind
+    // the decision to those blockers too, without making them editable.
+    // The fixed base plus left-side differences is exact even when the
+    // comparison walk pruned common subtrees.
+    let mut missing = paths
+        .iter()
+        .filter(|(_, entry)| entry.left.is_none())
+        .peekable();
+    if missing.peek().is_none() {
+        return Ok(None);
+    }
+    let mut neighbors = BTreeMap::new();
+    for (p, _) in missing {
+        let prefix = format!("{p}/");
+        let descendants = [base, left].into_iter().flat_map(|index| {
+            index
+                .range(prefix.clone()..)
+                .take_while(|(path, _)| path.starts_with(&prefix))
+                .map(|(path, _)| path.as_str())
+        });
+        let ancestors = p.match_indices('/').map(|(end, _)| &p[..end]);
+        for path in ancestors.chain(descendants) {
+            if base.get(path) != left.get(path) {
+                neighbors.insert(path, left.get(path));
+            }
+        }
+    }
+    Ok(Some(digest("namespace", &serde_json::to_vec(&neighbors)?)))
 }
 
 impl Repo {
@@ -273,18 +314,20 @@ impl Repo {
             // Equal subtrees are pruned from comparison indexes. A move chain
             // can still involve an unchanged endpoint; don't call it absent.
             if entry.base.is_none() && entry.left.is_none() && entry.right.is_none() {
-                let original = self.lookup(&self.commit(&common.base)?.snapshot, &p)?;
+                let original = self.entry_at(&self.commit(&common.base)?.snapshot, &p)?;
                 entry.base = original.clone();
                 entry.left = original.clone();
                 entry.right = original;
             }
             paths.insert(p, entry);
         }
+        let namespace = namespace_guard(base, left, &paths)?;
         Ok((
             MergePlan {
                 base: common.base,
                 patch,
                 paths,
+                namespace,
                 left_moves,
                 right_moves,
             },
@@ -432,8 +475,15 @@ impl Repo {
 
     // A failed command grants no proof. Remember only its declared scope so
     // a correction cannot smuggle unrelated files into the failed batch.
-    pub(crate) fn note_failure(&self, id: &str, paths: &[String], absent: &[String]) -> Result<()> {
+    pub(crate) fn note_failure(
+        &self,
+        id: &str,
+        attempt: i64,
+        paths: &[String],
+        absent: &[String],
+    ) -> Result<()> {
         let tx = self.write()?;
+        self.check_attempt(id, attempt)?;
         self.db.execute_batch(
             "CREATE TABLE IF NOT EXISTS failed_checks(
             candidate TEXT NOT NULL, inputs TEXT NOT NULL, PRIMARY KEY(candidate, inputs)

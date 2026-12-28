@@ -101,7 +101,7 @@ impl Step {
             if patch.contains_key(path) {
                 continue;
             }
-            let old = hub.lookup(parent, path)?;
+            let old = hub.entry_at(parent, path)?;
             ensure!(
                 old.as_ref() == self.before.get(path),
                 "wrong previous entry: {path}"
@@ -351,15 +351,16 @@ impl Repo {
         // uncommitted rows. Fall back to the exact object count if necessary.
         let cache = self.within_closure_bound()?.then_some(epoch);
         self.closure(head, &self.relations()?, cache)?;
-        for event in series.edits.values() {
-            self.validate_transformation(event)?;
-        }
         let bound = self.db.execute(
             "UPDATE series_requests SET done=1 WHERE sender=? AND request=? AND base=? AND head=?",
             params![sender, request, base, head],
         )?;
         ensure!(bound == 1, "lost delivery binding");
+        #[cfg(test)]
+        tests::stop("before");
         tx.commit()?;
+        #[cfg(test)]
+        tests::stop("after");
         Ok(())
     }
 }
