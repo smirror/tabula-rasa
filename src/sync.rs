@@ -32,7 +32,8 @@ struct Header {
 }
 
 impl Repo {
-    /// Traverse typed references once. An export includes predecessors of
+    /// Count each object once, but validate every distinct node path.
+    /// An export includes predecessors of
     /// rewritten versions, not unrelated work or local verification records.
     fn closure(
         &self,
@@ -45,19 +46,28 @@ impl Repo {
         // the receiver can validate the graph before taking a writer lock.
         let relations: BTreeMap<_, _> = events.iter().map(|(id, event)| (id, event)).collect();
         let mut required = BTreeSet::new();
-        let mut pending = vec![(COMMIT, head.to_owned())];
+        let mut pending = vec![(COMMIT, head.to_owned(), String::new())];
         let mut found = BTreeMap::<Id, (String, usize)>::new();
-        while let Some((kind, id)) = pending.pop() {
+        // Only the first validated prefix per node is persisted. Remember
+        // additional aliases for this walk, without counting extra objects.
+        let mut prefixes = BTreeMap::<Id, String>::new();
+        let mut aliases = BTreeSet::new();
+        while let Some((kind, id, prefix)) = pending.pop() {
             if let Some((seen, _)) = found.get(&id) {
                 ensure!(seen == kind, "dependency type mismatch");
-                continue;
+                if kind != NODE
+                    || prefixes[&id] == prefix
+                    || !aliases.insert((id.clone(), prefix.clone()))
+                {
+                    continue;
+                }
             }
             // A split's two outputs can be reached by different paths. Never
             // prune commit/event edges when provenance is present. Transfers
             // and explicit audits always enumerate their entire closure.
             if let Some(epoch) = cached
                 && (matches!(kind, NODE | BLOB) || (kind == COMMIT && events.is_empty()))
-                && self.certified(epoch, &id, kind)?
+                && self.certified(epoch, &id, kind, &prefix)?
             {
                 continue;
             }
@@ -78,23 +88,25 @@ impl Repo {
                         // later, unrequested tip. Its event must be reachable
                         // from the chosen history independently.
                         if event.result.head == id {
-                            pending.push((REWRITE, rid.clone()));
+                            pending.push((REWRITE, rid.clone(), String::new()));
                         }
                     }
-                    pending.push((NODE, c.snapshot));
-                    pending.extend(c.parents.into_iter().map(|p| (COMMIT, p)));
+                    pending.push((NODE, c.snapshot, String::new()));
+                    pending.extend(c.parents.into_iter().map(|p| (COMMIT, p, String::new())));
                 }
                 NODE => {
                     let n: crate::tree::Node = serde_json::from_slice(&body)?;
-                    ensure!(
-                        n.file.is_none() || !n.children.contains_key(&b'/'),
-                        "namespace conflict"
-                    );
+                    n.validate_at(&prefix)?;
                     if let Some(f) = n.file {
                         self.count(|s| s.closure_files += 1);
-                        pending.push((BLOB, f.data));
+                        pending.push((BLOB, f.data, String::new()));
                     }
-                    pending.extend(n.children.into_values().map(|node| (NODE, node)));
+                    for (edge, child) in n.children {
+                        let mut path = prefix.clone();
+                        path.push(edge.into());
+                        pending.push((NODE, child, path));
+                    }
+                    prefixes.entry(id.clone()).or_insert(prefix);
                 }
                 REWRITE => {
                     let r: Rewrite = serde_json::from_slice(&body)?;
@@ -157,7 +169,7 @@ impl Repo {
                                     input.parents == r.old && input.snapshot == output.snapshot,
                                     "invalid draft dependency"
                                 );
-                                pending.push((COMMIT, draft.clone()));
+                                pending.push((COMMIT, draft.clone(), String::new()));
                             } else {
                                 ensure!(output.snapshot == prior.snapshot, "invalid amendment");
                             }
@@ -165,7 +177,7 @@ impl Repo {
                         Edit::Undo { .. } => anyhow::bail!("undo is local only"),
                     }
                     // New versions are already on the selected parent chain.
-                    pending.extend(r.old.into_iter().map(|c| (COMMIT, c)));
+                    pending.extend(r.old.into_iter().map(|c| (COMMIT, c, String::new())));
                 }
                 BLOB => {}
                 _ => anyhow::bail!("unknown type"),
@@ -177,6 +189,23 @@ impl Repo {
             required.iter().all(|rid| found.contains_key(rid)),
             "incomplete split; select its final version"
         );
+        if let Some(epoch) = cached {
+            // A fetch can append dependencies during the walk. If the bound
+            // changed, leave no new certificates; the caller will count in full.
+            if self.within_closure_bound()? {
+                self.certify(
+                    epoch,
+                    found
+                        .iter()
+                        .filter_map(|(id, (kind, _))| match kind.as_str() {
+                            NODE => Some((id, NODE, prefixes[id].as_str())),
+                            BLOB => Some((id, BLOB, "")),
+                            COMMIT if events.is_empty() => Some((id, COMMIT, "")),
+                            _ => None,
+                        }),
+                )?;
+            }
+        }
         Ok(found)
     }
     /// Re-read every reachable object, bypassing all local certificates.
@@ -196,22 +225,11 @@ impl Repo {
             self.check_epoch(epoch)?;
             return Ok(epoch);
         }
-        let verified = self.closure(head, &events, Some(epoch))?;
-        // Inserts do not change the integrity epoch. A concurrent fetch may
-        // have supplied missing dependencies while we were walking.
+        self.closure(head, &events, Some(epoch))?;
         if !self.within_closure_bound()? {
-            drop(verified);
             self.closure(head, &events, None)?;
-            self.check_epoch(epoch)?;
-            return Ok(epoch);
         }
-        self.certify(
-            epoch,
-            verified.iter().filter_map(|(id, (kind, _))| {
-                (matches!(kind.as_str(), NODE | BLOB) || (kind == COMMIT && events.is_empty()))
-                    .then_some((id, kind.as_str()))
-            }),
-        )?;
+        self.check_epoch(epoch)?;
         Ok(epoch)
     }
     fn manifest(&self, head: &str) -> Result<(Header, Vec<u8>)> {
