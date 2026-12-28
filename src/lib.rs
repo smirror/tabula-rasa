@@ -11,7 +11,7 @@ pub use history::{Edit, Rewrite};
 pub use queue::{Batch, Submission, SubmissionStatus};
 pub use sync::SyncReport;
 mod view;
-pub use integrate::{Candidate, Verification};
+pub use integrate::{Candidate, PhaseStats, Verification};
 pub use view::View;
 mod record;
 pub mod reference;
