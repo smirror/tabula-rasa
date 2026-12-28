@@ -114,6 +114,16 @@ impl Repo {
         head: &str,
         producers: Option<&Producers<'_>>,
     ) -> Result<HashMap<Id, Vec<Id>>> {
+        // Keep the side of the original walk for physical parents, logical
+        // rewrite inputs and missing producer evidence alike.
+        self.walk_ancestors(head, producers)
+            .map_err(|e| self.comparison_failure(e, Some(head)))
+    }
+    fn walk_ancestors(
+        &self,
+        head: &str,
+        producers: Option<&Producers<'_>>,
+    ) -> Result<HashMap<Id, Vec<Id>>> {
         let mut seen = HashMap::new();
         let mut stack = vec![head.to_string()];
         while let Some(id) = stack.pop() {

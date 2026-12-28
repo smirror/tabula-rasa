@@ -235,7 +235,7 @@ impl Repo {
                     continue;
                 }
                 report.rows_compared += 1;
-                let locate = |e| self.comparison_failure(e, &head, &item.source);
+                let locate = |e| self.comparison_failure(e, None);
                 let (b, next) = match self
                     .combine(target, &head, &item.source, false)
                     .map_err(locate)?

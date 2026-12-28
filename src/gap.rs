@@ -141,29 +141,18 @@ impl fmt::Display for Need {
 impl std::error::Error for Need {}
 
 impl crate::Repo {
-    /// Prefer the exact input edge. For a deeper provenance dependency,
-    /// never substitute an unrelated hole found earlier in the same walk.
+    /// Use the failing read's own version, or the root of the walk that
+    /// reached it. A full audit can stop at an entirely unrelated gap first.
     pub(crate) fn comparison_failure(
         &self,
         error: anyhow::Error,
-        left: &str,
-        right: &str,
+        walk_root: Option<&str>,
     ) -> anyhow::Error {
         if self.hub_guard.get().is_some()
-            && let Some(original) = error.downcast_ref::<Missing>()
+            && let Some(missing) = error.downcast_ref::<Missing>()
+            && let Some(boundary) = missing.at.clone().or_else(|| walk_root.map(str::to_owned))
         {
-            if let Some(version) = original.at.clone() {
-                return Need::for_operation(error, "compare", &version);
-            }
-            for boundary in [left, right] {
-                if let Err(gap) = self.audit_full(boundary)
-                    && let Some(located) = gap.downcast_ref::<Missing>()
-                    && located.id == original.id
-                    && located.kind == original.kind
-                {
-                    return Need::for_operation(gap, "compare", boundary);
-                }
-            }
+            return Need::for_operation(error, "compare", &boundary);
         }
         error
     }

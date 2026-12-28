@@ -58,8 +58,13 @@ impl Repo {
     fn decision_groups(&self, ticket: &Ticket) -> Result<Groups> {
         let plan = &ticket.plan;
         ensure!(!plan.paths.is_empty(), "empty managed conflict");
-        for file in plan.patch.values().flatten() {
-            self.get(BLOB, &file.data)?;
+        // Uncontested changes come from the submission. Automatically
+        // merged bodies have already been stored by review_managed.
+        for (path, file) in &plan.patch {
+            if let Some(file) = file {
+                self.get(BLOB, &file.data)
+                    .map_err(|e| crate::gap::Missing::locate(e, Some(&ticket.item.source), path))?;
+            }
         }
         let common = digest(
             "hub-comparison-v1",
@@ -79,7 +84,10 @@ impl Repo {
                 let Some(file) = file else { return Ok(None) };
                 self.get(BLOB, &file.data)
                     .map_err(|e| crate::gap::Missing::locate(e, Some(head), path))?;
-                Ok(Some(self.file_identity(head, path)?.file_id))
+                let identity = self
+                    .file_identity(head, path)
+                    .map_err(|e| self.comparison_failure(e, Some(head)))?;
+                Ok(Some(identity.file_id))
             };
             let identities = Identities {
                 base: identity(&plan.base, &entry.base)?,
