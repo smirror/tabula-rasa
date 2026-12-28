@@ -4,6 +4,17 @@ use crate::{Id, Repo};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 
+// P8 commit certificates did not attest to move provenance. Version only
+// this kind: node/blob proofs remain valid, and an older binary reopening
+// the same DB cannot issue a commit certificate accepted by a newer reader.
+fn proof_kind(kind: &str) -> &str {
+    if kind == crate::store::COMMIT {
+        "commit:moves-v1"
+    } else {
+        kind
+    }
+}
+
 pub(crate) fn install(db: &Connection) -> Result<()> {
     db.execute_batch("
         CREATE INDEX IF NOT EXISTS by_kind ON objects(kind);
@@ -92,7 +103,7 @@ impl Repo {
                 "SELECT EXISTS(SELECT 1 FROM certified WHERE id=?1 AND epoch=?2 AND prefix=?4
             AND (kind=?3 OR (?3='index' AND kind='node')))",
             )?
-            .query_row(params![id, epoch, kind, prefix], |r| r.get(0))?)
+            .query_row(params![id, epoch, proof_kind(kind), prefix], |r| r.get(0))?)
     }
     // Only after the complete walk succeeded. Chunks bound the lock duration
     // on first publication. A partial cache is safe; it is not a receipt.
@@ -110,9 +121,9 @@ impl Repo {
                 // prefix must be visited, never inferred from this entry.
                 let mut q=self.db.prepare_cached("INSERT INTO certified(id,kind,epoch,prefix) VALUES(?,?,?,?)
                     ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,epoch=excluded.epoch,prefix=excluded.prefix
-                    WHERE certified.epoch!=excluded.epoch OR certified.kind='index' OR certified.prefix IS NULL")?;
+                    WHERE certified.epoch!=excluded.epoch OR certified.kind IN ('index','commit') OR certified.prefix IS NULL")?;
                 for (id, kind, prefix) in rows.by_ref().take(4096) {
-                    q.execute(params![id, kind, epoch, prefix])?;
+                    q.execute(params![id, proof_kind(kind), epoch, prefix])?;
                 }
             }
             tx.commit()?;

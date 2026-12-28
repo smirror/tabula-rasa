@@ -119,6 +119,21 @@ fn forged_path_declarations_or_moves_do_not_install_history() -> Result<()> {
     let path = tmp.path().join("forgery");
     hub.archive_local(&split.head, &path)?;
     let sender = Repo::open(path)?;
+    // A P8 store can contain a structurally certified but false move.
+    // Use an archive without rewrite events so its commit cache is eligible.
+    let prior = tmp.path().join("p8");
+    hub.archive_local(&head, &prior)?;
+    let old = Repo::open(&prior)?;
+    let invalid_move = old.put_json(COMMIT, &forged)?;
+    old.db.execute(
+        "INSERT INTO certified(id,kind,epoch,prefix) VALUES(?,'commit',?,'')",
+        rusqlite::params![invalid_move, old.epoch()?],
+    )?;
+    drop(old);
+    let old = Repo::open(&prior)?;
+    assert!(old.submit("main", &invalid_move, "bad-move", &[]).is_err());
+    assert!(old.status("main", "bad-move")?.is_none());
+    assert!(old.audit_full(&invalid_move).is_err());
     let invalid_move = sender.put_json(COMMIT, &forged)?;
     assert!(
         sender
