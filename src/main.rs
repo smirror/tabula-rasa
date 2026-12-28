@@ -315,10 +315,14 @@ fn read_edits(
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(feature = "hub-trials")]
+    tabula_rasa::hub::trials::install()?;
     if matches!(cli.cmd, Cmd::Init) {
         return print(Repo::init(cli.db)?.tip("work")?);
     }
-    let repo = Repo::open(cli.db)?;
+    let repo = Repo::open(&cli.db)?;
+    #[cfg(feature = "hub-trials")]
+    let _trace = tabula_rasa::hub::trials::Trace::begin(&repo, "cli");
     match cli.cmd {
         Cmd::Init => unreachable!(),
         Cmd::Resolution(cmd) => cmd.run(&repo),
@@ -385,7 +389,7 @@ fn main() -> Result<()> {
         Cmd::FetchIdentity { source, id, path } => {
             print(repo.fetch_identity(&Repo::open(source)?, &id, &path)?)
         }
-        Cmd::Network(cmd) => cmd.run(&repo),
+        Cmd::Network(cmd) => cmd.run(&repo, &cli.db),
         Cmd::Audit { id } => repo.audit_full(&id),
         Cmd::ArchiveLocal { id, destination } => print(repo.archive_local(&id, destination)?),
         Cmd::Send { id, bundle } => {

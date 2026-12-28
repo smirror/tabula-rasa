@@ -149,6 +149,10 @@ impl Repo {
         let epoch = self.epoch()?;
         let candidate = self.candidate(id)?;
         let attempt = self.start_check(id)?;
+        #[cfg(feature = "hub-trials")]
+        if self.hub_guard.get().is_some() {
+            crate::hub::trials::gate("during-check");
+        }
         let snapshot = self.commit(&candidate.head)?.snapshot;
         let mut paths: BTreeSet<_> = rule.required.iter().cloned().collect();
         if let Some(pair) = &rule.forbid_pair {

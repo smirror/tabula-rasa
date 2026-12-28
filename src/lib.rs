@@ -18,6 +18,7 @@ pub use gc::GcPlan;
 pub use identity::{FileIdentity, IdentityStep};
 mod fetch;
 mod history;
+pub mod hub;
 mod integrate;
 mod queue;
 mod resolve;

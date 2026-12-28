@@ -71,6 +71,9 @@ pub struct Stats {
 pub struct Repo {
     pub(crate) db: Connection,
     pub(crate) actor: Id,
+    // A service connection is bound once, before dispatch. Ordinary local
+    // operations have no network session and perform no policy SQL.
+    pub(crate) hub_guard: Cell<Option<i64>>,
     stats: Cell<Stats>,
     last_changes: Cell<u64>,
     pub(crate) closure_limit: usize,
@@ -198,6 +201,7 @@ impl Repo {
              CREATE INDEX IF NOT EXISTS pending_submissions ON submissions(target) WHERE adopted IS NULL;"
         )?;
         Ok(Self {
+            hub_guard: Cell::new(None),
             closure_limit: crate::sync::MAX_OBJECTS,
             last_changes: Cell::new(db.total_changes()),
             db,
@@ -223,6 +227,9 @@ impl Repo {
     pub(crate) fn write(&self) -> Result<Transaction<'_>> {
         let start = std::time::Instant::now();
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        if let Some(revision) = self.hub_guard.get() {
+            crate::hub::check_revision(self, revision)?;
+        }
         let mut stats = self.stats.get();
         stats.lock_wait_us += start.elapsed().as_micros() as u64;
         self.stats.set(stats);

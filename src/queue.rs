@@ -123,9 +123,22 @@ impl Repo {
             "INSERT INTO submissions(target,request,payload) VALUES(?,?,?)",
             params![target, request, serde_json::to_string(&entry)?],
         )?;
+        if self.hub_guard.get().is_some() {
+            // Only a genuinely new receipt gets ownership. In particular, a
+            // replay of a legacy local name can never be claimed remotely.
+            self.bind_owner(target, &entry)?;
+        }
         #[cfg(test)]
         stop("before-submit");
+        #[cfg(feature = "hub-trials")]
+        if self.hub_guard.get().is_some() {
+            crate::hub::trials::gate("before-submit");
+        }
         tx.commit()?;
+        #[cfg(feature = "hub-trials")]
+        if self.hub_guard.get().is_some() {
+            crate::hub::trials::gate("after-submit");
+        }
         #[cfg(test)]
         stop("after-submit");
         Ok(SubmissionStatus {
@@ -145,6 +158,29 @@ impl Repo {
         )?;
         let todo = Self::decode_pending(q.query([target])?)?;
         self.pick_batch(target, limit, expected, todo, None)
+    }
+
+    pub(crate) fn managed_batch(
+        &self,
+        session: &crate::hub::Session,
+        limit: usize,
+    ) -> Result<Batch> {
+        ensure!((1..=256).contains(&limit), "batch size must be 1..256");
+        let expected = self.tip("main")?;
+        let mut q = self.db.prepare(
+            "SELECT s.payload, h.owner FROM submissions s JOIN hub_owners h ON h.request=s.request AND h.payload=s.payload
+             WHERE s.target='main' AND s.adopted IS NULL ORDER BY s.rowid",
+        )?;
+        let mut rows = q.query([])?;
+        let mut todo = Vec::new();
+        while let Some(row) = rows.next()? {
+            if session.allows(&row.get::<_, String>(1)?, "submit") {
+                todo.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+            }
+        }
+        drop(rows);
+        drop(q);
+        self.pick_batch("main", limit, expected, todo, None)
     }
 
     fn decode_pending(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Submission>> {

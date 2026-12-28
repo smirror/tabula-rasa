@@ -6,6 +6,7 @@ publish = false
 
 [features]
 model-lab = []
+hub-trials = []
 
 [[example]]
 name = "p155"

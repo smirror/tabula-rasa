@@ -3,10 +3,11 @@ use clap::{Args, Subcommand};
 use std::{
     io::Write,
     net::{SocketAddr, TcpListener},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tabula_rasa::{
     Repo,
+    hub::Call,
     net::{Credentials, Remote},
 };
 
@@ -38,6 +39,21 @@ impl From<Keys> for Credentials {
 
 #[derive(Subcommand)]
 pub enum Network {
+    /// Digest of a public leaf certificate for the local administrator.
+    Fingerprint { cert: PathBuf },
+    /// Atomically replace the managed main policy and advance its revision.
+    HubPolicy { path: PathBuf },
+    /// Run a bounded, mutually authenticated service on loopback.
+    ServeHub {
+        #[arg(long)]
+        ca: PathBuf,
+        #[arg(long)]
+        cert: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:0")]
+        bind: SocketAddr,
+    },
     /// Listen for one mutually authenticated RPC; read-only by default.
     ServeOnce {
         #[command(flatten)]
@@ -48,7 +64,7 @@ pub enum Network {
         #[arg(long)]
         allow_write: bool,
     },
-    /// Exchange immutable data with a pinned TLS peer. Does not move refs.
+    /// Use a pinned TLS peer. Only an authorized hub publish can advance main.
     Remote {
         #[command(flatten)]
         keys: Keys,
@@ -62,6 +78,11 @@ pub enum Network {
 }
 #[derive(Subcommand)]
 pub enum Action {
+    /// Operations on a managed, authenticated main.
+    Hub {
+        #[command(subcommand)]
+        call: Call,
+    },
     /// Fetch only the metadata proving a file identity.
     Identity { head: String, path: String },
     /// Fetch selected path proofs and bodies only.
@@ -93,8 +114,34 @@ pub enum Action {
     },
 }
 impl Network {
-    pub fn run(self, repo: &Repo) -> Result<()> {
+    pub fn run(self, repo: &Repo, db: &Path) -> Result<()> {
         match self {
+            Self::Fingerprint { cert } => super::print(Credentials::fingerprint(&cert)?),
+            Self::HubPolicy { path } => {
+                let policy = serde_json::from_slice(&std::fs::read(path)?)?;
+                super::print(repo.set_policy(&policy)?)
+            }
+            Self::ServeHub {
+                ca,
+                cert,
+                key,
+                bind,
+            } => {
+                anyhow::ensure!(bind.ip().is_loopback(), "loopback only");
+                let listener = TcpListener::bind(bind)?;
+                println!("{}", serde_json::json!({"address":listener.local_addr()?}));
+                std::io::stdout().flush()?;
+                Repo::serve_hub(
+                    db,
+                    &listener,
+                    &Credentials {
+                        ca,
+                        peer: cert.clone(),
+                        cert,
+                        key,
+                    },
+                )
+            }
             Self::ServeOnce {
                 keys,
                 bind,
@@ -112,6 +159,9 @@ impl Network {
                 action,
             } => {
                 let op = match action {
+                    Action::Hub { call } => Remote::Hub {
+                        call: serde_json::to_value(call)?,
+                    },
                     Action::Identity { head, path } => Remote::Identity { head, path },
                     Action::Fetch { head, paths } => Remote::Fetch { head, paths },
                     Action::Pull {

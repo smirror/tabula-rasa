@@ -1,12 +1,14 @@
 //! One authenticated RPC per TLS connection. The CA validates chains and
-//! names; a separate leaf pin selects exactly one repository peer and role.
-//! No peer-provided filesystem paths, commands, ref updates or verification.
+//! names; the server either pins one peer or looks up the authenticated
+//! leaf in local hub policy. Clients always pin the server leaf.
+mod service;
 use super::{
     Header, MAX_TRANSFER,
     series::{Delivery, Series},
 };
 use crate::{
     Commit, Id, Repo,
+    hub::Session,
     store::{BLOB, COMMIT, MAX_BYTES, NODE, digest},
     tree::Node,
 };
@@ -23,14 +25,15 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const PROTOCOL: &[u8] = b"tabula/1";
 const CONTROL: usize = 65536;
+const HUB_REPLY: usize = 8 * 1024 * 1024;
 
 pub struct Credentials {
     pub ca: PathBuf,
@@ -66,6 +69,15 @@ pub enum Remote {
         head: Id,
         request: String,
     },
+    Hub {
+        call: Value,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+enum HubReply {
+    Success(Value),
+    Refused,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +89,7 @@ pub struct Exchange {
 
 struct Meter {
     stream: TcpStream,
+    deadline: Option<Instant>,
     sent: u64,
     received: u64,
 }
@@ -87,13 +100,23 @@ impl Meter {
         stream.set_write_timeout(Some(TIMEOUT))?;
         Ok(Self {
             stream,
+            deadline: None,
             sent: 0,
             received: 0,
         })
     }
+
+    // In addition to socket timeouts, bound slow trickles on hub workers.
+    fn check_deadline(&self) -> std::io::Result<()> {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
 }
 impl Read for Meter {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.check_deadline()?;
         let n = self.stream.read(b)?;
         self.received += n as u64;
         Ok(n)
@@ -101,6 +124,7 @@ impl Read for Meter {
 }
 impl Write for Meter {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.check_deadline()?;
         let n = self.stream.write(b)?;
         self.sent += n as u64;
         Ok(n)
@@ -114,9 +138,16 @@ struct Identity {
     roots: RootCertStore,
     cert: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
-    peer: CertificateDer<'static>,
 }
 impl Credentials {
+    /// P13 peer ID of the first certificate in a PEM chain.
+    pub fn fingerprint(path: &Path) -> Result<String> {
+        Ok(digest(
+            "peer",
+            CertificateDer::from_pem_file(path)?.as_ref(),
+        ))
+    }
+
     fn load(&self) -> Result<Identity> {
         let meta = self.key.symlink_metadata()?;
         ensure!(
@@ -131,16 +162,35 @@ impl Credentials {
             roots,
             cert,
             key: PrivateKeyDer::from_pem_file(&self.key)?,
-            peer: CertificateDer::from_pem_file(&self.peer)?,
         })
     }
+
+    fn server_config(&self) -> Result<ServerConfig> {
+        let Identity { roots, cert, key } = self.load()?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()?;
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(cert, key)?;
+        config.alpn_protocols = vec![PROTOCOL.to_vec()];
+        Ok(config)
+    }
 }
-fn authenticate(state: &rustls::CommonState, pin: &CertificateDer<'_>) -> Result<()> {
+fn leaf(state: &rustls::CommonState) -> Result<&CertificateDer<'static>> {
     ensure!(
-        state.alpn_protocol() == Some(PROTOCOL)
-            && state.peer_certificates().and_then(|chain| chain.first()) == Some(pin),
+        !state.is_handshaking() && state.alpn_protocol() == Some(PROTOCOL),
         "unrecognized repository peer"
     );
+    state
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .context("unrecognized repository peer")
+}
+fn authenticate(state: &rustls::CommonState, pin: &CertificateDer<'_>) -> Result<()> {
+    ensure!(leaf(state)? == pin, "unrecognized repository peer");
     Ok(())
 }
 
@@ -177,6 +227,7 @@ fn supply(
     repo: &Repo,
     io: &mut (impl Read + Write),
     mut allowed: BTreeMap<&str, &str>,
+    check: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let mut bytes = 0;
     loop {
@@ -191,6 +242,7 @@ fn supply(
         let b = repo.get(kind, id)?;
         bytes += b.len() as u64;
         ensure!(bytes <= MAX_TRANSFER, "transfer too large");
+        check()?;
         send(io, &b)?;
     }
 }
@@ -246,6 +298,26 @@ fn sparse(
     Ok(objects)
 }
 
+enum Peer<'a> {
+    Pinned { sender: String, write: bool },
+    Service(&'a Session),
+}
+impl Peer<'_> {
+    fn read(&self) -> Result<()> {
+        if let Self::Service(session) = self {
+            session.require("read")?;
+        }
+        Ok(())
+    }
+
+    fn current(&self, repo: &Repo) -> Result<()> {
+        if let Self::Service(session) = self {
+            session.current(repo)?;
+        }
+        Ok(())
+    }
+}
+
 impl Repo {
     /// Serve exactly one connection. The caller chooses the listen address and
     /// whether this pinned peer may deliver work and queue submissions.
@@ -255,43 +327,45 @@ impl Repo {
         keys: &Credentials,
         write: bool,
     ) -> Result<Exchange> {
-        let Identity {
-            roots,
-            cert,
-            key,
-            peer,
-        } = keys.load()?;
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .build()?;
-        let mut config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(cert, key)?;
-        config.alpn_protocols = vec![PROTOCOL.to_vec()];
-        let mut conn = ServerConnection::new(Arc::new(config))?;
+        let peer = CertificateDer::from_pem_file(&keys.peer)?;
+        let mut conn = ServerConnection::new(Arc::new(keys.server_config()?))?;
         let mut sock = Meter::new(listener.accept()?.0)?;
         conn.complete_io(&mut sock)?;
         authenticate(&conn, &peer)?;
         let mut io = StreamOwned::new(conn, sock);
         let action: Remote = take(&mut io, CONTROL)?;
         let sender = format!("tls/{}", digest("peer", peer.as_ref()));
+        self.respond(io, action, Peer::Pinned { sender, write })
+    }
+
+    fn respond(
+        &self,
+        mut io: StreamOwned<ServerConnection, Meter>,
+        action: Remote,
+        peer: Peer<'_>,
+    ) -> Result<Exchange> {
         let result = match action {
             Remote::Identity { head, path } => {
-                send(&mut io, &self.identity_witness(&head, &path)?)?;
+                peer.read()?;
+                let proof = self.identity_witness(&head, &path)?;
+                peer.current(self)?;
+                send(&mut io, &proof)?;
                 json!({"head":head,"path":path})
             }
             Remote::Fetch { head, paths } => {
+                peer.read()?;
                 let objects = sparse(self, &head, &paths, |kind, id| {
                     let data = self.get(kind, id)?;
+                    peer.current(self)?;
                     send(&mut io, &data)?;
                     Ok(data)
                 })?;
                 json!({"head":head,"objects":objects.len()})
             }
             Remote::Pull { head, .. } => {
+                peer.read()?;
                 let header = self.manifest(&head)?;
+                peer.current(self)?;
                 header.write(&mut io)?;
                 io.flush()?;
                 supply(
@@ -302,6 +376,7 @@ impl Repo {
                         .iter()
                         .map(|(id, (kind, _))| (id.as_str(), kind.as_str()))
                         .collect(),
+                    || peer.current(self),
                 )?;
                 json!({"head":head})
             }
@@ -311,9 +386,20 @@ impl Repo {
                 request,
                 limit,
             } => {
-                ensure!(write, "read-only peer");
+                let sender = match &peer {
+                    Peer::Pinned { sender, write } => {
+                        ensure!(*write, "read-only peer");
+                        sender.clone()
+                    }
+                    Peer::Service(session) => {
+                        session.require("submit")?;
+                        crate::hub::short(&request)?;
+                        format!("hub/{}", session.principal)
+                    }
+                };
                 send(&mut io, b"series")?;
                 let series: Series = take(&mut io, MAX_BYTES)?;
+                peer.current(self)?;
                 let report = self.receive_series(
                     Delivery {
                         sender: &sender,
@@ -323,7 +409,11 @@ impl Repo {
                         max_blobs: limit,
                     },
                     || Ok(series),
-                    |id| need(&mut io, id),
+                    |id| {
+                        let body = need(&mut io, id)?;
+                        peer.current(self)?;
+                        Ok(body)
+                    },
                 )?;
                 send(&mut io, &[])?;
                 serde_json::to_value(report)?
@@ -333,12 +423,17 @@ impl Repo {
                 head,
                 request,
             } => {
-                ensure!(write, "read-only peer");
+                let Peer::Pinned { sender, write } = &peer else {
+                    anyhow::bail!("legacy submit not supported")
+                };
+                ensure!(*write, "read-only peer");
                 crate::check_path(&request)?;
                 let receipt = format!("{sender}/{request}");
                 serde_json::to_value(self.submit(&target, &head, &receipt, &[])?)?
             }
+            Remote::Hub { .. } => anyhow::bail!("hub service required"),
         };
+        peer.current(self)?;
         put(&mut io, &result)?;
         Ok(Exchange {
             sent: io.sock.sent,
@@ -354,12 +449,8 @@ impl Repo {
         keys: &Credentials,
         action: Remote,
     ) -> Result<Exchange> {
-        let Identity {
-            roots,
-            cert,
-            key,
-            peer,
-        } = keys.load()?;
+        let Identity { roots, cert, key } = keys.load()?;
+        let peer = CertificateDer::from_pem_file(&keys.peer)?;
         let mut config = ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -373,7 +464,13 @@ impl Repo {
         conn.complete_io(&mut sock)?;
         authenticate(&conn, &peer)?;
         let mut io = StreamOwned::new(conn, sock);
-        put(&mut io, &action)?;
+        if matches!(&action, Remote::Hub { .. }) {
+            let request = serde_json::to_vec(&action)?;
+            ensure!(request.len() <= CONTROL, "oversize hub request");
+            send(&mut io, &request)?;
+        } else {
+            put(&mut io, &action)?;
+        }
         let result = match action {
             Remote::Identity { head, path } => {
                 let proof = recv(&mut io, MAX_BYTES)?;
@@ -420,6 +517,7 @@ impl Repo {
                     self,
                     &mut io,
                     series.outputs().into_iter().map(|id| (id, BLOB)).collect(),
+                    || Ok(()),
                 )?;
                 let report: Value = take(&mut io, CONTROL)?;
                 ensure!(
@@ -436,6 +534,10 @@ impl Repo {
                 );
                 serde_json::to_value(receipt)?
             }
+            Remote::Hub { .. } => match take(&mut io, HUB_REPLY)? {
+                HubReply::Success(value) => value,
+                HubReply::Refused => anyhow::bail!("hub request refused"),
+            },
         };
         Ok(Exchange {
             sent: io.sock.sent,
