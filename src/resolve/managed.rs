@@ -34,10 +34,12 @@ impl Repo {
     // Unlike the legacy plan-wide guard, bind just this absent endpoint to
     // the blocking ancestor or the entire directory below it. Neither is an
     // editable path merely because it affects a decision.
-    fn endpoint_namespace(&self, snapshot: &str, path: &str) -> Result<Option<Id>> {
+    fn endpoint_namespace(&self, head: &str, snapshot: &str, path: &str) -> Result<Option<Id>> {
         let mut guard = None;
         let entry = self.lookup_with(snapshot, path, false, |id, prefix| {
-            let node = self.node(id)?;
+            let node = self
+                .node(id)
+                .map_err(|e| crate::gap::Missing::locate(e, Some(head), prefix))?;
             node.validate_at(prefix)?;
             if prefix == path {
                 guard = node.children.get(&b'/').cloned();
@@ -55,7 +57,7 @@ impl Repo {
         Ok(guard)
     }
 
-    fn decision_groups(&self, ticket: &Ticket) -> Result<Groups> {
+    fn decision_groups(&self, ticket: &Ticket, answering: bool) -> Result<Groups> {
         let plan = &ticket.plan;
         ensure!(!plan.paths.is_empty(), "empty managed conflict");
         // Uncontested changes come from the submission. Automatically
@@ -84,9 +86,13 @@ impl Repo {
                 let Some(file) = file else { return Ok(None) };
                 self.get(BLOB, &file.data)
                     .map_err(|e| crate::gap::Missing::locate(e, Some(head), path))?;
-                let identity = self
-                    .file_identity(head, path)
-                    .map_err(|e| self.comparison_failure(e, Some(head)))?;
+                let identity = self.file_identity(head, path).map_err(|e| {
+                    if answering {
+                        e
+                    } else {
+                        self.comparison_failure(e, Some(head))
+                    }
+                })?;
                 Ok(Some(identity.file_id))
             };
             let identities = Identities {
@@ -95,7 +101,7 @@ impl Repo {
                 right: identity(&ticket.item.source, &entry.right)?,
             };
             let namespace = if entry.left.is_none() {
-                self.endpoint_namespace(&snapshot, path)?
+                self.endpoint_namespace(&ticket.left, &snapshot, path)?
             } else {
                 None
             };
@@ -183,11 +189,37 @@ impl Repo {
         Ok(tx)
     }
 
-    fn open_decisions(&self, request: &str, id: &str) -> Result<(Transaction<'_>, Ticket, Groups)> {
+    fn open_decisions(
+        &self,
+        request: &str,
+        id: &str,
+        answer: Option<&Answer>,
+    ) -> Result<(Transaction<'_>, Ticket, Groups)> {
         let epoch = self.epoch()?;
+        // An unknown or foreign ticket is not proof of a dependency.
         let (ticket, keys): (Ticket, Vec<Id>) = serde_json::from_slice(&self.get(TICKET, id)?)?;
         ensure!(ticket.item.request == request, "wrong receipt");
-        let groups = self.decision_groups(&ticket)?;
+        if let Some(answer) = answer {
+            ensure!(self.may_reuse_answer(request)?, "inactive answer");
+            ensure!(
+                !answer.is_empty() && answer.keys().all(|p| ticket.plan.paths.contains_key(p)),
+                "expected disputed paths only"
+            );
+        }
+        let groups = match self.decision_groups(&ticket, answer.is_some()) {
+            Err(e) if e.is::<crate::gap::Missing>() => {
+                // Check freshness even on this early exit. The transaction
+                // rolls back; the caller must replay the exact answer.
+                let _tx = self.lock_decisions(&ticket, epoch)?;
+                let op = if answer.is_some() {
+                    "answer"
+                } else {
+                    "compare"
+                };
+                return Err(crate::gap::Need::for_operation(e, op, id));
+            }
+            other => other?,
+        };
         ensure!(
             groups.keys().eq(&keys),
             "stale decision inputs; prepare again"
@@ -206,13 +238,19 @@ impl Repo {
             )
             .optional()?;
         let Some(id) = id else { return Ok(None) };
-        let (prior, patch): (Id, Patch) = serde_json::from_slice(&self.get(DECISION, &id)?)?;
+        let bytes = self
+            .get(DECISION, &id)
+            .map_err(|e| crate::gap::Missing::decision(e, None))?;
+        let (prior, patch): (Id, Patch) = serde_json::from_slice(&bytes)?;
         ensure!(
             prior == key && group.keys().eq(patch.keys()),
             "invalid managed decision"
         );
-        for file in patch.values().flatten() {
-            self.get(BLOB, &file.data)?;
+        for (path, file) in &patch {
+            if let Some(file) = file {
+                self.get(BLOB, &file.data)
+                    .map_err(|e| crate::gap::Missing::decision(e, Some(path)))?;
+            }
         }
         Ok(Some(patch))
     }
@@ -224,13 +262,22 @@ impl Repo {
             ticket.plan.patch.extend(self.store_answer(automatic)?);
             tx.commit()?;
         }
-        let groups = self.decision_groups(&ticket)?;
+        let groups = self.decision_groups(&ticket, false)?;
         let tx = self.lock_decisions(&ticket, epoch)?;
         let mut answered = Patch::new();
         if self.may_reuse_answer(&ticket.item.request)? {
             for (key, group) in &groups {
-                if let Some(patch) = self.group_answer(key, group)? {
-                    answered.extend(patch);
+                match self.group_answer(key, group) {
+                    Err(e) if e.is::<crate::gap::Missing>() => {
+                        // An independent advance may have invalidated the
+                        // original ticket without changing this group's key.
+                        // Persist only a fresh ticket, never a partial answer.
+                        let id =
+                            self.put_json(TICKET, &(&ticket, groups.keys().collect::<Vec<_>>()))?;
+                        tx.commit()?;
+                        return Err(crate::gap::Need::for_operation(e, "reuse-answer", &id));
+                    }
+                    found => answered.extend(found?.into_iter().flatten()),
                 }
             }
         }
@@ -267,12 +314,7 @@ impl Repo {
         ticket_id: &str,
         answer: &Answer,
     ) -> Result<()> {
-        let (tx, mut ticket, groups) = self.open_decisions(request, ticket_id)?;
-        ensure!(self.may_reuse_answer(request)?, "inactive answer");
-        ensure!(
-            !answer.is_empty() && answer.keys().all(|p| ticket.plan.paths.contains_key(p)),
-            "expected disputed paths only"
-        );
+        let (tx, mut ticket, groups) = self.open_decisions(request, ticket_id, Some(answer))?;
         let patch = self.store_answer(answer)?;
         for (key, group) in groups {
             if !group.keys().any(|p| patch.contains_key(p)) {
@@ -301,7 +343,8 @@ impl Repo {
         // A contradictory file/directory choice must not poison an immutable
         // key. Validate the proposed tree without creating a merge or candidate.
         ticket.plan.patch.extend(patch);
-        self.patch(&self.commit(&ticket.left)?.snapshot, &ticket.plan.patch)?;
+        self.patch_version(&ticket.left, &ticket.plan.patch)
+            .map_err(|e| crate::gap::Need::for_operation(e, "answer", ticket_id))?;
         #[cfg(feature = "hub-trials")]
         crate::hub::trials::gate("in-answer");
         tx.commit()?;
@@ -311,11 +354,15 @@ impl Repo {
     }
 
     pub(crate) fn decision_info(&self, request: &str, ticket_id: &str) -> Result<Value> {
-        let (tx, ticket, groups) = self.open_decisions(request, ticket_id)?;
+        let (tx, ticket, groups) = self.open_decisions(request, ticket_id, None)?;
         let allowed = self.may_reuse_answer(request)?;
         let mut paths = BTreeMap::new();
         for (key, group) in groups {
-            let answered = allowed && self.group_answer(&key, &group)?.is_some();
+            let answered = allowed
+                && self
+                    .group_answer(&key, &group)
+                    .map_err(|e| crate::gap::Need::for_operation(e, "reuse-answer", ticket_id))?
+                    .is_some();
             for (path, identities) in group {
                 let kind = ticket.plan.paths[&path].kind;
                 paths.insert(

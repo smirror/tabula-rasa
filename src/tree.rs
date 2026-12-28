@@ -101,12 +101,15 @@ impl Repo {
         })
     }
     pub(crate) fn patch(&self, root: &str, patch: &Patch) -> Result<Id> {
-        self.patch_inner(root, patch, None)
+        self.patch_inner(root, patch, None, None)
+    }
+    pub(crate) fn patch_version(&self, version: &str, patch: &Patch) -> Result<Id> {
+        self.patch_inner(&self.commit(version)?.snapshot, patch, None, Some(version))
     }
     pub(crate) fn prepare_patch(&self, root: &str, patch: &Patch) -> Result<(Id, PendingPatch)> {
         self.count(|s| s.path_lookups += patch.len() as u64);
         let mut pending = PendingPatch::default();
-        let snapshot = self.patch_inner(root, patch, Some(&mut pending))?;
+        let snapshot = self.patch_inner(root, patch, Some(&mut pending), None)?;
         Ok((snapshot, pending))
     }
     fn patch_inner(
@@ -114,9 +117,10 @@ impl Repo {
         root: &str,
         patch: &Patch,
         pending: Option<&mut PendingPatch>,
+        version: Option<&str>,
     ) -> Result<Id> {
         let edits: Vec<_> = patch.iter().map(|(p, f)| (p.as_str(), f)).collect();
-        self.update_node(Some(root), &edits, 0, pending)?
+        self.update_node(Some(root), &edits, 0, pending, version)?
             .context("missing root")
     }
     fn update_node(
@@ -125,8 +129,16 @@ impl Repo {
         mut edits: &[Edit<'_>],
         depth: usize,
         mut pending: Option<&mut PendingPatch>,
+        version: Option<&str>,
     ) -> Result<Option<Id>> {
-        let mut n = id.map(|k| self.node(k)).transpose()?.unwrap_or_default();
+        let mut n = id
+            .map(|k| self.node(k))
+            .transpose()
+            .map_err(|e| {
+                let prefix = edits.first().map_or("", |(path, _)| &path[..depth]);
+                crate::gap::Missing::locate(e, version, prefix)
+            })?
+            .unwrap_or_default();
         if pending.is_some()
             && id.is_some()
             && let Some((path, _)) = edits.first()
@@ -150,7 +162,13 @@ impl Repo {
             }
             let len = edits.partition_point(|(p, _)| p.as_bytes()[depth] == edge);
             let old = n.children.get(&edge).map(String::as_str);
-            match self.update_node(old, &edits[..len], depth + 1, pending.as_deref_mut())? {
+            match self.update_node(
+                old,
+                &edits[..len],
+                depth + 1,
+                pending.as_deref_mut(),
+                version,
+            )? {
                 Some(child) => {
                     n.children.insert(edge, child);
                 }

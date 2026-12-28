@@ -225,7 +225,9 @@ impl Repo {
             answer.keys().all(|p| scope.contains(p)),
             "outside owner correction scope"
         );
-        let next = self.correct(id, answer)?;
+        let next = self
+            .correct(id, answer)
+            .map_err(|e| crate::gap::Need::for_operation(e, "correct", id))?;
         let tx = self.write()?;
         self.check_attempt(id, attempt)?;
         let mut answered: Vec<String> = serde_json::from_str(&self.db.query_row(

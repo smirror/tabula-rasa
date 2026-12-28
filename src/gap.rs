@@ -22,6 +22,18 @@ impl Missing {
         }
     }
 
+    /// A saved answer belongs to a decision, not to either input version.
+    pub(crate) fn decision(mut error: anyhow::Error, path: Option<&str>) -> anyhow::Error {
+        if let Some(m) = error.downcast_mut::<Self>() {
+            if let Some(path) = path {
+                m.prefix = Some(path.into());
+            } else {
+                m.kind = "decision".into();
+            }
+        }
+        error
+    }
+
     pub(crate) fn locate(
         mut error: anyhow::Error,
         at: Option<&str>,
@@ -100,10 +112,10 @@ impl Need {
         valid(&self.boundary)
             && valid(&self.object)
             && self.version.as_deref().is_none_or(valid)
-            && matches!(
+            && (matches!(
                 self.kind.as_str(),
                 "commit" | "node" | "blob" | "rewrite-intent"
-            )
+            ) || (self.operation == "reuse-answer" && self.kind == "decision"))
             && self.prefix.as_ref().is_none_or(|p| {
                 p.len() <= 240 && p.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
             })

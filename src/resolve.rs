@@ -363,7 +363,7 @@ impl Repo {
         right: &str,
         patch: &Patch,
     ) -> Result<Id> {
-        let snapshot = self.patch(&self.commit(left)?.snapshot, patch)?;
+        let snapshot = self.patch_version(left, patch)?;
         self.put_json(
             COMMIT,
             &Commit {
@@ -553,7 +553,7 @@ impl Repo {
         }
         ensure!(covered, "outside failed check");
         let root = self.commit(&candidate.head)?.snapshot;
-        let snapshot = self.patch(&root, &self.store_answer(answer)?)?;
+        let snapshot = self.patch_version(&candidate.head, &self.store_answer(answer)?)?;
         ensure!(snapshot != root, "unchanged correction");
         candidate.head = self.put_json(
             COMMIT,

@@ -87,6 +87,7 @@ impl Repo {
     // at the previous check. Missing edges and unavailable nodes differ.
     fn list_inputs(
         &self,
+        head: &str,
         snapshot: &str,
         prefix: &str,
         paths: &mut BTreeSet<String>,
@@ -94,7 +95,9 @@ impl Repo {
         check_path(prefix.strip_suffix('/').unwrap_or(prefix))?;
         let mut root = snapshot.to_owned();
         for (offset, edge) in prefix.bytes().enumerate() {
-            let node = self.node(&root)?;
+            let node = self
+                .node(&root)
+                .map_err(|e| crate::gap::Missing::locate(e, Some(head), &prefix[..offset]))?;
             node.validate_at(&prefix[..offset])?;
             let Some(child) = node.children.get(&edge) else {
                 return Ok(());
@@ -103,7 +106,9 @@ impl Repo {
         }
         let mut pending = vec![(prefix.to_owned(), root)];
         while let Some((name, id)) = pending.pop() {
-            let node = self.node(&id)?;
+            let node = self
+                .node(&id)
+                .map_err(|e| crate::gap::Missing::locate(e, Some(head), &name))?;
             node.validate_at(&name)?;
             if node.file.is_some() {
                 self.count(|s| s.paths_enumerated += 1);
@@ -154,7 +159,7 @@ impl Repo {
             "explicit inputs required"
         );
         for prefix in &rule.prefixes {
-            self.list_inputs(&snapshot, prefix, &mut paths)?;
+            self.list_inputs(head, &snapshot, prefix, &mut paths)?;
         }
         let inputs: Vec<_> = paths.into_iter().collect();
         let mut evidence = Evidence::new();
