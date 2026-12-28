@@ -1,5 +1,7 @@
 //! Contracts shared by the reference model and the persistent implementation.
 mod cert;
+mod discovery;
+pub use discovery::Discovery;
 mod fetch;
 mod history;
 mod integrate;
