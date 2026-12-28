@@ -54,6 +54,11 @@ enum Cmd {
         id: String,
         root: PathBuf,
     },
+    /// Plan cache reclamation. Only --apply TOKEN evicts certificates and compacts.
+    Gc {
+        #[arg(long)]
+        apply: Option<String>,
+    },
     /// Bypass completeness certificates and verify all dependencies.
     Audit {
         id: String,
@@ -341,6 +346,10 @@ fn main() -> Result<()> {
             };
             snapshot.expand(&repo, &root, &paths)
         }
+        Cmd::Gc { apply } => print(match apply {
+            Some(token) => repo.gc_apply(&token)?,
+            None => repo.gc_plan()?,
+        }),
         Cmd::Audit { id } => repo.audit_full(&id),
         Cmd::ArchiveLocal { id, destination } => print(repo.archive_local(&id, destination)?),
         Cmd::Send { id, bundle } => {
