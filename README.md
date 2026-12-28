@@ -7,6 +7,7 @@
 - [P8 差分同期・中断再開と作業開始から全体復元までのCLI例](docs/p8.md)
 - [P9 部分レプリカのまま記録・提出・競合解消](docs/p9.md)・[性能判定と制約](docs/p9-results.md)
 - [P10 大規模な完全転送・共有先の並行提出](docs/p10.md)
+- [P11 ファイル履歴の部分取得・版間差分・作業ファイルの状態](docs/p11.md)
 - `cargo test`：選択記録、失敗時の全体状態、部分取得を含むテスト
 - `cargo run --release --example baseline`：全件 map を複製する参照モデルの時間（永続化・I/O なし）
 
