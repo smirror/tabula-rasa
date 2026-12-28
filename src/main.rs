@@ -91,6 +91,14 @@ enum Cmd {
         proof: String,
         request: String,
     },
+    /// Walk scoped document links and the optional deps.list at a fixed commit.
+    Discover {
+        source: PathBuf,
+        id: String,
+        scope: String,
+        #[arg(required = true)]
+        documents: Vec<String>,
+    },
     /// Fetch just the given paths, their proofs and their contents.
     FetchPaths {
         source: PathBuf,
@@ -231,6 +239,17 @@ fn main() -> Result<()> {
         } => print(repo.verify_inputs(&id, &paths, &absent, &command)?),
         Cmd::Proof { id } => print(repo.verification(&id)?),
         Cmd::Adopt { proof, request } => print(repo.adopt(&proof, &request)?),
+        Cmd::Discover {
+            source,
+            id,
+            scope,
+            documents,
+        } => {
+            let remote = Repo::open(source)?;
+            let mut scan = tabula_rasa::Discovery::new(&repo, &id, &scope, &documents)?;
+            while !scan.step(&repo, &remote)? {}
+            print(scan)
+        }
         Cmd::FetchPaths { source, id, paths } => {
             repo.fetch_paths(&Repo::open(source)?, &id, &paths)
         }
