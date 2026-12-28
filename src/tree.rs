@@ -2,7 +2,7 @@
 //! Batch path copying writes each affected prefix at most once.
 use crate::{
     File, Id, Repo,
-    store::{BLOB, NODE},
+    store::{BLOB, NODE, Prepared},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -43,7 +43,15 @@ mod cases;
 
 pub type Index = BTreeMap<String, File<Id>>;
 pub(crate) type Patch = BTreeMap<String, Option<File<Id>>>;
-type Edit<'a> = (&'a [u8], &'a Option<File<Id>>);
+type Edit<'a> = (&'a str, &'a Option<File<Id>>);
+
+/// A scoped record needs both the old file proofs and the new path copies.
+/// Collect them in one walk, without inserting anything before confirmation.
+#[derive(Default)]
+pub(crate) struct PendingPatch {
+    pub before: Patch,
+    pub nodes: Vec<Prepared>,
+}
 
 impl Repo {
     pub(crate) fn node(&self, id: &str) -> Result<Node> {
@@ -76,28 +84,56 @@ impl Repo {
         })
     }
     pub(crate) fn patch(&self, root: &str, patch: &Patch) -> Result<Id> {
-        let edits: Vec<_> = patch.iter().map(|(p, f)| (p.as_bytes(), f)).collect();
-        self.update_node(Some(root), &edits, 0)?
-            .map_or_else(|| self.put_json(NODE, &Node::default()), Ok)
+        self.patch_inner(root, patch, None)
+    }
+    pub(crate) fn prepare_patch(&self, root: &str, patch: &Patch) -> Result<(Id, PendingPatch)> {
+        self.count(|s| s.path_lookups += patch.len() as u64);
+        let mut pending = PendingPatch::default();
+        let snapshot = self.patch_inner(root, patch, Some(&mut pending))?;
+        Ok((snapshot, pending))
+    }
+    fn patch_inner(
+        &self,
+        root: &str,
+        patch: &Patch,
+        pending: Option<&mut PendingPatch>,
+    ) -> Result<Id> {
+        let edits: Vec<_> = patch.iter().map(|(p, f)| (p.as_str(), f)).collect();
+        self.update_node(Some(root), &edits, 0, pending)?
+            .context("missing root")
     }
     fn update_node(
         &self,
         id: Option<&str>,
         mut edits: &[Edit<'_>],
         depth: usize,
+        mut pending: Option<&mut PendingPatch>,
     ) -> Result<Option<Id>> {
         let mut n = id.map(|k| self.node(k)).transpose()?.unwrap_or_default();
-        if let Some((p, file)) = edits.first()
+        if pending.is_some()
+            && id.is_some()
+            && let Some((path, _)) = edits.first()
+        {
+            n.validate_at(&path[..depth])?;
+        }
+        if let Some(&(p, file)) = edits.first()
             && p.len() == depth
         {
-            n.file = (*file).clone();
+            if let Some(proof) = &mut pending {
+                ensure!(!n.children.contains_key(&b'/'), "directory: {p}");
+                proof.before.insert(p.to_owned(), n.file.take());
+            }
+            n.file = file.clone();
             edits = &edits[1..];
         }
         while let Some((p, _)) = edits.first() {
-            let edge = p[depth];
-            let len = edits.partition_point(|(p, _)| p[depth] == edge);
+            let edge = p.as_bytes()[depth];
+            if pending.is_some() {
+                ensure!(edge != b'/' || n.file.is_none(), "file is an ancestor: {p}");
+            }
+            let len = edits.partition_point(|(p, _)| p.as_bytes()[depth] == edge);
             let old = n.children.get(&edge).map(String::as_str);
-            match self.update_node(old, &edits[..len], depth + 1)? {
+            match self.update_node(old, &edits[..len], depth + 1, pending.as_deref_mut())? {
                 Some(child) => {
                     n.children.insert(edge, child);
                 }
@@ -111,10 +147,20 @@ impl Repo {
             n.file.is_none() || !n.children.contains_key(&b'/'),
             "file/directory conflict"
         );
-        if n.file.is_none() && n.children.is_empty() {
+        if depth != 0 && n.file.is_none() && n.children.is_empty() {
             return Ok(None);
         }
-        Ok(Some(self.put_json(NODE, &n)?))
+        if let Some(proof) = pending {
+            let object = Prepared::new(NODE, serde_json::to_vec(&n)?)?;
+            let next = object.id().clone();
+            // Already read and verified this exact node in the pinned epoch.
+            if id != Some(next.as_str()) {
+                proof.nodes.push(object);
+            }
+            Ok(Some(next))
+        } else {
+            Ok(Some(self.put_json(NODE, &n)?))
+        }
     }
     /// Compare just the two versions' differences. An unchanged edge is
     /// inherited, not a claim that its contents are locally available.

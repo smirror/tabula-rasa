@@ -1,8 +1,10 @@
-//! cargo run --locked --release --example p9_record -- 4000 2 4 --trials 5
+//! cargo run --locked --release --example p9_record -- 4000 2 4 --api p9 --trials 5
+//! P9_SEED optionally names a persistent hub DB. Use a separate path per N.
 //! stdout: JSONL. W independent partial replicas, one closed loop per replica.
 //! Only the hub retains history. Each worker fetches K paths at its tip once.
 //! elapsed_us: first work::read through durable reply, excluding editor writes.
 //! record_us includes reread_us, lock_wait_us and SQLite VFS writes/syncs.
+//! P9 fuses confirmation into record_us (see stats.record_prepare_us).
 use anyhow::{Result, ensure};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
@@ -22,6 +24,7 @@ const HISTORY: usize = 32;
 #[serde(rename_all = "lowercase")]
 enum Api {
     P8,
+    P9,
 }
 
 #[derive(Parser, Serialize)]
@@ -250,31 +253,38 @@ impl Worker {
             m.file_read_bytes += file.data.len();
             Ok(file)
         };
-        match api {
+        let start = Instant::now();
+        let edits = self
+            .paths
+            .iter()
+            .map(|p| Ok(Change::Put(p.clone(), read(p)?)))
+            .collect::<Result<_>>();
+        m.read_us = start.elapsed().as_micros();
+        let mut reread = Duration::ZERO;
+        let reread_file = |p: &str| {
+            let t = Instant::now();
+            let f = read(p);
+            reread += t.elapsed();
+            f
+        };
+        let start;
+        let result = match api {
             Api::P8 => {
-                let start = Instant::now();
-                let edits = self
-                    .paths
-                    .iter()
-                    .map(|p| Ok(Change::Put(p.clone(), read(p)?)))
-                    .collect::<Result<_>>();
-                m.read_us = start.elapsed().as_micros();
-                let start = Instant::now();
+                let confirm = Instant::now();
                 let plan = repo.confirm("task", edits?);
-                m.confirm_us = start.elapsed().as_micros();
-                let mut reread = Duration::ZERO;
-                let start = Instant::now();
-                let result = repo.record(&plan?, &[], request, "update", |p| {
-                    let t = Instant::now();
-                    let f = read(p);
-                    reread += t.elapsed();
-                    f
-                });
-                m.record_us = start.elapsed().as_micros();
-                m.reread_us = reread.as_micros();
-                result
+                m.confirm_us = confirm.elapsed().as_micros();
+                start = Instant::now();
+                repo.record(&plan?, &[], request, "update", reread_file)
             }
-        }
+            Api::P9 => {
+                start = Instant::now();
+                let expected = repo.tip("task")?;
+                repo.record_fast("task", &expected, edits?, request, "update", reread_file)
+            }
+        };
+        m.record_us = start.elapsed().as_micros();
+        m.reread_us = reread.as_micros();
+        result
     }
     fn run(&self, repo: &Repo, cell: &Cell, gate: &Barrier) -> Vec<Sample> {
         let mut rows = Vec::with_capacity(cell.rounds);
@@ -441,8 +451,19 @@ fn main() -> Result<()> {
         .prefix(&format!("record-{}-", std::process::id()))
         .tempdir_in("target/p9")?;
     let start = Instant::now();
-    let source = Repo::init(tmp.path().join("source"))?;
-    let base = seed(&source, cell.n)?;
+    let hub = std::env::var_os("P9_SEED")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tmp.path().join("source"));
+    let (source, base) = if hub.try_exists()? {
+        let source = Repo::open(&hub)?;
+        let tip = source.tip("work")?;
+        ensure!(tip.generation == HISTORY as i64, "incomplete hub history");
+        (source, tip.head)
+    } else {
+        let source = Repo::init(&hub)?;
+        let base = seed(&source, cell.n)?;
+        (source, base)
+    };
     println!(
         "{}",
         json!({"op":"seed","cell":cell,"hub_history":HISTORY,"elapsed_us":start.elapsed().as_micros(),"sqlite":rusqlite::version(),
