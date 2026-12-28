@@ -11,8 +11,20 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS certified (id TEXT PRIMARY KEY, kind TEXT NOT NULL, epoch INTEGER NOT NULL) WITHOUT ROWID;
         CREATE TRIGGER IF NOT EXISTS invalidate_update AFTER UPDATE ON objects BEGIN UPDATE integrity_epoch SET value=value+1; END;
         CREATE TRIGGER IF NOT EXISTS invalidate_delete AFTER DELETE ON objects BEGIN UPDATE integrity_epoch SET value=value+1; END;
-        CREATE TRIGGER IF NOT EXISTS invalidate_replace AFTER INSERT ON objects WHEN EXISTS(SELECT 1 FROM certified WHERE id=NEW.id) BEGIN UPDATE integrity_epoch SET value=value+1; END;
     ")?;
+    // REPLACE may suppress the implicit DELETE trigger. Before insertion the
+    // old object is still present, even if its own certificate was never
+    // persisted. Check the object table, not the partial certificate set.
+    // Bump the epoch once when upgrading stores with the old trigger.
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='guard_replacement')",[],|r|r.get::<_,bool>(0))? {
+        db.execute_batch("SAVEPOINT install_guard;
+            DROP TRIGGER IF EXISTS invalidate_replace;
+            CREATE TRIGGER IF NOT EXISTS guard_replacement BEFORE INSERT ON objects
+              WHEN EXISTS(SELECT 1 FROM objects WHERE id=NEW.id)
+              BEGIN UPDATE integrity_epoch SET value=value+1; END;
+            UPDATE integrity_epoch SET value=value+1;
+            RELEASE install_guard;")?;
+    }
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM integrity_epoch)", [], |r| {
         r.get::<_, bool>(0)
     })? {

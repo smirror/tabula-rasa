@@ -157,7 +157,9 @@ impl Repo {
         let id = digest(kind, body);
         let count = self
             .db
-            .prepare_cached("INSERT OR IGNORE INTO objects VALUES(?,?,?)")?
+            // Skip duplicates before INSERT: even an ignored row would run
+            // the BEFORE INSERT replacement guard and invalidate other readers.
+            .prepare_cached("INSERT INTO objects SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)")?
             .execute(params![id, kind, body])?;
         if count == 0 {
             // A duplicate is safe only if the old bytes still match their address.
