@@ -103,6 +103,29 @@ impl fmt::Display for Need {
 }
 impl std::error::Error for Need {}
 
+impl crate::Repo {
+    /// Comparisons can read a blob directly, without retaining the version
+    /// which supplied it. Recover the location only on the exceptional path.
+    /// Never guess that an unlocated object belongs to the submitted side.
+    pub(crate) fn comparison_failure(
+        &self,
+        error: anyhow::Error,
+        left: &str,
+        right: &str,
+    ) -> anyhow::Error {
+        if self.hub_guard.get().is_some() && error.is::<Missing>() {
+            for boundary in [left, right] {
+                if let Err(gap) = self.audit_full(boundary)
+                    && gap.is::<Missing>()
+                {
+                    return Need::for_operation(gap, "compare", boundary);
+                }
+            }
+        }
+        error
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

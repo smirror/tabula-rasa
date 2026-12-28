@@ -135,14 +135,22 @@ impl Repo {
                         };
                         let old = self.commit(parent)?.snapshot;
                         let mut seen = BTreeSet::new();
+                        let lookup = |version: &str, root: &str, path: &str| {
+                            self.lookup_with(root, path, true, |key, prefix| {
+                                self.node(key).map_err(|e| {
+                                    crate::gap::Missing::locate(e, Some(version), prefix)
+                                })
+                            })
+                        };
                         for (from, to) in edges {
-                            let source = self.lookup(&old, from)?.context("absent move source")?;
+                            let source =
+                                lookup(parent, &old, from)?.context("absent move source")?;
                             ensure!(
                                 seen.insert(from)
                                     && seen.insert(to)
-                                    && self.lookup(&old, to)?.is_none()
-                                    && self.lookup(&c.snapshot, from)?.is_none()
-                                    && self.lookup(&c.snapshot, to)? == Some(source),
+                                    && lookup(parent, &old, to)?.is_none()
+                                    && lookup(&id, &c.snapshot, from)?.is_none()
+                                    && lookup(&id, &c.snapshot, to)? == Some(source),
                                 "invalid move {from} -> {to}"
                             );
                         }

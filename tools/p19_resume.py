@@ -10,6 +10,8 @@ from contextlib import closing
 from pathlib import Path
 
 from p16_service import Lab
+from p17_cases import change
+from p17_flow import answer
 
 
 class Probe(Lab):
@@ -18,6 +20,11 @@ class Probe(Lab):
     def observe_frames(self, who, args, remote, result, metrics, stderr):
         self.gap = None
         if metrics["exit"] and remote:
+            stderr = b"\n".join(
+                line
+                for line in stderr.splitlines()
+                if not line.startswith(b"trial-frame ")
+            )
             marker = b"Error: hub needs "
             if stderr.startswith(marker):
                 self.gap = json.loads(stderr[len(marker) :])
@@ -69,17 +76,24 @@ def exercise(lab, case):
     lab.policy["members"]["b"]["grants"] = ["submit"]
     lab.policy["members"]["c"]["grants"] = ["read"]
     lab.configure()
-    seed = lab.seed({"check": b"ok", "dir/x": b"base", "unrelated": b"U" * 1048576})
+    rename = case == "move-node"
+    path = "dir/old" if rename else "dir/x"
+    seed = lab.seed({"check": b"ok", path: b"base", "unrelated": b"U" * 1048576})
     base = seed["head"]
     lab.start()
-    one = lab.work("a", base, {"dir/x": b"one"})
+    one = (
+        change(lab, "a", base, "move", "--rename", "dir/old:dir/x")
+        if rename
+        else lab.work("a", base, {"dir/x": b"one"})
+    )
     if case == "rewrite-intent":
         one = lab.cli("a", "rewrite", "job", one, "1", "revise", "amend", "revised")[
             "head"
         ]
     two = lab.save("a", "job", "two", {"dir/x": b"two"})
     lab.stop()
-    obj, prefix = fixture(lab, case, one)
+    kind = "node" if rename else case
+    obj, prefix = fixture(lab, kind, one)
     lab.start()
     h = lab.hub
     assert h("op", "tip") == seed
@@ -92,7 +106,7 @@ def exercise(lab, case):
     expected = {
         "boundary": one,
         "operation": "submit",
-        "kind": case,
+        "kind": kind,
         "object": obj,
         "version": one if prefix else None,
         "prefix": prefix,
@@ -129,7 +143,7 @@ def exercise(lab, case):
     # Only the missing series from the known ancestor is requested. Then
     # repeat the original operations, including their original request names.
     first = lab.rpc("a", "push", base, one, "first")
-    assert first["complete"] and first["blob_bytes"] == 3
+    assert first["complete"] and first["blob_bytes"] == (0 if rename else 3)
     receipt = h("a", "submit", one, "job")
     assert receipt["adopted"] is None and receipt["submission"]["source"] == one
     assert h("a", "submit", one, "job") == receipt
@@ -164,7 +178,10 @@ def exercise(lab, case):
     assert (lab.root / "a/dir/x").read_bytes() == b"two"
     assert lab.rpc("op2", "pull", two, "audit")["complete"]
     lab.stop()
-    for head, label, value in [(one, "prior", b"one"), (two, "last", b"two")]:
+    for head, label, value in [
+        (one, "prior", b"base" if rename else b"one"),
+        (two, "last", b"two"),
+    ]:
         lab.cli("op2", "audit", head)
         lab.cli("op2", "restore-all", head, label)
         assert (lab.root / "op2" / label / "dir/x").read_bytes() == value
@@ -184,19 +201,153 @@ def exercise(lab, case):
     }
 
 
+def partial_copy(lab, missing):
+    # Populate a *new*, isolated test replica from an offline synthetic DB.
+    # The source stays intact; never copy completeness certificates to it.
+    assert lab.server is None
+    folder = lab.root / "hub"
+    origin = lab.root / "offline-full"
+    folder.rename(origin)
+    folder.mkdir()
+    with (
+        closing(sqlite3.connect(f"file:{origin}/repo?mode=ro", uri=True)) as src,
+        closing(sqlite3.connect(folder / "repo")) as dest,
+    ):
+        assert src.execute("PRAGMA user_version").fetchone() == (2,)
+        dest.execute("PRAGMA journal_mode=WAL")
+        dest.execute("PRAGMA user_version=2")
+        ddl = list(
+            src.execute(
+                "SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type='table' DESC"
+            )
+        )
+        for kind, name, sql in ddl:
+            dest.execute(sql)
+            if kind != "table" or name == "certified":
+                continue
+            assert name.replace("_", "").isalnum()
+            rows = src.execute(f'SELECT * FROM "{name}"')
+            bind = ",".join("?" for _ in rows.description)
+            dest.executemany(
+                f'INSERT INTO "{name}" VALUES({bind})',
+                (row for row in rows if name != "objects" or row[0] != missing),
+            )
+        assert not dest.execute(
+            "SELECT 1 FROM objects WHERE id=?", [missing]
+        ).fetchone()
+        dest.commit()
+
+
+def compare_gap(lab, case):
+    seed = lab.seed({"check": b"ok", "x": b"base", "large": b"X" * 1048576})
+    base = seed["head"]
+    lab.start()
+    h = lab.hub
+    heads = {}
+    for who in ["b", "a"]:
+        head = lab.work(who, base, {"x": who.encode()})
+        heads[who] = head
+        assert lab.rpc(who, "push", base, head, "deliver")["complete"]
+        assert h(who, "submit", head, "job")["adopted"] is None
+        if who == "b":
+            prior = h("op", "settle", "hub/b/job", "first")["adopted"]
+            assert prior["head"] == head
+    lab.stop()
+    peer = "b" if case == "left-blob" else "a"
+    missing = lab.scalar(
+        "hub",
+        f"SELECT id FROM objects WHERE kind='blob' AND data=x'{peer.encode().hex()}'",
+    )
+    partial_copy(lab, missing)
+    lab.start()
+    assert h("op", "tip") == prior
+    expected = {
+        "boundary": heads[peer],
+        "operation": "compare",
+        "kind": "blob",
+        "object": missing,
+        "version": heads[peer],
+        "prefix": "x",
+    }
+    h("c", "inspect", "job", fail=True)
+    assert lab.gap is None
+    h("c", "select", "hub/a/job", fail=True)
+    assert lab.gap is None
+    for who, args in [
+        ("a", ["inspect", "job"]),
+        ("op", ["select", "hub/a/job"]),
+        ("op", ["prepare"]),
+    ]:
+        h(who, *args, fail=True)
+        assert lab.gap == expected, (case, who, args[0])
+    assert h("a", "status", "job")["adopted"] is None and h("op", "tip") == prior
+    sent = lab.rpc(peer, "push", base, heads[peer], "supplement")
+    assert sent["complete"] and sent["blobs"] == sent["blob_bytes"] == 1
+    assert h("a", "submit", heads["a"], "job")["adopted"] is None
+    seen = h("a", "inspect", "job")["conflict"]
+    assert set(seen["paths"]) == {"x"}
+    assert [
+        bytes(seen["paths"]["x"][s]["data"]) for s in ["base", "left", "right"]
+    ] == [b"base", b"b", b"a"]
+    assert h("a", "answer", "job", seen["id"], answer("x", b"b+a"))["accepted"]
+    selected = h("op", "select", "hub/a/job")
+    assert selected["reused"] == ["hub/a/job"]
+    proof = h("op", "check", selected["candidate"])["proof"]
+    assert h("op", "tip") == prior
+    tip = h("op", "publish", proof, "second")
+    assert tip["generation"] == prior["generation"] + 1
+    assert (
+        h("a", "status", "job")["adopted"] == tip
+        and h("b", "status", "job")["adopted"] == prior
+    )
+    assert lab.rpc("op2", "pull", tip["head"], "audit")["complete"]
+    lab.stop()
+    for label, head, want in [
+        ("left", heads["b"], b"b"),
+        ("right", heads["a"], b"a"),
+        ("final", tip["head"], b"b+a"),
+    ]:
+        lab.cli("op2", "audit", head)
+        lab.cli("op2", "restore-all", head, label)
+        assert (lab.root / "op2" / label / "x").read_bytes() == want
+    return {
+        "missing": case,
+        "exact_object_checked": True,
+        "prefix": "x",
+        "compare_gap": 3,
+        "non_disclosing_denials": 2,
+        "body_bytes": [sent["blob_bytes"]],
+        "verified_publications": 2,
+        "accepted": 2,
+        "restored": 3,
+    }
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("binary", type=Path)
     args = p.parse_args()
     assert __debug__
     cases = []
-    for kind in ("commit", "node", "blob", "rewrite-intent"):
+    for kind in (
+        "commit",
+        "node",
+        "blob",
+        "rewrite-intent",
+        "move-node",
+        "left-blob",
+        "right-blob",
+    ):
         start = time.monotonic()
         assert shutil.disk_usage(".").free > 10 * 2**30 and os.getloadavg()[0] < (
             os.cpu_count() or 1
         )
         with Probe.open(args.binary) as lab:
-            row = exercise(lab, kind)
+            row = (
+                compare_gap(lab, kind)
+                if kind.endswith("-blob")
+                else exercise(lab, kind)
+            )
         row["seconds"] = time.monotonic() - start
         assert row["seconds"] < 60
         cases.append(row)

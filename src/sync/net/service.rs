@@ -98,7 +98,10 @@ fn reply(repo: &Repo, session: &Session, call: Value) -> Result<Vec<u8>> {
         Ok(result) => HubReply::Success(result),
         // Only the operation which has checked ownership and grants can
         // construct a Need. Everything else still goes through Refused.
-        Err(e) => HubReply::Need(e.downcast::<crate::gap::Need>()?),
+        Err(e) => {
+            session.require("read")?;
+            HubReply::Need(e.downcast::<crate::gap::Need>()?)
+        }
     };
     // Bound serialization itself, not only the length sent to the client.
     let mut bytes = vec![0; HUB_REPLY];

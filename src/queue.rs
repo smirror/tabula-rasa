@@ -235,7 +235,11 @@ impl Repo {
                     continue;
                 }
                 report.rows_compared += 1;
-                let (b, next) = match self.combine(target, &head, &item.source, false)? {
+                let locate = |e| self.comparison_failure(e, &head, &item.source);
+                let (b, next) = match self
+                    .combine(target, &head, &item.source, false)
+                    .map_err(locate)?
+                {
                     Combination::Ready(b, next) => (b, next),
                     Combination::NoBase(issue) => {
                         report.conflicts.insert(item.request, issue.reason().into());
@@ -244,17 +248,20 @@ impl Repo {
                     Combination::Blocked(plan, automatic) => {
                         let b = plan.base.clone();
                         let reason = plan.reason(&head, &item.source);
-                        match self.review(
-                            Ticket {
-                                target: target.into(),
-                                expected: expected.clone(),
-                                left: head.clone(),
-                                prefix: chosen.clone(),
-                                item: item.clone(),
-                                plan,
-                            },
-                            &automatic,
-                        )? {
+                        match self
+                            .review(
+                                Ticket {
+                                    target: target.into(),
+                                    expected: expected.clone(),
+                                    left: head.clone(),
+                                    prefix: chosen.clone(),
+                                    item: item.clone(),
+                                    plan,
+                                },
+                                &automatic,
+                            )
+                            .map_err(locate)?
+                        {
                             Review::Reused(next) => {
                                 report.reused.push(item.request.clone());
                                 (b, next)
