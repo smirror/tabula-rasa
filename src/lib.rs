@@ -9,7 +9,7 @@ mod queue;
 mod sync;
 pub use history::{Edit, Rewrite};
 pub use queue::{Batch, Submission, SubmissionStatus};
-pub use sync::SyncReport;
+pub use sync::{SeriesReport, SyncReport};
 mod view;
 pub use integrate::{Candidate, PhaseStats, Verification};
 pub use view::View;

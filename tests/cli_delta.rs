@@ -1,15 +1,25 @@
-//! No library shortcuts: each step opens its own process and DB connection.
-use anyhow::Result;
-use serde_json::Value;
-use std::{fs, process::Command};
+//! Each CLI step opens its own process and DB connection.
+mod p9_support;
 
-#[test]
-fn scoped_work_to_restored_publication() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    let run = |db: &str, args: &[&str], ok: bool| -> Value {
+use anyhow::Result;
+use p9_support::{Expected, Model};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::Command,
+};
+use tabula_rasa::{File, Repo};
+
+fn cli(root: &Path) -> impl Fn(&str, &[&str], bool) -> Value {
+    let root = root.canonicalize().unwrap();
+    move |db, args, ok| {
         let out = Command::new(env!("CARGO_BIN_EXE_tabula-rasa"))
-            .current_dir(root)
+            .current_dir(&root)
+            .env("TMPDIR", &root)
             .args(["--db", db])
             .args(args)
             .output()
@@ -25,7 +35,14 @@ fn scoped_work_to_restored_publication() -> Result<()> {
         } else {
             serde_json::from_slice(&out.stdout).unwrap()
         }
-    };
+    }
+}
+
+#[test]
+fn scoped_work_to_restored_publication() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let run = cli(root);
     let hub = |args: &[&str]| run("hub", args, true);
     let dev = |args: &[&str]| run("dev", args, true);
     let save = |name: &str, v: Value| fs::write(root.join(name), serde_json::to_vec(&v).unwrap());
@@ -145,4 +162,263 @@ fn scoped_work_to_restored_publication() -> Result<()> {
     }
     assert_eq!(run("clean", &["tip", "main"], true), initial);
     Ok(())
+}
+
+// Follow only the permitted radix paths in the raw store, not Repo's lookup or
+// sync report. The insert counter never decreases, even if a fill is deleted.
+fn check_sparse(
+    path: &Path,
+    history: &[String],
+    paths: &[&str],
+    versions: &BTreeMap<String, Expected>,
+) -> Result<()> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut query = db.prepare("SELECT data FROM objects WHERE id=? AND kind=?")?;
+    let mut seen = BTreeSet::new();
+    let mut get = |id: &str, kind: &str| -> Result<Vec<u8>> {
+        seen.insert(id.to_owned());
+        Ok(query.query_row([id, kind], |row| row.get(0))?)
+    };
+    for (i, id) in history.iter().enumerate() {
+        let commit: Value = serde_json::from_slice(&get(id, "commit")?)?;
+        let root: Value =
+            serde_json::from_slice(&get(commit["snapshot"].as_str().unwrap(), "node")?)?;
+        if i == 0 {
+            continue; // empty init
+        }
+        for &path in paths {
+            let mut node = root.clone();
+            for edge in path.bytes() {
+                let child = node["children"][edge.to_string()].as_str().unwrap();
+                node = serde_json::from_slice(&get(child, "node")?)?;
+            }
+            let blob = get(node["file"]["data"].as_str().unwrap(), "blob")?;
+            assert_eq!(blob, versions[id].files[path].data, "{id}:{path}");
+        }
+    }
+    let counts: (i64, i64) = db.query_row(
+        "SELECT (SELECT count(*) FROM objects), n FROM object_bound",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let expected = seen.len() as i64;
+    assert_eq!(counts, (expected, expected), "{path:?}");
+    Ok(())
+}
+
+fn record(
+    root: &Path,
+    versions: &mut BTreeMap<String, Expected>,
+    db: &str,
+    parent: &str,
+    key: &str,
+    changes: Model,
+) -> Result<String> {
+    let run = cli(root);
+    let view = format!("view-{db}");
+    let task = if db == "hub" { "work" } else { "task" };
+    let mut args = vec!["check", task, &view];
+    for (path, file) in &changes {
+        let dest = root.join(&view).join(path);
+        fs::write(&dest, &file.data)?;
+        if file.executable {
+            fs::set_permissions(dest, fs::Permissions::from_mode(0o700))?;
+        }
+        args.push(path);
+    }
+    fs::write(
+        root.join("plan"),
+        serde_json::to_vec(&run(db, &args, true))?,
+    )?;
+    let tip = run(db, &["record", "plan", &view, key, key], true);
+    let head = tip["head"].as_str().unwrap().to_owned();
+    let mut files = if versions.is_empty() {
+        Model::new()
+    } else {
+        versions[parent].files.clone()
+    };
+    files.extend(changes);
+    let expected = Expected {
+        files,
+        parents: vec![parent.into()],
+        operation: key.into(),
+        renames: Some(vec![]),
+    };
+    assert!(versions.insert(head.clone(), expected).is_none());
+    Ok(head)
+}
+
+#[test]
+fn partial_submissions_preserve_both_histories_without_backfill() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let run = cli(root);
+    let hub = |args: &[&str]| run("hub", args, true);
+    let init = hub(&["init"])["head"].as_str().unwrap().to_owned();
+    for db in ["A", "B", "C"] {
+        assert_eq!(run(db, &["init"], true)["head"], init);
+    }
+    fs::rename(root.join("C"), root.join("offline"))?;
+
+    let publish = |head: &str, key: &str, script: &str| {
+        let status = ["status", "main", key];
+        assert!(hub(&status).is_null());
+        let mut receipt = hub(&["submit", "main", head, key]);
+        assert_eq!(receipt["submission"]["source"], head);
+        assert!(receipt["adopted"].is_null());
+        assert_eq!(hub(&status), receipt);
+        let batch = hub(&["batch", "main"]);
+        assert_eq!(batch["included"], json!([key]));
+        let proof = hub(&[
+            "verify",
+            batch["candidate"].as_str().unwrap(),
+            "docs/a.md",
+            "docs/b.md",
+            "peer",
+            "--",
+            "/bin/sh",
+            "-ec",
+            script,
+        ]);
+        let tip = hub(&["adopt", proof.as_str().unwrap(), &format!("adopt-{key}")]);
+        assert_eq!(hub(&["tip", "main"]), tip);
+        receipt["adopted"] = tip.clone();
+        assert_eq!(hub(&status), receipt);
+        tip["head"].as_str().unwrap().to_owned()
+    };
+
+    fs::create_dir_all(root.join("view-hub/docs"))?;
+    fs::create_dir(root.join("view-hub/u"))?;
+    let text = |s: &str| File::plain(s.as_bytes().to_vec());
+    let mut seed = Model::from([
+        ("docs/a.md".into(), text("old document")),
+        ("docs/b.md".into(), text("note")),
+        ("docs/pic".into(), File::plain(vec![255, 0, 128])),
+        ("docs/deps.list".into(), text("config\n")),
+        ("docs/config".into(), text("theme=blue")),
+        ("peer".into(), text("old peer")),
+        (
+            "large".into(),
+            File {
+                data: vec![11; 1 << 20],
+                executable: true,
+            },
+        ),
+    ]);
+    for i in seed.len()..4000 {
+        seed.insert(format!("u/{i:04}"), File::plain(i.to_le_bytes().to_vec()));
+    }
+    let mut versions = BTreeMap::new();
+    let mut base = record(root, &mut versions, "hub", &init, "seed", seed)?;
+    for i in 1..=8 {
+        let changes = Model::from([
+            ("docs/a.md".into(), text(&format!("base {i} ![pic](pic)"))),
+            ("peer".into(), text(&format!("peer {i}"))),
+        ]);
+        let key = format!("history-{i}");
+        base = record(root, &mut versions, "hub", &base, &key, changes)?;
+    }
+    assert_eq!(publish(&base, "base", "grep -qx 'peer 8' peer"), base);
+
+    let docs = [
+        "docs/a.md",
+        "docs/b.md",
+        "docs/config",
+        "docs/deps.list",
+        "docs/pic",
+    ];
+    let found = run(
+        "A",
+        &["discover", "hub", &base, "docs", "docs/a.md", "docs/b.md"],
+        true,
+    );
+    assert_eq!(found["paths"], json!(docs));
+    run("B", &["fetch-paths", "hub", &base, "peer"], true);
+    let initial = vec![init, base.clone()];
+    for (db, view, paths) in [("A", "view-A", &docs[..]), ("B", "view-B", &["peer"][..])] {
+        check_sparse(&root.join(db), &initial, paths, &versions)?;
+        run(db, &["branch", "task", &base], true);
+        let mut args = vec!["view", "task", view];
+        args.extend(paths);
+        run(db, &args, true);
+    }
+    let mut a = initial.clone();
+    let mut a_bytes = 0;
+    for i in 1..=3 {
+        let changes = Model::from([
+            ("docs/a.md".into(), text(&format!("edit {i} ![pic](pic)"))),
+            ("docs/b.md".into(), text(&format!("note {i}"))),
+        ]);
+        a_bytes += changes.values().map(|f| f.data.len()).sum::<usize>();
+        let key = format!("a-{i}");
+        let parent = a.last().unwrap();
+        a.push(record(root, &mut versions, "A", parent, &key, changes)?);
+        check_sparse(&root.join("A"), &a, &docs, &versions)?;
+    }
+    let mut b = initial;
+    let mut peer = text("independent");
+    peer.executable = true;
+    let b_bytes = peer.data.len();
+    let changes = Model::from([("peer".into(), peer.clone())]);
+    b.push(record(root, &mut versions, "B", &base, "b-1", changes)?);
+
+    let mut published = base.clone();
+    for (db, history, paths, bytes, script) in [
+        (
+            "B",
+            &b,
+            &["peer"][..],
+            b_bytes,
+            "grep -q '^base 8 ' docs/a.md && test -x peer && grep -qx independent peer",
+        ),
+        (
+            "A",
+            &a,
+            &docs[..],
+            a_bytes,
+            "grep -q '^edit 3 ' docs/a.md && grep -qx 'note 3' docs/b.md && test -x peer && grep -qx independent peer",
+        ),
+    ] {
+        let head = history.last().unwrap();
+        let sparse = || check_sparse(&root.join(db), history, paths, &versions);
+        sparse()?;
+        run("hub", &["sync", db, head, "probe"], false);
+        assert_eq!(hub(&["tip", "main"])["head"], published);
+        sparse()?;
+        let key = db.to_ascii_lowercase();
+        let sync = ["sync-since", db, &base, head, &key];
+        let transfer = hub(&sync);
+        assert_eq!(transfer["complete"], true);
+        assert_eq!(transfer["replay"], false);
+        assert_eq!(transfer["commits"], history.len() - 2);
+        assert_eq!(transfer["blob_bytes"], bytes);
+        assert!(transfer["manifest_bytes"].as_u64().unwrap() > 0);
+        let replay = hub(&sync);
+        assert_eq!(replay["complete"], true);
+        assert_eq!(replay["replay"], true);
+        assert_eq!(replay["blob_bytes"], 0);
+        sparse()?;
+        assert_eq!(hub(&["tip", "main"])["head"], published);
+        published = publish(head, &key, script);
+        if db == "B" {
+            assert_eq!(&published, head);
+        }
+        sparse()?;
+        fs::remove_file(root.join(db))?;
+    }
+    let mut files = versions[a.last().unwrap()].files.clone();
+    files.insert("peer".into(), peer);
+    let merge = Expected {
+        files,
+        parents: vec![b.last().unwrap().clone(), a.last().unwrap().clone()],
+        operation: "merge".into(),
+        renames: None,
+    };
+    assert!(versions.insert(published.clone(), merge).is_none());
+    p9_support::check(
+        &Repo::open(root.join("hub"))?,
+        &Repo::init(root.join("fresh"))?,
+        &published,
+        &versions,
+    )
 }

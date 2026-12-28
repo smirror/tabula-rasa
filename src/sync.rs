@@ -13,7 +13,9 @@ use std::{
 };
 
 mod delta;
+mod series;
 pub use delta::SyncReport;
+pub use series::SeriesReport;
 
 // Older clients cannot enforce mandatory history dependencies.
 const MAGIC: &[u8; 8] = b"TABULA02";
@@ -192,7 +194,9 @@ impl Repo {
         if let Some(epoch) = cached {
             // A fetch can append dependencies during the walk. If the bound
             // changed, leave no new certificates; the caller will count in full.
-            if self.within_closure_bound()? {
+            // A series being validated inside its admission transaction may
+            // read existing certificates but must not publish provisional ones.
+            if self.db.is_autocommit() && self.within_closure_bound()? {
                 self.certify(
                     epoch,
                     found

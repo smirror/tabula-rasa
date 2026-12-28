@@ -209,8 +209,10 @@ impl Repo {
         let mut patch = Patch::new();
         let mut groups = None;
         if let Edit::Split { first } = &edit {
-            let before = self.index(parent)?;
-            let after = self.index(head)?;
+            // Only changed paths matter to split, including for rename
+            // components. Equal subtree IDs imply equal values, not absence.
+            let [before, after] =
+                self.changed_indexes(&self.commit(parent)?.snapshot, &c.snapshot)?;
             for p in first {
                 crate::check_path(p)?;
                 ensure!(before.get(p) != after.get(p), "not changed: {p}");

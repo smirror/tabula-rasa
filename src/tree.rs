@@ -116,6 +116,46 @@ impl Repo {
         }
         Ok(Some(self.put_json(NODE, &n)?))
     }
+    /// Compare just the two versions' differences. An unchanged edge is
+    /// inherited, not a claim that its contents are locally available.
+    pub(crate) fn changed_indexes(&self, old: &str, new: &str) -> Result<[Index; 2]> {
+        let mut out: [Index; 2] = Default::default();
+        let mut pending = vec![(String::new(), [Some(old.to_owned()), Some(new.to_owned())])];
+        while let Some((prefix, ids)) = pending.pop() {
+            if ids[0] == ids[1] {
+                continue;
+            }
+            let mut files = [None, None];
+            let mut children = BTreeMap::<u8, [Option<Id>; 2]>::new();
+            for (slot, id) in ids.into_iter().enumerate() {
+                let Some(id) = id else { continue };
+                let node = self
+                    .node(&id)
+                    .with_context(|| format!("required index path {prefix:?}, node {id}"))?;
+                node.validate_at(&prefix)?;
+                files[slot] = node.file;
+                for (edge, child) in node.children {
+                    children.entry(edge).or_default()[slot] = Some(child);
+                }
+            }
+            if files[0] != files[1] {
+                for (index, entry) in out.iter_mut().zip(files) {
+                    if let Some(file) = entry {
+                        index.insert(prefix.clone(), file);
+                        self.count(|s| s.paths_enumerated += 1);
+                    }
+                }
+            }
+            for (edge, pair) in children {
+                if pair[0] != pair[1] {
+                    let mut next = prefix.clone();
+                    next.push(edge.into());
+                    pending.push((next, pair));
+                }
+            }
+        }
+        Ok(out)
+    }
     /// Walk all three roots in lockstep. A pruned path has the same value
     /// on all sides, so both rename comparisons and ordinary three-way
     /// comparisons are invariant under replacing that value by None.

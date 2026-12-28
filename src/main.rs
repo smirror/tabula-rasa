@@ -28,6 +28,15 @@ enum Cmd {
     Successors {
         id: String,
     },
+    /// Receive sparse work after a shared base. Resume with the same IDs.
+    SyncSince {
+        source: PathBuf,
+        base: String,
+        id: String,
+        request: String,
+        #[arg(long)]
+        max_blobs: Option<usize>,
+    },
     /// Transfer missing objects from another trusted local store. Repeat to resume.
     Sync {
         source: PathBuf,
@@ -214,6 +223,19 @@ fn main() -> Result<()> {
             print(repo.rewrite(&task, &Tip { head, generation }, &request, op)?)
         }
         Cmd::Successors { id } => print(repo.successors(&id)?),
+        Cmd::SyncSince {
+            source,
+            base,
+            id,
+            request,
+            max_blobs,
+        } => {
+            let report = repo.sync_since(&Repo::open(source)?, &base, &id, &request, max_blobs)?;
+            let done = report.complete;
+            print(report)?;
+            ensure!(done, "series paused; repeat sync-since with the same IDs");
+            Ok(())
+        }
         Cmd::Sync {
             source,
             id,
