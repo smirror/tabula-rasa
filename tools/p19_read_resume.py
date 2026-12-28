@@ -135,6 +135,16 @@ def exercise(lab, action, kind):
         else:
             assert lab.gap is None
             lab.match([])
+    # Malformed requests never qualify for recovery hints, even if their
+    # head or an earlier selection would independently have been missing.
+    invalid = [(action, "e" * 64, "../invalid")]
+    if action == "fetch":
+        invalid.append((action, head, "doc", "../invalid"))
+    for bad in invalid:
+        lab.rpc("c", *bad, fail=True)
+        assert lab.gap is None
+        lab.match([])
+        assert lab.inventory() == before
     lab.rpc("c", *args, fail=True)
     assert lab.gap == expected, (action, kind, "wrong gap")
     lab.match([tag(encode(lab.gap, ordered=True))])
@@ -236,6 +246,7 @@ def exercise(lab, action, kind):
         "opaque_denials": 3,
         "unknown_checked": True,
         "invalid_rejected": True,
+        "bad_path_denials": len(invalid),
         "partial_imports": len(failed.keys() - before.keys()),
         "read_only_retry": True,
         "repair_body_bytes": supplement["blob_bytes"],

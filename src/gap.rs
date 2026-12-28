@@ -62,8 +62,32 @@ fn valid(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 impl Need {
-    pub(crate) fn matches_read(&self, op: &str, head: &str) -> bool {
-        self.operation == op && self.boundary == head && self.valid_scope()
+    pub(crate) fn matches_read(&self, op: &str, head: &str, paths: &[String]) -> bool {
+        if self.operation != op || self.boundary != head || !self.valid_scope() {
+            return false;
+        }
+        let version = self.version.as_deref();
+        let path = self.prefix.as_deref();
+        match (op, self.kind.as_str()) {
+            ("fetch", "commit") => self.object == head && version.is_none() && path.is_none(),
+            ("fetch", "node") => {
+                version == Some(head)
+                    && path.is_some_and(|prefix| paths.iter().any(|p| p.starts_with(prefix)))
+            }
+            ("fetch", "blob") => {
+                version == Some(head) && path.is_some_and(|file| paths.iter().any(|p| p == file))
+            }
+            ("identity" | "pull", "commit") => version.is_none() && path.is_none(),
+            // Identity walks can cross a rename or a comparison parent. Its
+            // actual ancestral path need not start with today's file name.
+            ("identity", "node" | "rewrite-intent") => version.is_some() && path.is_some(),
+            ("pull", "node") => version.is_some() && path.is_some(),
+            ("pull", "blob") => {
+                version.is_some() && path.is_some_and(|p| crate::check_path(p).is_ok())
+            }
+            ("pull", "rewrite-intent") => version.is_none() && path.is_none(),
+            _ => false,
+        }
     }
     fn valid_scope(&self) -> bool {
         valid(&self.boundary)

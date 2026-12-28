@@ -281,15 +281,55 @@ type Selection = BTreeMap<Id, (&'static str, Vec<u8>)>;
 // bounded diagnostic from arbitrary bytes (including JSON-looking blobs).
 // Successful transfers keep the old wire format, including pull's magic.
 const READ_GAP: [u8; 4] = u32::MAX.to_be_bytes();
-fn read_start<'a>(io: &'a mut impl Read, op: &str, head: &str) -> Result<impl Read + 'a> {
+fn read_start<'a>(
+    io: &'a mut impl Read,
+    op: &str,
+    head: &str,
+    paths: &[String],
+) -> Result<impl Read + 'a> {
     let mut first = [0; 4];
     io.read_exact(&mut first)?;
     if first == READ_GAP {
         let need: crate::gap::Need = take(io, 2048)?;
-        ensure!(need.matches_read(op, head), "unrelated read diagnostic");
+        ensure!(
+            need.matches_read(op, head, paths),
+            "unrelated read diagnostic"
+        );
         return Err(need.into());
     }
     Ok(std::io::Cursor::new(first).chain(io))
+}
+
+#[test]
+fn read_gap_is_bound_to_the_requested_operation_and_selection() {
+    let head = "a".repeat(64);
+    let other = "b".repeat(64);
+    let paths = vec!["dir/doc".to_owned()];
+    for (op, kind, version, prefix, ok) in [
+        ("fetch", "node", &head, "dir/", true),
+        ("fetch", "node", &head, "other", false),
+        ("fetch", "blob", &head, "dir/doc", true),
+        ("fetch", "blob", &head, "dir", false),
+        ("fetch", "blob", &other, "dir/doc", false),
+        ("fetch", "rewrite-intent", &head, "dir/doc", false),
+        ("identity", "blob", &head, "dir/doc", false),
+        ("identity", "node", &other, "old/", true),
+    ] {
+        let mut bytes = READ_GAP.to_vec();
+        put(&mut bytes,&json!({"operation":op,"kind":kind,"version":version,"prefix":prefix,"object":other,"boundary":head})).unwrap();
+        let mut input = bytes.as_slice();
+        let Err(e) = read_start(&mut input, op, &head, &paths) else {
+            panic!("diagnostic became data")
+        };
+        assert_eq!(e.is::<crate::gap::Need>(), ok, "{op} {kind} {prefix}");
+        for (wrong_op, wrong_boundary) in [("pull", &head), (op, &other)] {
+            let mut input = bytes.as_slice();
+            let Err(e) = read_start(&mut input, wrong_op, wrong_boundary, &paths) else {
+                panic!("diagnostic became data")
+            };
+            assert!(!e.is::<crate::gap::Need>());
+        }
+    }
 }
 
 fn sparse(
@@ -302,6 +342,11 @@ fn sparse(
         !paths.is_empty() && paths.len() <= 256,
         "expected 1..256 paths"
     );
+    // Validate the whole selection before a missing head or an early
+    // missing path can mask a later invalid request component.
+    for path in paths {
+        crate::check_path(path)?;
+    }
     let mut objects = BTreeMap::new();
     let mut bytes = 0;
     let mut load = |objects: &mut BTreeMap<Id, (&'static str, Vec<u8>)>,
@@ -562,7 +607,7 @@ impl Repo {
         }
         let result = match action {
             Remote::Identity { head, path } => {
-                let proof = recv(&mut read_start(&mut io, "identity", &head)?, MAX_BYTES)?;
+                let proof = recv(&mut read_start(&mut io, "identity", &head, &[])?, MAX_BYTES)?;
                 let receipt: Value = take(&mut io, CONTROL)?;
                 ensure!(
                     receipt == json!({"head":head,"path":path}),
@@ -572,7 +617,7 @@ impl Repo {
             }
             Remote::Fetch { head, paths } => {
                 let objects = {
-                    let mut data = read_start(&mut io, "fetch", &head)?;
+                    let mut data = read_start(&mut io, "fetch", &head, &paths)?;
                     sparse(self, &head, &paths, |_, _| recv(&mut data, MAX_BYTES))?
                 };
                 let result: Value = take(&mut io, CONTROL)?;
@@ -592,8 +637,10 @@ impl Repo {
                 request,
                 limit,
             } => {
-                let header =
-                    Header::read(&mut read_start(&mut io, "pull", &head)?, self.closure_limit)?;
+                let header = Header::read(
+                    &mut read_start(&mut io, "pull", &head, &[])?,
+                    self.closure_limit,
+                )?;
                 ensure!(header.head == head, "wrong pull head");
                 let report =
                     self.receive_delta(header, &request, limit, |_, id| need(&mut io, id))?;
