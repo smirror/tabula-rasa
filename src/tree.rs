@@ -14,6 +14,33 @@ pub(crate) struct Node {
     pub children: BTreeMap<u8, Id>,
 }
 
+impl Node {
+    /// The same ID may be reachable at several depths or as part of a
+    /// reserved component. Validate it in the context of each path.
+    pub(crate) fn validate_at(&self, prefix: &str) -> Result<()> {
+        ensure!(
+            self.children
+                .keys()
+                .all(|edge| edge.is_ascii() && prefix.len() < 240),
+            "invalid tree depth or edge"
+        );
+        if self.file.is_some() {
+            crate::check_path(prefix)?;
+            ensure!(!self.children.contains_key(&b'/'), "namespace conflict");
+        } else {
+            ensure!(
+                prefix.is_empty() || !self.children.is_empty(),
+                "empty non-root subtree"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "tree_cases.rs"]
+mod cases;
+
 pub type Index = BTreeMap<String, File<Id>>;
 pub(crate) type Patch = BTreeMap<String, Option<File<Id>>>;
 type Edit<'a> = (&'a [u8], &'a Option<File<Id>>);
@@ -24,6 +51,7 @@ impl Repo {
     }
     pub(crate) fn lookup(&self, root: &str, p: &str) -> Result<Option<File<Id>>> {
         crate::check_path(p)?;
+        self.count(|s| s.path_lookups += 1);
         let mut node = self.node(root)?;
         for edge in p.bytes() {
             ensure!(
@@ -88,21 +116,68 @@ impl Repo {
         }
         Ok(Some(self.put_json(NODE, &n)?))
     }
+    /// Walk all three roots in lockstep. A pruned path has the same value
+    /// on all sides, so both rename comparisons and ordinary three-way
+    /// comparisons are invariant under replacing that value by None.
+    pub(crate) fn comparison_indexes(&self, heads: [&str; 3], epoch: i64) -> Result<[Index; 3]> {
+        let mut out: [Index; 3] = Default::default();
+        let mut roots: [Option<Id>; 3] = Default::default();
+        for (slot, head) in roots.iter_mut().zip(heads) {
+            *slot = Some(self.commit(head)?.snapshot);
+        }
+        let mut stack = vec![(String::new(), roots)];
+        let mut checked = std::collections::BTreeSet::new();
+        while let Some((prefix, ids)) = stack.pop() {
+            let same = ids[0] == ids[1] && ids[1] == ids[2];
+            if same && let Some(id) = &ids[0] {
+                if self.certified(epoch, id, "index", &prefix)? {
+                    continue;
+                }
+                // A matching ID alone is not proof that a sparse replica has
+                // the subtree. Cache only after the entire walk succeeds.
+                checked.insert((id.clone(), prefix.clone()));
+            }
+            let mut children = BTreeMap::<u8, [Option<Id>; 3]>::new();
+            for (slot, id) in ids.into_iter().enumerate() {
+                let Some(id) = id else { continue };
+                let node = self.node(&id)?;
+                node.validate_at(&prefix)?;
+                if let Some(file) = node.file {
+                    self.count(|s| s.paths_enumerated += 1);
+                    if !same {
+                        out[slot].insert(prefix.clone(), file);
+                    }
+                }
+                for (edge, child) in node.children {
+                    children.entry(edge).or_default()[slot] = Some(child);
+                }
+            }
+            for (edge, child) in children {
+                let mut p = prefix.clone();
+                p.push(edge.into());
+                stack.push((p, child));
+            }
+        }
+        self.certify(
+            epoch,
+            checked
+                .iter()
+                .map(|(id, prefix)| (id, "index", prefix.as_str())),
+        )?;
+        Ok(out)
+    }
     /// Full metadata enumeration, not used in scoped recording.
     pub fn index(&self, commit: &str) -> Result<Index> {
         let mut out = Index::new();
         let mut stack = vec![(String::new(), self.commit(commit)?.snapshot)];
         while let Some((prefix, id)) = stack.pop() {
             let n = self.node(&id)?;
+            n.validate_at(&prefix)?;
             if let Some(file) = n.file {
-                crate::check_path(&prefix)?;
+                self.count(|s| s.paths_enumerated += 1);
                 out.insert(prefix.clone(), file);
             }
             for (edge, child) in n.children {
-                ensure!(
-                    edge.is_ascii() && prefix.len() < 240,
-                    "invalid tree depth or edge"
-                );
                 let mut p = prefix.clone();
                 p.push(edge.into());
                 stack.push((p, child));

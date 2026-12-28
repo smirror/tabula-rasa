@@ -46,9 +46,18 @@ pub struct Tip {
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
 pub struct Stats {
+    /// File paths enumerated by named tree walks, counting repeated visits.
+    pub paths_enumerated: u64,
+    pub path_lookups: u64,
+    /// File entries examined by a content-addressed closure (not path names).
+    pub closure_files: u64,
+    /// SQLite logical row changes, including auxiliary tables, not disk I/O.
+    pub rows_written: u64,
+    pub materialized_bytes: u64,
     pub lock_wait_us: u64,
     pub object_bytes_read: u64,
     pub object_bytes_written: u64,
+    pub commit_reads: u64,
     pub node_reads: u64,
     pub node_writes: u64,
     pub blob_bytes_read: u64,
@@ -59,6 +68,9 @@ pub struct Repo {
     pub(crate) db: Connection,
     pub(crate) actor: Id,
     stats: Cell<Stats>,
+    last_changes: Cell<u64>,
+    pub(crate) closure_limit: usize,
+    pub(crate) ancestry: std::cell::RefCell<crate::integrate::Ancestry>,
 }
 
 pub(crate) fn digest(kind: &str, body: &[u8]) -> Id {
@@ -121,6 +133,7 @@ impl Repo {
             "unsupported store format: expected v2 with history provenance"
         );
         let actor = db.query_row("SELECT actor FROM identity", [], |r| r.get(0))?;
+        crate::cert::install(&db)?;
         // Additive v2 extension. Receipts and refs share one transaction.
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS submissions(
@@ -129,16 +142,27 @@ impl Repo {
              CREATE INDEX IF NOT EXISTS pending_submissions ON submissions(target) WHERE adopted IS NULL;"
         )?;
         Ok(Self {
+            closure_limit: crate::sync::MAX_OBJECTS,
+            last_changes: Cell::new(db.total_changes()),
             db,
             actor,
             stats: Cell::default(),
+            ancestry: Default::default(),
         })
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::load(Self::connect(path.as_ref())?)
     }
     pub fn take_stats(&self) -> Stats {
-        self.stats.take()
+        let mut stats = self.stats.take();
+        let changes = self.db.total_changes();
+        stats.rows_written = changes - self.last_changes.replace(changes);
+        stats
+    }
+    pub(crate) fn count(&self, update: impl FnOnce(&mut Stats)) {
+        let mut stats = self.stats.get();
+        update(&mut stats);
+        self.stats.set(stats);
     }
     pub(crate) fn write(&self) -> Result<Transaction<'_>> {
         let start = std::time::Instant::now();
@@ -153,7 +177,9 @@ impl Repo {
         let id = digest(kind, body);
         let count = self
             .db
-            .prepare_cached("INSERT OR IGNORE INTO objects VALUES(?,?,?)")?
+            // Skip duplicates before INSERT: even an ignored row would run
+            // the BEFORE INSERT replacement guard and invalidate other readers.
+            .prepare_cached("INSERT INTO objects SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)")?
             .execute(params![id, kind, body])?;
         if count == 0 {
             // A duplicate is safe only if the old bytes still match their address.
@@ -181,6 +207,9 @@ impl Repo {
         ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
         let mut stats = self.stats.get();
         stats.object_bytes_read += bytes.len() as u64;
+        if kind == COMMIT {
+            stats.commit_reads += 1;
+        }
         if kind == NODE {
             stats.node_reads += 1;
         }

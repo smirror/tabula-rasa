@@ -14,7 +14,10 @@ use std::{
 
 // Older clients cannot enforce mandatory history dependencies.
 const MAGIC: &[u8; 8] = b"TABULA02";
-const MAX_OBJECTS: usize = 2_000_000;
+pub(crate) const MAX_OBJECTS: usize = 2_000_000;
+#[cfg(test)]
+#[path = "sync_limits.rs"]
+mod limits;
 const MAX_TRANSFER: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -26,20 +29,40 @@ struct Header {
 }
 
 impl Repo {
-    /// Traverse typed references once. An export includes predecessors of
+    /// Count each object once, but validate every distinct node path.
+    /// An export includes predecessors of
     /// rewritten versions, not unrelated work or local verification records.
     fn closure(
         &self,
         head: &str,
         events: &[(Id, Rewrite)],
+        cached: Option<i64>,
     ) -> Result<BTreeMap<Id, (String, usize)>> {
         let producers = Producers::new(events)?;
         let mut required = BTreeSet::new();
-        let mut pending = vec![(COMMIT, head.to_owned())];
+        let mut pending = vec![(COMMIT, head.to_owned(), String::new())];
         let mut found = BTreeMap::<Id, (String, usize)>::new();
-        while let Some((kind, id)) = pending.pop() {
+        // Only the first validated prefix per node is persisted. Remember
+        // additional aliases for this walk, without counting extra objects.
+        let mut prefixes = BTreeMap::<Id, String>::new();
+        let mut aliases = BTreeSet::new();
+        while let Some((kind, id, prefix)) = pending.pop() {
             if let Some((seen, _)) = found.get(&id) {
                 ensure!(seen == kind, "dependency type mismatch");
+                if kind != NODE
+                    || prefixes[&id] == prefix
+                    || !aliases.insert((id.clone(), prefix.clone()))
+                {
+                    continue;
+                }
+            }
+            // A split's two outputs can be reached by different paths. Never
+            // prune commit/event edges when provenance is present. Transfers
+            // and explicit audits always enumerate their entire closure.
+            if let Some(epoch) = cached
+                && (matches!(kind, NODE | BLOB) || (kind == COMMIT && events.is_empty()))
+                && self.certified(epoch, &id, kind, &prefix)?
+            {
                 continue;
             }
             let body = self.get(kind, &id)?;
@@ -53,22 +76,25 @@ impl Repo {
                         // later, unrequested tip. Its event must be reachable
                         // from the chosen history independently.
                         if event.result.head == id {
-                            pending.push((REWRITE, rid.clone()));
+                            pending.push((REWRITE, rid.clone(), String::new()));
                         }
                     }
-                    pending.push((NODE, c.snapshot));
-                    pending.extend(c.parents.into_iter().map(|p| (COMMIT, p)));
+                    pending.push((NODE, c.snapshot, String::new()));
+                    pending.extend(c.parents.into_iter().map(|p| (COMMIT, p, String::new())));
                 }
                 NODE => {
                     let n: crate::tree::Node = serde_json::from_slice(&body)?;
-                    ensure!(
-                        n.file.is_none() || !n.children.contains_key(&b'/'),
-                        "namespace conflict"
-                    );
+                    n.validate_at(&prefix)?;
                     if let Some(f) = n.file {
-                        pending.push((BLOB, f.data));
+                        self.count(|s| s.closure_files += 1);
+                        pending.push((BLOB, f.data, String::new()));
                     }
-                    pending.extend(n.children.into_values().map(|node| (NODE, node)));
+                    for (edge, child) in n.children {
+                        let mut path = prefix.clone();
+                        path.push(edge.into());
+                        pending.push((NODE, child, path));
+                    }
+                    prefixes.entry(id.clone()).or_insert(prefix);
                 }
                 REWRITE => {
                     let r: Rewrite = serde_json::from_slice(&body)?;
@@ -131,7 +157,7 @@ impl Repo {
                                     input.parents == r.old && input.snapshot == output.snapshot,
                                     "invalid draft dependency"
                                 );
-                                pending.push((COMMIT, draft.clone()));
+                                pending.push((COMMIT, draft.clone(), String::new()));
                             } else {
                                 ensure!(output.snapshot == prior.snapshot, "invalid amendment");
                             }
@@ -139,30 +165,67 @@ impl Repo {
                         Edit::Undo { .. } => anyhow::bail!("undo is local only"),
                     }
                     // New versions are already on the selected parent chain.
-                    pending.extend(r.old.into_iter().map(|c| (COMMIT, c)));
+                    pending.extend(r.old.into_iter().map(|c| (COMMIT, c, String::new())));
                 }
                 BLOB => {}
                 _ => anyhow::bail!("unknown type"),
             }
             found.insert(id, (kind.to_owned(), body.len()));
-            ensure!(found.len() <= MAX_OBJECTS, "too many objects");
+            ensure!(found.len() <= self.closure_limit, "too many objects");
         }
         ensure!(
             required.iter().all(|rid| found.contains_key(rid)),
             "incomplete split; select its final version"
         );
+        if let Some(epoch) = cached {
+            // A fetch can append dependencies during the walk. If the bound
+            // changed, leave no new certificates; the caller will count in full.
+            if self.within_closure_bound()? {
+                self.certify(
+                    epoch,
+                    found
+                        .iter()
+                        .filter_map(|(id, (kind, _))| match kind.as_str() {
+                            NODE => Some((id, NODE, prefixes[id].as_str())),
+                            BLOB => Some((id, BLOB, "")),
+                            COMMIT if events.is_empty() => Some((id, COMMIT, "")),
+                            _ => None,
+                        }),
+                )?;
+            }
+        }
         Ok(found)
     }
-    pub(crate) fn require_complete(&self, head: &str) -> Result<()> {
-        self.closure(head, &self.relations()?)?;
-        Ok(())
+    /// Re-read every reachable object, bypassing all local certificates.
+    pub fn audit_full(&self, head: &str) -> Result<()> {
+        let epoch = self.epoch()?;
+        self.closure(head, &self.relations()?, None)?;
+        self.check_epoch(epoch)
+    }
+    pub(crate) fn require_complete(&self, head: &str) -> Result<i64> {
+        let epoch = self.epoch()?;
+        let events = self.relations()?;
+        // A certificate proves the subtree is intact, not how many distinct
+        // objects it shares with other branches. If the store as a whole can
+        // exceed the cap, count the exact reachable union without pruning.
+        if !self.within_closure_bound()? {
+            self.closure(head, &events, None)?;
+            self.check_epoch(epoch)?;
+            return Ok(epoch);
+        }
+        self.closure(head, &events, Some(epoch))?;
+        if !self.within_closure_bound()? {
+            self.closure(head, &events, None)?;
+        }
+        self.check_epoch(epoch)?;
+        Ok(epoch)
     }
     /// Offline file or stream; the caller owns transport authentication.
     pub fn send(&self, head: &str, mut out: impl Write) -> Result<usize> {
         let header = Header {
             actor: self.actor.clone(),
             head: head.into(),
-            objects: self.closure(head, &self.relations()?)?,
+            objects: self.closure(head, &self.relations()?, None)?,
         };
         let bytes = serde_json::to_vec(&header)?;
         ensure!(
@@ -201,7 +264,10 @@ impl Repo {
             header.actor.len() == 32 && header.actor.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid actor"
         );
-        ensure!(header.objects.len() <= MAX_OBJECTS, "too many objects");
+        ensure!(
+            header.objects.len() <= self.closure_limit,
+            "too many objects"
+        );
         let sender = format!("receive:{}", header.actor);
         let payload = digest("receive", &serde_json::to_vec(&header)?);
         self.replay(&sender, request, &payload)?;
@@ -245,7 +311,7 @@ impl Repo {
             self.put_json(REWRITE, event)?;
         }
         ensure!(
-            self.closure(&header.head, &relations)? == header.objects,
+            self.closure(&header.head, &relations, None)? == header.objects,
             "incomplete or unrelated graph"
         );
         self.remember(

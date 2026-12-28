@@ -36,6 +36,12 @@ pub struct Verification {
     pub command: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct PhaseStats {
+    pub stats: crate::Stats,
+    pub us: u128,
+}
+
 type Moves = BTreeSet<(String, String)>;
 
 // A deletion of x in both snapshots does not prove agreement: one side
@@ -69,7 +75,25 @@ fn check_moves(
     Ok(())
 }
 
+/// A bounded, connection-local read cache, never a completeness proof.
+#[derive(Default)]
+pub(crate) struct Ancestry {
+    epoch: i64,
+    entries: HashMap<Id, std::sync::Arc<Commit>>,
+}
 impl Repo {
+    fn history_commit(&self, id: &str) -> Result<std::sync::Arc<Commit>> {
+        let mut cache = self.ancestry.borrow_mut();
+        if let Some(c) = cache.entries.get(id) {
+            return Ok(c.clone());
+        }
+        let c = std::sync::Arc::new(self.commit(id)?);
+        if cache.entries.len() >= 4096 {
+            cache.entries.clear();
+        }
+        cache.entries.insert(id.into(), c.clone());
+        Ok(c)
+    }
     /// Physical parents decide fast-forwards. For three-way comparisons, trace
     /// edits through their snapshot inputs instead: an amend's physical parent
     /// can predate the very file that two drafts are changing.
@@ -84,7 +108,7 @@ impl Repo {
             if seen.contains_key(&id) {
                 continue;
             }
-            let commit = self.commit(&id)?;
+            let commit = self.history_commit(&id)?;
             let producer = match producers {
                 None => None,
                 Some(events) => events.get(&id, &commit)?,
@@ -97,7 +121,7 @@ impl Repo {
                 );
                 vec![input.clone()]
             } else {
-                commit.parents
+                commit.parents.clone()
             };
             stack.extend(parents.iter().cloned());
             seen.insert(id, parents);
@@ -113,11 +137,17 @@ impl Repo {
     ) -> Result<Moves> {
         let mut moves = Moves::new();
         for id in ours.keys().filter(|id| !theirs.contains_key(*id)) {
-            let c = self.commit(id)?;
+            let c = self.history_commit(id)?;
             // Rewrites repeat their inputs' rename metadata. Count only the
             // original edges, or a move before the base looks like a new one.
             if c.origin == crate::Origin::Ordinary && c.parents.len() == 1 {
-                moves.extend(c.renames.context("missing rename provenance")?);
+                moves.extend(
+                    c.renames
+                        .as_ref()
+                        .context("missing rename provenance")?
+                        .iter()
+                        .cloned(),
+                );
             }
         }
         Ok(moves)
@@ -141,8 +171,15 @@ impl Repo {
     }
     /// Prepare an integration without moving either ref. Inputs are immutable IDs.
     pub fn propose(&self, target: &str, source: &str) -> Result<Id> {
+        self.proposal(target, source, false)
+    }
+    /// Reference path for comparison tests: enumerate all three indexes.
+    pub fn propose_full(&self, target: &str, source: &str) -> Result<Id> {
+        self.proposal(target, source, true)
+    }
+    fn proposal(&self, target: &str, source: &str, full: bool) -> Result<Id> {
         let expected = self.tip(target)?;
-        let (base, head) = self.combine(target, &expected.head, source)?;
+        let (base, head) = self.combine_mode(target, &expected.head, source, full)?;
         self.save_candidate(&Candidate {
             target: target.into(),
             expected,
@@ -156,6 +193,23 @@ impl Repo {
         self.put_json(CANDIDATE, candidate)
     }
     pub(crate) fn combine(&self, target: &str, left_tip: &str, source: &str) -> Result<(Id, Id)> {
+        self.combine_mode(target, left_tip, source, false)
+    }
+    fn combine_mode(
+        &self,
+        target: &str,
+        left_tip: &str,
+        source: &str,
+        full: bool,
+    ) -> Result<(Id, Id)> {
+        let epoch = self.epoch()?;
+        {
+            let mut cache = self.ancestry.borrow_mut();
+            if full || cache.epoch != epoch {
+                cache.entries.clear();
+                cache.epoch = epoch;
+            }
+        }
         // Logical ancestry is not permission to discard a physical parent.
         // Only a real fast-forward needs no comparison of the two histories.
         let (base, head) = if self.ancestors(source, None)?.contains_key(left_tip) {
@@ -164,9 +218,15 @@ impl Repo {
             (source.into(), left_tip.into())
         } else {
             let (base, left_moves, right_moves) = self.merge_base(left_tip, source)?;
-            let ancestor = self.index(&base)?;
-            let left = self.index(left_tip)?;
-            let right = self.index(source)?;
+            let [ancestor, left, right] = if full {
+                [
+                    self.index(&base)?,
+                    self.index(left_tip)?,
+                    self.index(source)?,
+                ]
+            } else {
+                self.comparison_indexes([&base, left_tip, source], epoch)?
+            };
             let validate = || -> Result<()> {
                 check_moves(&left_moves, &right_moves, &ancestor, &left, &right)?;
                 check_moves(&right_moves, &left_moves, &ancestor, &right, &left)
@@ -186,6 +246,7 @@ impl Repo {
                 patch.insert(p.clone(), r.cloned());
             }
             let tx = self.write()?;
+            self.check_epoch(epoch)?;
             let snapshot = self.patch(&self.commit(left_tip)?.snapshot, &patch)?;
             let merged = self.put_json(
                 COMMIT,
@@ -202,6 +263,7 @@ impl Repo {
             tx.commit()?;
             (base, merged)
         };
+        self.check_epoch(epoch)?;
         Ok((base, head))
     }
     pub fn candidate(&self, id: &str) -> Result<Candidate> {
@@ -290,6 +352,40 @@ impl Repo {
     }
     /// Only a local successful verification can move its exact target.
     pub fn adopt(&self, proof: &str, request: &str) -> Result<Tip> {
+        self.adopt_impl(proof, request, false, || {})
+    }
+    /// Benchmark the same admission path, separating validation from the
+    /// conditional write. A full run bypasses all completeness certificates.
+    /// Consumes connection counters. Replays do not have two phases.
+    pub fn measure_adoption(
+        &self,
+        proof: &str,
+        request: &str,
+        full: bool,
+    ) -> Result<(Tip, PhaseStats, PhaseStats)> {
+        self.take_stats();
+        let mut start = std::time::Instant::now();
+        let mut check = None;
+        let tip = self.adopt_impl(proof, request, full, || {
+            check = Some(PhaseStats {
+                us: start.elapsed().as_micros(),
+                stats: self.take_stats(),
+            });
+            start = std::time::Instant::now();
+        })?;
+        let publish = PhaseStats {
+            us: start.elapsed().as_micros(),
+            stats: self.take_stats(),
+        };
+        Ok((tip, check.context("already adopted")?, publish))
+    }
+    fn adopt_impl(
+        &self,
+        proof: &str,
+        request: &str,
+        full: bool,
+        checked: impl FnOnce(),
+    ) -> Result<Tip> {
         let verification = self.verification(proof)?;
         let c = self.candidate(&verification.candidate)?;
         let payload = format!("adopt:{proof}");
@@ -297,10 +393,22 @@ impl Repo {
             return Ok(t);
         }
         // Work can be partial. A published main may not depend on a missing object.
-        if c.target == "main" {
-            self.require_complete(&c.head)?;
-        }
+        let epoch = if c.target == "main" || !c.submissions.is_empty() {
+            Some(if full {
+                let epoch = self.epoch()?;
+                self.audit_full(&c.head)?;
+                epoch
+            } else {
+                self.require_complete(&c.head)?
+            })
+        } else {
+            None
+        };
+        checked();
         let tx = self.write()?;
+        if let Some(epoch) = epoch {
+            self.check_epoch(epoch)?;
+        }
         if let Some(t) = self.replay(&self.actor, request, &payload)? {
             return Ok(t);
         }
