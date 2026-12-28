@@ -12,7 +12,7 @@ use std::{
 };
 
 const CANDIDATE: &str = "candidate";
-const VERIFIED: &str = "verified";
+pub(crate) const VERIFIED: &str = "verified";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Candidate {
@@ -269,7 +269,7 @@ impl Repo {
     pub fn verification(&self, id: &str) -> Result<Verification> {
         Ok(serde_json::from_slice(&self.get(VERIFIED, id)?)?)
     }
-    fn start_check(&self, id: &str) -> Result<i64> {
+    pub(crate) fn start_check(&self, id: &str) -> Result<i64> {
         // Persist invalidation *before* invoking the command. No writer lock
         // spans execution. A later check may supersede a slow earlier one.
         let tx = self.write()?;

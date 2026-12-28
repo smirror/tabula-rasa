@@ -1,13 +1,16 @@
 //! Contracts shared by the reference model and the persistent implementation.
 mod cert;
+mod closed;
 mod diff;
 mod discovery;
+pub use closed::{Checked, Rule};
 mod file_log;
 mod gc;
 mod identity;
 #[cfg(feature = "model-lab")]
 #[doc(hidden)]
 pub mod model_lab;
+mod retry;
 pub use diff::{ContentDelta, PathDelta, WorkState, WorkStatus};
 pub use discovery::Discovery;
 pub use file_log::{FileCursor, FileEvent, FileLog};

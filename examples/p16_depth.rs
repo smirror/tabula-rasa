@@ -1,4 +1,5 @@
-//! p16_depth [N ...] (default: 0 8 64 256). One fresh hub per depth.
+//! p16_depth [--fast] [N ...] (default: 0 8 64 256). One fresh hub per depth.
+//! --fast warms and times ready_batch instead of the full diagnostic batch.
 //! The inbox is target-local. Park the other receipts at the same head so
 //! every run has the same 256 sources, submission payloads and ticket count.
 #[path = "common/meters.rs"]
@@ -87,7 +88,7 @@ fn measure<T>(r: &Repo, work: impl FnOnce() -> Result<T>) -> Result<(T, Stage)> 
     Ok((value, stage))
 }
 
-fn trial(seed: &Path, n: usize) -> Result<Value> {
+fn trial(seed: &Path, n: usize, fast: bool) -> Result<Value> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("hub");
     // Copy only the closed seed, keeping even actor-dependent commit IDs fixed.
@@ -106,11 +107,15 @@ fn trial(seed: &Path, n: usize) -> Result<Value> {
         ensure!(receipt.adopted.is_none());
         older.push(receipt);
     }
-    let parked = r.batch("park", 1)?;
-    let warm = r.batch("main", 1)?;
+    let pick = if fast { Repo::ready_batch } else { Repo::batch };
+    let parked = pick(&r, "park", 1)?;
+    let warm = pick(&r, "main", 1)?;
     for (pack, count) in [(&parked, JOBS - n), (&warm, n)] {
         ensure!(pack.candidate.is_none() && pack.included.is_empty());
         ensure!(pack.conflicts.len() == count && pack.details.len() == count);
+        ensure!(
+            pack.rows_decoded == count && pack.rows_compared == count && pack.rows_suppressed == 0
+        );
     }
     for old in &older {
         let pack = if old.target == "main" { &warm } else { &parked };
@@ -125,7 +130,7 @@ fn trial(seed: &Path, n: usize) -> Result<Value> {
     // No probe between submit and batch. The single new pending row follows
     // all old rows; the baseline SELECT loads them all even with limit one.
     let (receipt, submit) = measure(&r, || r.submit("main", &fresh.head, "fresh", &[]))?;
-    let (pack, batch) = measure(&r, || r.batch("main", 1))?;
+    let (pack, batch) = measure(&r, || pick(&r, "main", 1))?;
     let candidate = pack
         .candidate
         .as_deref()
@@ -135,9 +140,16 @@ fn trial(seed: &Path, n: usize) -> Result<Value> {
 
     ensure!(receipt.adopted.is_none() && pack.included == ["fresh"]);
     ensure!(pack.waiting.is_empty() && pack.deferred.is_empty() && pack.reused.is_empty());
-    ensure!(pack.conflicts == warm.conflicts && pack.details.len() == n);
-    for (name, ticket) in &warm.details {
-        ensure!(pack.details[name].id == ticket.id, "changed ticket: {name}");
+    ensure!(pack.rows_suppressed == if fast { n } else { 0 });
+    ensure!(pack.rows_decoded + pack.rows_suppressed == before + 1);
+    ensure!(pack.rows_compared == pack.rows_decoded);
+    if fast {
+        ensure!(pack.conflicts.is_empty() && pack.details.is_empty());
+    } else {
+        ensure!(pack.conflicts == warm.conflicts && pack.details.len() == n);
+        for (name, ticket) in &warm.details {
+            ensure!(pack.details[name].id == ticket.id, "changed ticket: {name}");
+        }
     }
     drop(r);
     let r = Repo::open(&path)?;
@@ -161,9 +173,11 @@ fn trial(seed: &Path, n: usize) -> Result<Value> {
     }
 
     Ok(json!({
-        "n": n, "parked": JOBS - n, "main_before": main, "main_after": tip,
+        "fast": fast, "n": n, "parked": JOBS - n, "main_before": main, "main_after": tip,
         "pending_before_submit": before, "pending_before_batch": before + 1,
-        "conflicts_reevaluated": pack.details.len(),
+        "rows_decoded": pack.rows_decoded, "rows_compared": pack.rows_compared,
+        "rows_suppressed": pack.rows_suppressed,
+        "conflicts_reevaluated": pack.rows_compared - pack.included.len(),
         "receipt_us": (submit.end - submit.start).as_micros(),
         "after_receipt_us": (adopt.end - submit.end).as_micros(),
         "batch_verify_adopt_us": (adopt.end - batch.start).as_micros(),
@@ -173,8 +187,9 @@ fn trial(seed: &Path, n: usize) -> Result<Value> {
 }
 
 fn main() -> Result<()> {
-    let mut depths = std::env::args()
-        .skip(1)
+    let mut args = std::env::args().skip(1).peekable();
+    let fast = args.next_if(|arg| arg == "--fast").is_some();
+    let mut depths = args
         .map(|s| s.parse::<usize>())
         .collect::<Result<Vec<_>, _>>()?;
     if depths.is_empty() {
@@ -186,7 +201,7 @@ fn main() -> Result<()> {
     let path = tmp.path().join("seed");
     seed(&path)?;
     for n in depths {
-        println!("{}", trial(&path, n)?);
+        println!("{}", trial(&path, n, fast)?);
     }
     Ok(())
 }

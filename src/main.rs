@@ -106,6 +106,23 @@ enum Cmd {
         #[arg(long, default_value_t = 16)]
         limit: usize,
     },
+    /// Pick runnable receipts; unchanged, unanswered conflicts may be omitted.
+    ReadyBatch {
+        target: String,
+        #[arg(long, default_value_t = 16)]
+        limit: usize,
+    },
+    /// Retry an interrupted publication; fall back to normal scheduling if needed.
+    RetryBatch {
+        proof: String,
+    },
+    /// Apply a trusted local JSON rule, optionally comparing prior evidence.
+    VerifyRule {
+        id: String,
+        rule: PathBuf,
+        #[arg(long)]
+        prior: Option<String>,
+    },
     /// Compute a candidate without moving the target (source is a commit ID).
     Propose {
         target: String,
@@ -398,6 +415,24 @@ fn main() -> Result<()> {
         } => print(repo.submit(&target, &source, &request, &after)?),
         Cmd::Status { target, request } => print(repo.status(&target, &request)?),
         Cmd::Batch { target, limit } => print(repo.batch(&target, limit)?),
+        Cmd::ReadyBatch { target, limit } => print(repo.ready_batch(&target, limit)?),
+        Cmd::RetryBatch { proof } => {
+            let reused = repo.retry_batch(&proof)?;
+            let hit = reused.is_some();
+            let batch = match reused {
+                Some(batch) => batch,
+                None => {
+                    let old = repo.candidate(&repo.verification(&proof)?.candidate)?;
+                    anyhow::ensure!(!old.submissions.is_empty(), "expected a batch proof");
+                    repo.batch(&old.target, old.submissions.len())?
+                }
+            };
+            print(serde_json::json!({"recomposed_from_prior":hit,"batch":batch}))
+        }
+        Cmd::VerifyRule { id, rule, prior } => {
+            let rule = serde_json::from_slice(&std::fs::read(rule)?)?;
+            print(repo.verify_rule(&id, &rule, prior.as_deref())?)
+        }
         Cmd::Propose { target, source } => print(repo.propose(&target, &source)?),
         Cmd::Candidate { id } => print(repo.candidate(&id)?),
         Cmd::Verify {

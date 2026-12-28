@@ -8,6 +8,8 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod ready;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Submission {
     pub request: String,
@@ -34,6 +36,15 @@ pub struct Batch {
     #[serde(default)]
     pub reused: Vec<String>,
     pub deferred: Vec<String>,
+    /// Pending payloads decoded by the inbox scan, not SQLite page visits.
+    #[serde(skip)]
+    pub rows_decoded: usize,
+    /// Submissions passed to the merge comparison (including ready work).
+    #[serde(skip)]
+    pub rows_compared: usize,
+    /// Unchanged pending conflicts omitted from this report by ready_batch.
+    #[serde(skip)]
+    pub rows_suppressed: usize,
 }
 
 impl Repo {
@@ -129,16 +140,33 @@ impl Repo {
     pub fn batch(&self, target: &str, limit: usize) -> Result<Batch> {
         ensure!((1..=256).contains(&limit), "batch size must be 1..256");
         let expected = self.tip(target)?;
+        let mut q = self.db.prepare(
+            "SELECT payload FROM submissions WHERE target=? AND adopted IS NULL ORDER BY rowid",
+        )?;
+        let todo = Self::decode_pending(q.query([target])?)?;
+        self.pick_batch(target, limit, expected, todo, None)
+    }
+
+    fn decode_pending(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Submission>> {
         let mut todo = Vec::new();
-        {
-            let mut q = self.db.prepare(
-                "SELECT payload FROM submissions WHERE target=? AND adopted IS NULL ORDER BY rowid",
-            )?;
-            for data in q.query_map([target], |r| r.get::<_, String>(0))? {
-                todo.push(serde_json::from_str::<Submission>(&data?)?);
-            }
+        while let Some(row) = rows.next()? {
+            todo.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
         }
-        let mut report = Batch::default();
+        Ok(todo)
+    }
+
+    fn pick_batch(
+        &self,
+        target: &str,
+        limit: usize,
+        expected: Tip,
+        mut todo: Vec<Submission>,
+        mut skips: Option<ready::Skips>,
+    ) -> Result<Batch> {
+        let mut report = Batch {
+            rows_decoded: todo.len(),
+            ..Batch::default()
+        };
         let mut chosen = vec![];
         let mut head = expected.head.clone();
         let mut base = String::new();
@@ -166,6 +194,7 @@ impl Repo {
                     report.deferred.push(item.request);
                     continue;
                 }
+                report.rows_compared += 1;
                 let (b, next) = match self.combine(target, &head, &item.source, false)? {
                     Combination::Ready(b, next) => (b, next),
                     Combination::Ambiguous => {
@@ -193,6 +222,12 @@ impl Repo {
                                 (b, next)
                             }
                             Review::Pending(conflict) => {
+                                if chosen.is_empty()
+                                    && item.after.is_empty()
+                                    && let Some(cache) = &mut skips
+                                {
+                                    cache.remember(&item)?;
+                                }
                                 report.details.insert(item.request.clone(), conflict);
                                 report.conflicts.insert(item.request, reason);
                                 continue;
@@ -209,6 +244,9 @@ impl Repo {
                 break;
             }
             todo = later;
+        }
+        if let Some(cache) = skips {
+            report.rows_suppressed = cache.save(self, target)?;
         }
         if let Some(last) = chosen.last() {
             // The candidate address binds every receipt and the final snapshot.
