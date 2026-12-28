@@ -1,0 +1,424 @@
+"""Isolated mTLS publication waves with real clients, fixed answers and explicit censoring."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import resource
+import shutil
+import sqlite3
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+from threading import Barrier
+
+from p16_service import Lab
+from p17_flow import answer
+
+
+def clock():
+    return time.monotonic_ns() // 1000
+
+
+def parallel(items, fn):
+    assert 1 <= len(items) <= 16
+    with ThreadPoolExecutor(len(items)) as pool:
+        return list(pool.map(fn, items))
+
+
+def quantiles(values):
+    data = sorted(values)
+    if not data:
+        return None
+    return [data[math.ceil(q * len(data) / 100) - 1] for q in [50, 95, 100]]
+
+
+def space(lab, peer):
+    return sum(f.stat().st_size for f in (lab.root / peer).glob("repo*") if f.is_file())
+
+
+def inventory(lab):
+    path = lab.root / "hub" / "repo"
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        return {
+            k: [n, b]
+            for k, n, b in db.execute(
+                "SELECT kind,count(*),sum(length(data)) FROM objects GROUP BY kind"
+            )
+        }
+
+
+def diff(last, first):
+    return {
+        k: [x - y for x, y in zip(v, first.get(k, [0, 0]), strict=True)]
+        for k, v in last.items()
+        if v != first.get(k)
+    }
+
+
+def load(lab, start):
+    free = shutil.disk_usage(lab.root).free
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    assert free > 10 * 2**30 and usage.ru_maxrss < 2 * 2**30
+    server_rss = (
+        int(
+            subprocess.check_output(
+                ["ps", "-o", "rss=", "-p", str(lab.server.pid)], text=True
+            ).strip()
+        )
+        * 1024
+        if lab.server
+        else 0
+    )
+    assert server_rss < 768 * 2**20
+    return {
+        "server_rss": server_rss,
+        "elapsed_us": clock() - start,
+        "free": free,
+        "hub_bytes": space(lab, "hub"),
+        "peak_child_rss": usage.ru_maxrss,
+        "load": os.getloadavg(),
+    }
+
+
+def add_members(lab, width):
+    users = ["a", "b", "c"][:width]
+    for i in range(len(users), width):
+        name = f"p{i:02}"
+        users.append(name)
+        for args in [
+            f"req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout {name}.key -out leaf.csr -subj /CN={name}",
+            f"x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -set_serial {i + 20} -out {name}.pem -days 1 -extfile ext",
+        ]:
+            subprocess.run(
+                ["openssl", *args.split()],
+                check=True,
+                cwd=lab.root,
+                timeout=15,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        (lab.root / f"{name}.key").chmod(0o600)
+        (lab.root / name).mkdir()
+        lab.cli(name, "init")
+        pin = lab.cli("hub", "fingerprint", f"../{name}.pem")
+        lab.policy["members"][name] = {
+            "leaves": [pin],
+            "grants": ["read", "submit", "answer"],
+        }
+    lab.configure()
+    return users
+
+
+def wave(lab, peers, base, number, hot, expected):
+    name = f"job-{number}"
+
+    def stage(who):
+        shared = who in hot
+        path = "shared" if shared else f"file-{who}"
+        body = f"{who}-{number}"
+        row = {
+            "who": who,
+            "job": name,
+            "key": f"hub/{who}/{name}",
+            "kind": "contended" if shared else "independent",
+            "phase": number,
+            "path": path,
+            "body": body,
+            "start": clock(),
+            "answers": 0,
+            "presentations": 0,
+            "rechecks": 0,
+            "edits": 1,
+        }
+        lab.rpc(who, "fetch", base, path)
+        row["fetch_end"] = clock()
+        lab.cli(who, "branch", name, base)
+        row["record_start"] = clock()
+        head = lab.save(who, name, name, {path: body.encode()})
+        row["recorded"] = clock()
+        assert lab.rpc(who, "push", base, head, name)["complete"]
+        row["delivered"] = clock()
+        row["source"] = head
+        return row
+
+    inputs = parallel(peers, stage)
+    before = inventory(lab)
+    gate = Barrier(len(inputs), timeout=20)
+
+    def submit(r):
+        gate.wait()
+        r["start_submit"] = clock()
+        receipt = lab.hub(r["who"], "submit", r["source"], name)
+        r["accepted"] = clock()
+        assert (
+            receipt["adopted"] is None and receipt["submission"]["request"] == r["key"]
+        )
+
+    parallel(inputs, submit)
+    first = min(r["start_submit"] for r in inputs)
+    overlap = min(r["accepted"] for r in inputs) - max(
+        r["start_submit"] for r in inputs
+    )
+    assert overlap > 0 or len(inputs) == 1
+    pack = lab.hub("op", "prepare")
+    formed = clock()
+    taken = [r for r in inputs if r["key"] in pack["included"]]
+    held = [r for r in inputs if r["key"] not in pack["included"]]
+    assert len(taken) == len(pack["included"]) == len(peers) - max(0, len(hot) - 1)
+    assert all(r["kind"] == "contended" and r["key"] in pack["conflicts"] for r in held)
+    proof = lab.hub("op", "check", pack["candidate"])["proof"]
+    checked = clock()
+    tip = lab.hub("op", "publish", proof, name)
+    published = clock()
+    for r in inputs:
+        r.update(first_formed=formed, first_checked=checked, first_result=published)
+    for r in taken:
+        r.update(adopted=published, checks=1)
+        expected[r["path"]] = r["body"].encode()
+
+    def confirm(r):
+        st = lab.hub(r["who"], "status", name)
+        r["first_confirmed"] = clock()
+        assert st["submission"]["source"] == r["source"]
+        if r in taken:
+            assert st["adopted"] == tip
+            r["confirmed"] = r["first_confirmed"]
+        else:
+            assert st["adopted"] is None
+
+    parallel(inputs, confirm)
+    return (
+        tip,
+        inputs,
+        held,
+        {
+            "accepted": len(inputs),
+            "initially_published": len(taken),
+            "submit_overlap_us": overlap,
+            "first_commit_us": published - first,
+            "created": diff(inventory(lab), before),
+        },
+    )
+
+
+def finish(lab, pending, expected, tip, fast):
+    order = []
+    # The answer is the sorted union of every already accepted token plus
+    # exactly this request's token. It cannot drop, duplicate or skip a choice.
+    for i, r in enumerate(sorted(pending, key=lambda x: x["accepted"])):
+        who, job = r["who"], r["job"]
+        r["inspect"] = clock()
+        notice = lab.hub(who, "inspect", job)
+        r["shown"] = clock()
+        c = notice["conflict"]
+        assert list(c["paths"]) == ["shared"] and c["right"] == r["source"]
+        values = c["paths"]["shared"]
+        assert bytes(values["base"]["data"]) == b"base"
+        assert bytes(values["left"]["data"]) == expected["shared"]
+        assert bytes(values["right"]["data"]).decode() == r["body"]
+        choices = expected["shared"].decode().split("+")
+        assert r["body"] not in choices
+        merged = "+".join(sorted([*choices, r["body"]])).encode()
+        reply = answer("shared", merged)
+        r["reply"] = clock()
+        assert lab.hub(who, "answer", job, c["id"], reply)["accepted"]
+        r["answered"] = clock()
+        if fast:
+            new = lab.hub("op", "settle", r["key"], f"answer-{i}")["adopted"]
+        else:
+            b = lab.hub("op", "select", r["key"])
+            assert b["included"] == b["reused"] == [r["key"]]
+            proof = lab.hub("op", "check", b["candidate"])["proof"]
+            new = lab.hub("op", "publish", proof, f"answer-{i}")
+        r.update(adopted=clock(), answers=1, presentations=1, checks=1)
+        assert new["generation"] == tip["generation"] + 1
+        st = lab.hub(who, "status", job)
+        r["confirmed"] = clock()
+        assert st["adopted"] == new and st["submission"]["source"] == r["source"]
+        expected["shared"] = merged
+        tip = new
+        order.append(who)
+    return tip, order
+
+
+def summary(rows, deadline, first, observed):
+    result = {}
+    for group in ["all", "independent", "contended", "answer"]:
+        selected = [
+            r
+            for r in rows
+            if group in ("all", r["kind"])
+            or (
+                group == "answer"
+                and r["kind"] == "contended"
+                and r.get("adopted") != r["first_result"]
+            )
+        ]
+        done = [r for r in selected if "adopted" in r]
+        waiting = [r for r in selected if "adopted" not in r]
+        result[group] = {
+            "submitted": len(selected),
+            "adopted": len(done),
+            "within_deadline": sum(
+                r["adopted"] - r["start_submit"] <= deadline for r in done
+            ),
+            "pending": len(waiting),
+            "successful_us": quantiles(r["adopted"] - r["start_submit"] for r in done),
+            "from_record_us": quantiles(r["adopted"] - r["record_start"] for r in done),
+            "reply_to_adopt_us": quantiles(
+                r["adopted"] - r["reply"] for r in done if "reply" in r
+            ),
+            "p95_all_us": None
+            if waiting or not done
+            else quantiles(r["adopted"] - r["start_submit"] for r in done)[1],
+            "pending_max_us": max(
+                (observed - r["accepted"] for r in waiting), default=0
+            ),
+        }
+    elapsed = max(r.get("adopted", 0) for r in rows) - first
+    result["rate"] = result["all"]["adopted"] * 1e6 / elapsed
+    result["elapsed_us"] = elapsed
+    return result
+
+
+def drive(lab, width, cycles, fast, deadline):
+    start = clock()
+    users = add_members(lab, width)
+    hot = users[: width // 2]
+    expected = {
+        "check": b"ok",
+        "shared": b"base",
+        "untouched": b"Z" * 1048576,
+        **{f"file-{u}": b"old" for u in users},
+    }
+    initial = lab.seed(expected)
+    lab.start()
+    original = inventory(lab)
+    marks = [load(lab, start)]
+    sizes = {}
+
+    def measure_space():
+        for who in users:
+            sizes[who] = max(sizes.get(who, 0), space(lab, who))
+
+    tip, entries, waiting, counts = wave(lab, users, initial["head"], 0, hot, expected)
+    first = min(r["start_submit"] for r in entries)
+    waves = [counts]
+    measure_space()
+    marks.append(load(lab, start))
+    restarts = 0
+    if not cycles:
+        tip, order = finish(lab, waiting, expected, tip, fast)
+        assert len(order) == len(waiting)
+        assert (
+            sorted(expected["shared"].decode().split("+"))
+            == sorted(f"{u}-0" for u in hot)
+            if hot
+            else expected["shared"] == b"base"
+        )
+    else:
+        assert len(waiting) == 7
+        independent = users[len(hot) :]
+        for n in range(1, cycles + 1):
+            if n % 16 == 0:
+                lab.restart()
+                restarts += 1
+                assert lab.hub("op", "tip") == tip
+            subset = independent[4 * (n % 2) : 4 * (n % 2) + 4]
+            nxt, r, blocked, stats = wave(lab, subset, tip["head"], n, [], expected)
+            assert not blocked and nxt["generation"] == tip["generation"] + 1
+            tip = nxt
+            entries.extend(r)
+            waves.append(stats)
+            marks.append(load(lab, start))
+            measure_space()
+            assert (
+                marks[-1]["elapsed_us"] < 600_000_000 and marks[-1]["hub_bytes"] < 2**30
+            )
+        for r in waiting:
+            assert lab.hub(r["who"], "status", r["job"])["adopted"] is None
+            r["reason"] = "awaiting answer"
+    end = clock()
+    measure_space()
+    after = inventory(lab)
+    metrics = summary(entries, deadline, first, end)
+    for who in users:
+        assert (
+            lab.scalar(
+                who,
+                "SELECT count(*) FROM objects WHERE kind='blob' AND length(data)>8192",
+            )
+            == 0
+        )
+    # Capture the metric boundary before a separate, explicitly full audit.
+    calls = lab.calls[:]
+    lab.stop()
+    meters = lab.server_stats[:]
+    lab.start()
+    assert lab.hub("op", "tip") == tip
+    assert lab.rpc("op2", "pull", tip["head"], "full")["complete"]
+    lab.stop()
+    lab.cli("op2", "audit", tip["head"])
+    lab.cli("op2", "restore-all", tip["head"], "restored")
+    assert {
+        f.name: f.read_bytes() for f in (lab.root / "op2" / "restored").iterdir()
+    } == expected
+    # All old submissions referenced by their original IDs; no client content in logs.
+    with closing(sqlite3.connect(f"file:{lab.root}/op2/repo?mode=ro", uri=True)) as db:
+        for r in entries:
+            exists = db.execute(
+                "SELECT 1 FROM objects WHERE id=? AND kind='commit'", [r.pop("source")]
+            ).fetchone()
+            assert bool(exists) == ("adopted" in r)
+    marks.append(load(lab, start))
+    return {
+        "width": width,
+        "cycles": cycles,
+        "strategy": "fast" if fast else "initial",
+        "restarts": restarts,
+        "summary": metrics,
+        "waves": waves,
+        "rows": entries,
+        "calls": calls,
+        "server": meters,
+        "marks": marks,
+        "peer_peak": sizes,
+        "growth": diff(after, original),
+        "full_restore": True,
+    }
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("out", type=Path)
+    p.add_argument("binary", type=Path)
+    p.add_argument("--width", type=int, choices=[1, 4, 16], default=16)
+    p.add_argument("--cycles", type=int, default=0)
+    p.add_argument("--initial", action="store_true")
+    p.add_argument("--deadline-ms", type=int, default=1100)
+    args = p.parse_args()
+    assert __debug__ and (
+        not args.cycles or (args.width == 16 and 1 <= args.cycles <= 448)
+    )
+    os.environ["TABULA_TRIAL_STATS"] = "1"
+    assert not args.out.exists()
+    with Lab.open(args.binary) as lab:
+        data = drive(
+            lab, args.width, args.cycles, not args.initial, args.deadline_ms * 1000
+        )
+    data["sha256"] = hashlib.sha256(args.binary.read_bytes()).hexdigest()
+    data["deadline_ms"] = args.deadline_ms
+    data["commit"] = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], text=True
+    ).strip()
+    with args.out.open("x") as dest:
+        json.dump(data, dest)
+    print(args.out.name, data["summary"]["all"], round(data["summary"]["rate"], 2))
+
+
+if __name__ == "__main__":
+    main()
