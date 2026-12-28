@@ -49,6 +49,7 @@ pub struct Stats {
     pub lock_wait_us: u64,
     pub object_bytes_read: u64,
     pub object_bytes_written: u64,
+    pub commit_reads: u64,
     pub node_reads: u64,
     pub node_writes: u64,
     pub blob_bytes_read: u64,
@@ -59,6 +60,7 @@ pub struct Repo {
     pub(crate) db: Connection,
     pub(crate) actor: Id,
     stats: Cell<Stats>,
+    pub(crate) ancestry: std::cell::RefCell<crate::integrate::Ancestry>,
 }
 
 pub(crate) fn digest(kind: &str, body: &[u8]) -> Id {
@@ -121,6 +123,7 @@ impl Repo {
             "unsupported store format: expected v2 with history provenance"
         );
         let actor = db.query_row("SELECT actor FROM identity", [], |r| r.get(0))?;
+        crate::cert::install(&db)?;
         // Additive v2 extension. Receipts and refs share one transaction.
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS submissions(
@@ -132,6 +135,7 @@ impl Repo {
             db,
             actor,
             stats: Cell::default(),
+            ancestry: Default::default(),
         })
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -181,6 +185,9 @@ impl Repo {
         ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
         let mut stats = self.stats.get();
         stats.object_bytes_read += bytes.len() as u64;
+        if kind == COMMIT {
+            stats.commit_reads += 1;
+        }
         if kind == NODE {
             stats.node_reads += 1;
         }

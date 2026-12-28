@@ -28,6 +28,10 @@ enum Cmd {
     Successors {
         id: String,
     },
+    /// Bypass completeness certificates and verify all dependencies.
+    Audit {
+        id: String,
+    },
     /// Send one immutable history to a new offline bundle.
     Send {
         id: String,
@@ -189,6 +193,7 @@ fn main() -> Result<()> {
             print(repo.rewrite(&task, &Tip { head, generation }, &request, op)?)
         }
         Cmd::Successors { id } => print(repo.successors(&id)?),
+        Cmd::Audit { id } => repo.audit_full(&id),
         Cmd::Send { id, bundle } => {
             let parent = bundle
                 .parent()

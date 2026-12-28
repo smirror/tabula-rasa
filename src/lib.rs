@@ -1,4 +1,5 @@
 //! Contracts shared by the reference model and the persistent implementation.
+mod cert;
 mod fetch;
 mod history;
 mod integrate;

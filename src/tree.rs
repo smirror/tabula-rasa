@@ -88,6 +88,54 @@ impl Repo {
         }
         Ok(Some(self.put_json(NODE, &n)?))
     }
+    /// Walk all three roots in lockstep. A pruned path has the same value
+    /// on all sides, so both rename comparisons and ordinary three-way
+    /// comparisons are invariant under replacing that value by None.
+    pub(crate) fn comparison_indexes(&self, heads: [&str; 3], epoch: i64) -> Result<[Index; 3]> {
+        let mut out: [Index; 3] = Default::default();
+        let mut roots: [Option<Id>; 3] = Default::default();
+        for (slot, head) in roots.iter_mut().zip(heads) {
+            *slot = Some(self.commit(head)?.snapshot);
+        }
+        let mut stack = vec![(String::new(), roots)];
+        let mut checked = std::collections::BTreeSet::new();
+        while let Some((prefix, ids)) = stack.pop() {
+            let same = ids[0] == ids[1] && ids[1] == ids[2];
+            if same && let Some(id) = &ids[0] {
+                if self.certified(epoch, id, "index")? {
+                    continue;
+                }
+                // A matching ID alone is not proof that a sparse replica has
+                // the subtree. Cache only after the entire walk succeeds.
+                checked.insert(id.clone());
+            }
+            let mut children = BTreeMap::<u8, [Option<Id>; 3]>::new();
+            for (slot, id) in ids.into_iter().enumerate() {
+                let Some(id) = id else { continue };
+                let node = self.node(&id)?;
+                if let Some(file) = node.file {
+                    crate::check_path(&prefix)?;
+                    if !same {
+                        out[slot].insert(prefix.clone(), file);
+                    }
+                }
+                for (edge, child) in node.children {
+                    ensure!(
+                        edge.is_ascii() && prefix.len() < 240,
+                        "invalid tree depth or edge"
+                    );
+                    children.entry(edge).or_default()[slot] = Some(child);
+                }
+            }
+            for (edge, child) in children {
+                let mut p = prefix.clone();
+                p.push(edge.into());
+                stack.push((p, child));
+            }
+        }
+        self.certify(epoch, checked.iter().map(|id| (id, "index")))?;
+        Ok(out)
+    }
     /// Full metadata enumeration, not used in scoped recording.
     pub fn index(&self, commit: &str) -> Result<Index> {
         let mut out = Index::new();

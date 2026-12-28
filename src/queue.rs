@@ -82,8 +82,9 @@ impl Repo {
             return Ok(old);
         }
         // Missing *requests* can arrive later; the submitted version itself must exist.
-        self.require_complete(source)?;
+        let epoch = self.require_complete(source)?;
         let tx = self.write()?;
+        self.check_epoch(epoch)?;
         if let Some(old) = replay()? {
             return Ok(old);
         }

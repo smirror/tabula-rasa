@@ -32,6 +32,7 @@ impl Repo {
         &self,
         head: &str,
         events: &[(Id, Rewrite)],
+        cached: Option<i64>,
     ) -> Result<BTreeMap<Id, (String, usize)>> {
         let producers = Producers::new(events)?;
         let mut required = BTreeSet::new();
@@ -40,6 +41,15 @@ impl Repo {
         while let Some((kind, id)) = pending.pop() {
             if let Some((seen, _)) = found.get(&id) {
                 ensure!(seen == kind, "dependency type mismatch");
+                continue;
+            }
+            // A split's two outputs can be reached by different paths. Never
+            // prune commit/event edges when provenance is present. Transfers
+            // and explicit audits always enumerate their entire closure.
+            if let Some(epoch) = cached
+                && (matches!(kind, NODE | BLOB) || (kind == COMMIT && events.is_empty()))
+                && self.certified(epoch, &id, kind)?
+            {
                 continue;
             }
             let body = self.get(kind, &id)?;
@@ -153,16 +163,31 @@ impl Repo {
         );
         Ok(found)
     }
-    pub(crate) fn require_complete(&self, head: &str) -> Result<()> {
-        self.closure(head, &self.relations()?)?;
-        Ok(())
+    /// Re-read every reachable object, bypassing all local certificates.
+    pub fn audit_full(&self, head: &str) -> Result<()> {
+        let epoch = self.epoch()?;
+        self.closure(head, &self.relations()?, None)?;
+        self.check_epoch(epoch)
+    }
+    pub(crate) fn require_complete(&self, head: &str) -> Result<i64> {
+        let epoch = self.epoch()?;
+        let events = self.relations()?;
+        let verified = self.closure(head, &events, Some(epoch))?;
+        self.certify(
+            epoch,
+            verified.iter().filter_map(|(id, (kind, _))| {
+                (matches!(kind.as_str(), NODE | BLOB) || (kind == COMMIT && events.is_empty()))
+                    .then_some((id, kind.as_str()))
+            }),
+        )?;
+        Ok(epoch)
     }
     /// Offline file or stream; the caller owns transport authentication.
     pub fn send(&self, head: &str, mut out: impl Write) -> Result<usize> {
         let header = Header {
             actor: self.actor.clone(),
             head: head.into(),
-            objects: self.closure(head, &self.relations()?)?,
+            objects: self.closure(head, &self.relations()?, None)?,
         };
         let bytes = serde_json::to_vec(&header)?;
         ensure!(
@@ -245,7 +270,7 @@ impl Repo {
             self.put_json(REWRITE, event)?;
         }
         ensure!(
-            self.closure(&header.head, &relations)? == header.objects,
+            self.closure(&header.head, &relations, None)? == header.objects,
             "incomplete or unrelated graph"
         );
         self.remember(
