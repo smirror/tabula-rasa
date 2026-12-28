@@ -105,6 +105,9 @@ def run(args, root, out):
     if args.mode == "matrix":
         cells = itertools.product((4000, 40000, 400000), (1, 2, 10), (1, 4, 16))
         rounds = 21
+    elif args.mode == "followup":
+        cells = [(4000, 2, 16), (40000, 1, 4), (400000, 10, 1)] * 7
+        rounds = 21
     else:
         cells = [(40000, 2, 16)] * (7 if args.mode == "main" else 3)
         rounds = 41
@@ -163,7 +166,22 @@ def run(args, root, out):
             ),
             flush=True,
         )
-    if args.mode != "matrix":
+    if args.mode == "followup":
+        for offset in range(3):
+            summary = {
+                key: round(
+                    statistics.median(p["gain"][key] for p in pairs[offset::3]), 2
+                )
+                for key in (
+                    "first_p50",
+                    "first_p95",
+                    "first_write_bytes",
+                    "first_cpu_us",
+                    "steady_p50",
+                )
+            }
+            print(offset, summary)
+    if args.mode in ("main", "tune"):
         med = {
             key: statistics.median(p["gain"][key] for p in pairs)
             for key in pairs[0]["gain"]
@@ -191,7 +209,7 @@ def run(args, root, out):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["tune", "main", "matrix"])
+    ap.add_argument("mode", choices=["tune", "main", "matrix", "followup"])
     ap.add_argument("out", type=Path)
     ap.add_argument("--base", type=Path, default=Path("target/p12-15/p11-record"))
     ap.add_argument(
