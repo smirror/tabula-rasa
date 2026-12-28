@@ -130,8 +130,8 @@ def report(path):
         assert snapshots.setdefault(key[:3], r["snapshot"]) == r["snapshot"]
         groups.setdefault(key, []).append(summarize(r))
     for key, group in groups.items():
-        def typical(k):
-            values = [r[k] for r in group]
+        def typical(k, samples=group):
+            values = [r[k] for r in samples]
             if isinstance(values[0], list):
                 assert all(v == values[0] for v in values)
                 return values[0]
