@@ -1,8 +1,7 @@
 use crate::{
-    Commit, Id, Repo, Tip, View,
+    Commit, Edit, Id, Repo, Tip, View,
     history::Producers,
-    store::COMMIT,
-    tree::{Index, Patch},
+    resolve::{Combination, MergeBase, Moves},
     work,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -26,9 +25,14 @@ pub struct Candidate {
     pub submissions: Vec<crate::Submission>,
 }
 
+const CHECK_ATTEMPTS: &str = "CREATE TABLE IF NOT EXISTS check_attempts(candidate TEXT PRIMARY KEY, attempt INTEGER NOT NULL) WITHOUT ROWID;";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verification {
     pub candidate: Id,
+    /// A new verification supersedes older evidence, even on failure or crash.
+    #[serde(default)]
+    pub attempt: i64,
     pub snapshot: Id,
     pub inputs: Vec<String>,
     #[serde(default)]
@@ -42,36 +46,27 @@ pub struct PhaseStats {
     pub us: u128,
 }
 
-type Moves = BTreeSet<(String, String)>;
-
-// A deletion of x in both snapshots does not prove agreement: one side
-// might have moved x. Compare explicit edges before merging path values.
-fn check_moves(
-    moves: &Moves,
-    peers: &Moves,
-    base: &Index,
-    ours: &Index,
-    theirs: &Index,
-) -> Result<()> {
-    let touched: BTreeSet<_> = peers.iter().flat_map(|(from, to)| [from, to]).collect();
-    for edge in moves {
-        let (from, to) = edge;
-        let same = peers.contains(edge);
-        for path in [from, to] {
-            let intersects = touched.contains(path);
-            if same {
-                ensure!(
-                    ours.get(path) == theirs.get(path),
-                    "conflict after rename {from} -> {to}: {path}"
-                );
-            } else {
-                ensure!(
-                    !intersects && base.get(path) == theirs.get(path),
-                    "conflict with rename {from} -> {to}: {path}"
-                );
-            }
-        }
-    }
+#[test]
+fn unversioned_proof_is_readable_but_cannot_start_a_new_publication() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = Repo::init(tmp.path().join("legacy"))?;
+    let initial = repo.tip("main")?;
+    let candidate = repo.propose("main", &initial.head)?;
+    let snapshot = repo.commit(&initial.head)?.snapshot;
+    let legacy=repo.put_json(VERIFIED,&serde_json::json!({"candidate":candidate,"snapshot":snapshot,"inputs":[],"absent":[],"command":["/usr/bin/true"]}))?;
+    repo.db
+        .execute_batch("CREATE TABLE failed_checks(candidate TEXT PRIMARY KEY,inputs TEXT)")?;
+    repo.db
+        .execute("INSERT INTO failed_checks VALUES(?,'[]')", [&candidate])?;
+    assert_eq!(repo.verification(&legacy)?.attempt, 0);
+    let error = repo.adopt(&legacy, "publish").unwrap_err();
+    assert!(
+        error.to_string().contains("legacy verification"),
+        "{error:#}"
+    );
+    assert_eq!(repo.tip("main")?, initial);
+    let fresh = repo.verify(&candidate, &[], &["/usr/bin/true".into()])?;
+    repo.adopt(&fresh, "publish")?;
     Ok(())
 }
 
@@ -152,7 +147,7 @@ impl Repo {
         }
         Ok(moves)
     }
-    fn merge_base(&self, left: &str, right: &str) -> Result<(Id, Moves, Moves)> {
+    fn merge_base(&self, left: &str, right: &str) -> Result<Option<MergeBase>> {
         let events = self.relations()?;
         let producers = Producers::new(&events)?;
         let a = self.ancestors(left, Some(&producers))?;
@@ -165,9 +160,25 @@ impl Repo {
                 }
             }
         }
-        ensure!(common.len() == 1, "ambiguous or missing merge base");
+        if common.len() != 1 {
+            return Ok(None);
+        }
         let base = common.pop_first().unwrap().clone();
-        Ok((base, self.moves_since(&a, &b)?, self.moves_since(&b, &a)?))
+        // Two independent replacements of the same old version can have
+        // identical physical parents. Use only events on these two histories.
+        let mut amended = [false; 2];
+        for (_, event) in events {
+            if matches!(event.edit, Edit::Amend { .. }) && event.expected.head == base {
+                amended[0] |= a.contains_key(&event.result.head);
+                amended[1] |= b.contains_key(&event.result.head);
+            }
+        }
+        Ok(Some(MergeBase {
+            base,
+            left_moves: self.moves_since(&a, &b)?,
+            right_moves: self.moves_since(&b, &a)?,
+            parallel_amend: amended == [true; 2],
+        }))
     }
     /// Prepare an integration without moving either ref. Inputs are immutable IDs.
     pub fn propose(&self, target: &str, source: &str) -> Result<Id> {
@@ -179,7 +190,11 @@ impl Repo {
     }
     fn proposal(&self, target: &str, source: &str, full: bool) -> Result<Id> {
         let expected = self.tip(target)?;
-        let (base, head) = self.combine_mode(target, &expected.head, source, full)?;
+        let (base, head) = match self.combine(target, &expected.head, source, full)? {
+            Combination::Ready(base, head) => (base, head),
+            Combination::Blocked(plan, _) => bail!("{}", plan.reason(&expected.head, source)),
+            Combination::Ambiguous => bail!("ambiguous or missing merge base"),
+        };
         self.save_candidate(&Candidate {
             target: target.into(),
             expected,
@@ -192,16 +207,13 @@ impl Repo {
     pub(crate) fn save_candidate(&self, candidate: &Candidate) -> Result<Id> {
         self.put_json(CANDIDATE, candidate)
     }
-    pub(crate) fn combine(&self, target: &str, left_tip: &str, source: &str) -> Result<(Id, Id)> {
-        self.combine_mode(target, left_tip, source, false)
-    }
-    fn combine_mode(
+    pub(crate) fn combine(
         &self,
         target: &str,
         left_tip: &str,
         source: &str,
         full: bool,
-    ) -> Result<(Id, Id)> {
+    ) -> Result<Combination> {
         let epoch = self.epoch()?;
         {
             let mut cache = self.ancestry.borrow_mut();
@@ -212,65 +224,67 @@ impl Repo {
         }
         // Logical ancestry is not permission to discard a physical parent.
         // Only a real fast-forward needs no comparison of the two histories.
-        let (base, head) = if self.ancestors(source, None)?.contains_key(left_tip) {
-            (left_tip.into(), source.into())
+        let result = if self.ancestors(source, None)?.contains_key(left_tip) {
+            Combination::Ready(left_tip.into(), source.into())
         } else if self.ancestors(left_tip, None)?.contains_key(source) {
-            (source.into(), left_tip.into())
-        } else {
-            let (base, left_moves, right_moves) = self.merge_base(left_tip, source)?;
-            let [ancestor, left, right] = if full {
+            Combination::Ready(source.into(), left_tip.into())
+        } else if let Some(common) = self.merge_base(left_tip, source)? {
+            let indexes = if full {
                 [
-                    self.index(&base)?,
+                    self.index(&common.base)?,
                     self.index(left_tip)?,
                     self.index(source)?,
                 ]
             } else {
-                self.comparison_indexes([&base, left_tip, source], epoch)?
+                self.comparison_indexes([&common.base, left_tip, source], epoch)?
             };
-            let validate = || -> Result<()> {
-                check_moves(&left_moves, &right_moves, &ancestor, &left, &right)?;
-                check_moves(&right_moves, &left_moves, &ancestor, &right, &left)
-            };
-            validate().with_context(|| {
-                format!("rename conflict: base={base}, left={left_tip}, right={source}")
-            })?;
-            let mut patch = Patch::new();
-            for p in ancestor.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
-                let (a, l, r) = (ancestor.get(p), left.get(p), right.get(p));
-                if a == r || l == r {
-                    continue;
-                }
-                if a != l {
-                    bail!("conflict: {p}; base={base}, left={left_tip}, right={source}");
-                }
-                patch.insert(p.clone(), r.cloned());
+            let (mut plan, automatic) = self.compare(common, indexes)?;
+            if plan.paths.is_empty() {
+                let tx = self.write()?;
+                self.check_epoch(epoch)?;
+                plan.patch.extend(self.store_answer(&automatic)?);
+                let head = self.merge_commit(target, left_tip, source, &plan.patch)?;
+                tx.commit()?;
+                Combination::Ready(plan.base, head)
+            } else {
+                Combination::Blocked(Box::new(plan), automatic)
             }
-            let tx = self.write()?;
-            self.check_epoch(epoch)?;
-            let snapshot = self.patch(&self.commit(left_tip)?.snapshot, &patch)?;
-            let merged = self.put_json(
-                COMMIT,
-                &Commit {
-                    snapshot,
-                    parents: vec![left_tip.into(), source.into()],
-                    author: self.actor.clone(),
-                    message: format!("merge into {target}"),
-                    operation: "merge".into(),
-                    origin: crate::Origin::Ordinary,
-                    renames: None,
-                },
-            )?;
-            tx.commit()?;
-            (base, merged)
+        } else {
+            Combination::Ambiguous
         };
         self.check_epoch(epoch)?;
-        Ok((base, head))
+        Ok(result)
     }
     pub fn candidate(&self, id: &str) -> Result<Candidate> {
         Ok(serde_json::from_slice(&self.get(CANDIDATE, id)?)?)
     }
     pub fn verification(&self, id: &str) -> Result<Verification> {
         Ok(serde_json::from_slice(&self.get(VERIFIED, id)?)?)
+    }
+    fn start_check(&self, id: &str) -> Result<i64> {
+        // Persist invalidation *before* invoking the command. No writer lock
+        // spans execution. A later check may supersede a slow earlier one.
+        let tx = self.write()?;
+        self.db.execute_batch(CHECK_ATTEMPTS)?;
+        let attempt=self.db.query_row(
+            "INSERT INTO check_attempts VALUES(?,1) ON CONFLICT(candidate) DO UPDATE SET attempt=attempt+1 RETURNING attempt",
+            [id],|r|r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(attempt)
+    }
+    pub(crate) fn check_attempt(&self, id: &str, expected: i64) -> Result<()> {
+        // Older versions did not reliably track failures. Keep their evidence
+        // readable and adopted requests replayable, but demand a fresh proof
+        // for any new publication, even if no attempt row exists yet.
+        ensure!(expected > 0, "legacy verification; verify again");
+        let current: i64 = self.db.query_row(
+            "SELECT COALESCE((SELECT attempt FROM check_attempts WHERE candidate=?),0)",
+            [id],
+            |r| r.get(0),
+        )?;
+        ensure!(current == expected, "superseded verification; verify again");
+        Ok(())
     }
     /// Run a trusted local command, never commands received through synchronization.
     /// This isolates inputs, not processes. Only input files named here are supplied.
@@ -288,6 +302,7 @@ impl Repo {
     ) -> Result<Id> {
         let candidate = self.candidate(id)?;
         let program = command.first().context("missing command")?;
+        let attempt = self.start_check(id)?;
         let snapshot = self.commit(&candidate.head)?.snapshot;
         if paths.is_empty() && absent.is_empty() {
             let root = self.node(&snapshot)?;
@@ -323,7 +338,12 @@ impl Repo {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(std::io::stderr()))
             .status()?;
-        ensure!(result.success(), "verification failed: {result}");
+        if !result.success() {
+            if !candidate.submissions.is_empty() {
+                self.note_failure(id, attempt, paths, absent)?;
+            }
+            bail!("verification failed: {result}");
+        }
         for p in paths {
             ensure!(
                 work::read(&root, p)? == view.read(self, p)?,
@@ -339,16 +359,21 @@ impl Repo {
         for p in absent {
             work::check_absent(&root, p)?;
         }
-        self.put_json(
+        let tx = self.write()?;
+        self.check_attempt(id, attempt)?;
+        let proof = self.put_json(
             VERIFIED,
             &Verification {
                 candidate: id.into(),
+                attempt,
                 snapshot,
                 inputs: paths.to_vec(),
                 absent: absent.to_vec(),
                 command: command.to_vec(),
             },
-        )
+        )?;
+        tx.commit()?;
+        Ok(proof)
     }
     /// Only a local successful verification can move its exact target.
     pub fn adopt(&self, proof: &str, request: &str) -> Result<Tip> {
@@ -412,6 +437,7 @@ impl Repo {
         if let Some(t) = self.replay(&self.actor, request, &payload)? {
             return Ok(t);
         }
+        self.check_attempt(&verification.candidate, verification.attempt)?;
         ensure!(
             self.commit(&c.head)?.snapshot == verification.snapshot,
             "different inputs"

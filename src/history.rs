@@ -175,6 +175,82 @@ impl Repo {
             .filter(|r| r.old.iter().any(|v| v == old))
             .collect())
     }
+    // Derive the complete split from immutable inputs. The receiver must not
+    // rely on the sender to pick a valid intermediate snapshot or move graph.
+    fn split_plan(&self, c: &Commit, first: &[String]) -> Result<(Patch, (Edges, Edges))> {
+        let [parent] = c.parents.as_slice() else {
+            anyhow::bail!("invalid split parent")
+        };
+        let [before, after] = self.changed_indexes(&self.commit(parent)?.snapshot, &c.snapshot)?;
+        let mut patch = Patch::new();
+        for p in first {
+            crate::check_path(p)?;
+            ensure!(before.get(p) != after.get(p), "not changed: {p}");
+            ensure!(
+                patch.insert(p.clone(), after.get(p).cloned()).is_none(),
+                "duplicate split path"
+            );
+        }
+        ensure!(!patch.is_empty(), "empty first part");
+        let edges = c
+            .renames
+            .as_ref()
+            .context("cannot split a legacy commit without rename provenance")?;
+        let groups = partition_renames(edges, &patch, &before, &after)?;
+        Ok((patch, groups))
+    }
+
+    /// In addition to closure's dependency and parent checks, check the
+    /// transformation itself, including every move edge, against local data.
+    pub(crate) fn validate_transformation(&self, r: &Rewrite) -> Result<()> {
+        ensure!(r.task != "main", "cannot rewrite main");
+        let input = self.commit(&r.expected.head)?;
+        let output = self.commit(&r.result.head)?;
+        let [parent] = input.parents.as_slice() else {
+            anyhow::bail!("invalid rewrite parent")
+        };
+        let (message, moves) = match &r.edit {
+            Edit::Split { first } => {
+                let (patch, (selected, remaining)) = self.split_plan(&input, first)?;
+                let part = self.commit(r.new.first().context("missing first part")?)?;
+                // A full audit must not write even provisional index nodes.
+                let [before, after] =
+                    self.changed_indexes(&self.commit(parent)?.snapshot, &part.snapshot)?;
+                let actual: Patch = before
+                    .keys()
+                    .chain(after.keys())
+                    .map(|p| (p.clone(), after.get(p).cloned()))
+                    .collect();
+                ensure!(
+                    part.snapshot != input.snapshot
+                        && actual == patch
+                        && part.renames == Some(selected)
+                        && part.message == format!("{} (1/2)", input.message),
+                    "incorrect split contents"
+                );
+                (format!("{} (2/2)", input.message), Some(remaining))
+            }
+            Edit::Squash { message } => (
+                message.clone(),
+                combine(self.commit(parent)?.renames, input.renames),
+            ),
+            Edit::Amend { message, draft } => {
+                let moves = if let Some(draft) = draft {
+                    combine(input.renames, self.commit(draft)?.renames)
+                } else {
+                    input.renames
+                };
+                (message.clone(), moves)
+            }
+            Edit::Undo { .. } => anyhow::bail!("undo is local only"),
+        };
+        ensure!(
+            output.message == message && output.renames == moves,
+            "incorrect rewrite message or moves"
+        );
+        Ok(())
+    }
+
     pub fn rewrite(&self, task: &str, expected: &Tip, request: &str, edit: Edit) -> Result<Tip> {
         ensure!(task != "main", "rewrite a task, never main");
         let payload = intent(task, expected, &edit)?;
@@ -206,26 +282,10 @@ impl Repo {
             )
         };
         // Compute the split before taking the writer lock; all inputs are immutable.
-        let mut patch = Patch::new();
-        let mut groups = None;
-        if let Edit::Split { first } = &edit {
-            let before = self.index(parent)?;
-            let after = self.index(head)?;
-            for p in first {
-                crate::check_path(p)?;
-                ensure!(before.get(p) != after.get(p), "not changed: {p}");
-                ensure!(
-                    patch.insert(p.clone(), after.get(p).cloned()).is_none(),
-                    "duplicate split path"
-                );
-            }
-            ensure!(!patch.is_empty(), "empty first part");
-            let edges = c
-                .renames
-                .as_ref()
-                .context("cannot split a legacy commit without rename provenance")?;
-            groups = Some(partition_renames(edges, &patch, &before, &after)?);
-        }
+        let split = match &edit {
+            Edit::Split { first } => Some(self.split_plan(&c, first)?),
+            _ => None,
+        };
         let tx = self.write()?;
         if let Some(result) = self.replay(&self.actor, request, &payload)? {
             return Ok(result);
@@ -243,9 +303,9 @@ impl Repo {
                 new.push(make(c.parents, snapshot, message.clone(), renames)?);
             }
             Edit::Split { .. } => {
+                let (patch, (selected, remaining)) = split.context("missing split plan")?;
                 let middle = self.patch(&self.commit(parent)?.snapshot, &patch)?;
                 ensure!(middle != c.snapshot, "empty second part");
-                let (selected, remaining) = groups.context("missing split plan")?;
                 let first = make(
                     c.parents,
                     middle,

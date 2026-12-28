@@ -1,0 +1,180 @@
+use super::*;
+use crate::{Change, File};
+
+pub(super) fn stop(stage: &str) {
+    if std::env::var("P9_SERIES_STOP").as_deref() == Ok(stage) {
+        std::process::exit(84)
+    }
+}
+
+#[test]
+fn admission_crash_and_lost_response() -> Result<()> {
+    if let Some(root) = std::env::var_os("P9_SERIES_CHILD") {
+        let root = std::path::Path::new(&root);
+        let sender = Repo::open(root.join("sender"))?;
+        let hub = Repo::open(root.join("hub"))?;
+        hub.sync_since(
+            &sender,
+            &hub.tip("work")?.head,
+            &sender.tip("job")?.head,
+            "pull",
+            None,
+        )?;
+        panic!("did not stop")
+    }
+    for stage in ["before", "after"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let hub = Repo::init(root.join("hub"))?;
+        let sender = Repo::init(root.join("sender"))?;
+        let file = File::plain(vec![9]);
+        let plan = hub.confirm("work", vec![Change::Put("private".into(), file.clone())])?;
+        let base = hub.record(&plan, &[], "seed", "seed", |_| Ok(file.clone()))?;
+        sender.fetch_paths(&hub, &base.head, &["x".into()])?;
+        sender.branch("job", &base.head)?;
+        let file = File::plain(vec![11]);
+        let plan = sender.confirm("job", vec![Change::Put("x".into(), file.clone())])?;
+        let head = sender.record(&plan, &[], "one", "one", |_| Ok(file.clone()))?;
+        drop(hub);
+        let rc = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "sync::series::tests::admission_crash_and_lost_response",
+            ])
+            .env("P9_SERIES_CHILD", root)
+            .env("P9_SERIES_STOP", stage)
+            .status()?;
+        assert_eq!(rc.code(), Some(84));
+        let hub = Repo::open(root.join("hub"))?;
+        assert_eq!(hub.commit(&head.head).is_ok(), stage == "after");
+        assert!(hub.status("main", "pull")?.is_none());
+        let report = hub.sync_since(&sender, &base.head, &head.head, "pull", None)?;
+        assert!(report.complete && report.blobs == 0);
+        assert_eq!(report.replay, stage == "after");
+        hub.audit_full(&head.head)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn forged_path_declarations_or_moves_do_not_install_history() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let hub = Repo::init(tmp.path().join("hub"))?;
+    let sender = Repo::init(tmp.path().join("sender"))?;
+    let put = |repo: &Repo, task: &str, request: &str, paths: &[&str]| {
+        let file = File::plain(request.as_bytes().to_vec());
+        let plan = repo.confirm(
+            task,
+            paths
+                .iter()
+                .map(|p| Change::Put(p.to_string(), file.clone()))
+                .collect(),
+        )?;
+        repo.record(&plan, &[], request, request, |_| Ok(file.clone()))
+    };
+    let base = put(&hub, "work", "seed", &["x", "y", "other"])?.head;
+    sender.fetch_paths(&hub, &base, &["x".into(), "y".into()])?;
+    sender.branch("job", &base)?;
+    let head = put(&sender, "job", "both", &["x", "y"])?.head;
+    let mut forged = sender.commit(&head)?;
+    forged.renames = Some(vec![("x".into(), "y".into())]);
+    let bad = sender.put_json(COMMIT, &forged)?;
+    let err = hub
+        .sync_since(&sender, &base, &bad, "pull", None)
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid move"));
+    assert!(hub.commit(&bad).is_err());
+    for (omit, reason) in [(false, "wrong previous"), (true, "incorrect inherited")] {
+        let mut series = sender.describe_series(&base, &head)?;
+        let step = series.steps.get_mut(&head).unwrap();
+        step.before.remove("x");
+        if omit {
+            step.after.remove("x");
+        }
+        let err = hub
+            .admit_series(&series, hub.epoch()?, &sender.actor, "pull", &base, &head)
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err:#}");
+        assert!(hub.commit(&head).is_err());
+    }
+    // A split's first output is not free to move paths to the wrong part.
+    let tip = sender.tip("job")?;
+    let split = sender.rewrite(
+        "job",
+        &tip,
+        "split",
+        Edit::Split {
+            first: vec!["x".into()],
+        },
+    )?;
+    hub.sync_since(&sender, &base, &split.head, "valid", None)?;
+    let mut event = hub.successors(&head)?.pop().unwrap();
+    event.edit = Edit::Split {
+        first: vec!["y".into()],
+    };
+    // Give every altered object its real address. The structural checks
+    // (parents, intent, message, final tree) alone would accept the forgery.
+    // Exercise the full-transfer validation on an independent complete
+    // fixture, not by backfilling the sparse terminal.
+    let path = tmp.path().join("forgery");
+    hub.archive_local(&split.head, &path)?;
+    let sender = Repo::open(path)?;
+    // A P8 store can contain a structurally certified but false move.
+    // Use an archive without rewrite events so its commit cache is eligible.
+    let prior = tmp.path().join("p8");
+    hub.archive_local(&head, &prior)?;
+    let old = Repo::open(&prior)?;
+    let invalid_move = old.put_json(COMMIT, &forged)?;
+    old.db.execute(
+        "INSERT INTO certified(id,kind,epoch,prefix) VALUES(?,'commit',?,'')",
+        rusqlite::params![invalid_move, old.epoch()?],
+    )?;
+    drop(old);
+    let old = Repo::open(&prior)?;
+    assert!(old.submit("main", &invalid_move, "bad-move", &[]).is_err());
+    assert!(old.status("main", "bad-move")?.is_none());
+    assert!(old.audit_full(&invalid_move).is_err());
+    let invalid_move = sender.put_json(COMMIT, &forged)?;
+    assert!(
+        sender
+            .audit_full(&invalid_move)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid move")
+    );
+    assert!(sender.send(&invalid_move, Vec::new()).is_err());
+    let mut first = sender.commit(&event.new[0])?;
+    let mut second = sender.commit(&event.new[1])?;
+    first.origin = Origin::Rewrite(event.intent()?);
+    second.origin = first.origin.clone();
+    event.new[0] = sender.put_json(COMMIT, &first)?;
+    second.parents[0] = event.new[0].clone();
+    event.new[1] = sender.put_json(COMMIT, &second)?;
+    event.result.head = event.new[1].clone();
+    sender
+        .db
+        .execute("DELETE FROM objects WHERE kind=?", [REWRITE])?;
+    sender.put_json(REWRITE, &event)?;
+    let bad = &event.result.head;
+    let other = Repo::init(tmp.path().join("other"))?;
+    other.sync_from(&hub, &base, "seed", None)?;
+    let rejected = other
+        .sync_since(&sender, &base, bad, "bad", None)
+        .unwrap_err();
+    assert!(
+        rejected.to_string().contains("incorrect split"),
+        "{rejected:#}"
+    );
+    assert!(other.commit(bad).is_err());
+    assert!(
+        sender
+            .audit_full(bad)
+            .unwrap_err()
+            .to_string()
+            .contains("incorrect split")
+    );
+    assert!(other.sync_from(&sender, bad, "full", None).is_err());
+    assert!(sender.send(bad, Vec::new()).is_err());
+    assert!(other.successors(&head)?.is_empty());
+    hub.audit_full(&split.head)
+}

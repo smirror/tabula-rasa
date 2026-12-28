@@ -1,11 +1,11 @@
 use crate::{
     Change, Commit, File, Id, Repo, Tip, scope,
-    store::{BLOB, COMMIT, MAX_BYTES, digest},
+    store::{BLOB, COMMIT, MAX_BYTES, Prepared, digest},
     tree::Patch,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 
 /// Serializable confirmation receipt. Do not accept receipts from untrusted writers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +19,13 @@ pub struct Plan {
 }
 
 impl Plan {
+    fn payload(&self, only: &[String], message: &str) -> Result<Id> {
+        Ok(digest(
+            "record",
+            &serde_json::to_vec(&(self, only, message))?,
+        ))
+    }
+
     fn select(&self, only: &[String]) -> Result<Vec<&Change<Id>>> {
         let all = scope(&self.changes)?;
         let keys: BTreeSet<_> = only.iter().map(String::as_str).collect();
@@ -91,6 +98,101 @@ impl Repo {
         })
     }
 
+    /// Confirm and immediately record every explicit edit at a pinned tip.
+    /// Supply the first reads, then reread each Put in `read`. To retry use
+    /// the original tip, edits, request and message, even if the task moved.
+    pub fn record_fast(
+        &self,
+        task: &str,
+        expected: &Tip,
+        edits: Vec<Change<Vec<u8>>>,
+        request: &str,
+        message: &str,
+        mut read: impl FnMut(&str) -> Result<File<Vec<u8>>>,
+    ) -> Result<Tip> {
+        let start = Instant::now();
+        ensure!(task != "main", "use a task, not main");
+        scope(&edits)?;
+        let tx = self.db.unchecked_transaction()?;
+        let epoch = self.epoch()?;
+        let root = self.commit(&expected.head)?.snapshot;
+        let mut patch = Patch::new();
+        let mut renames = vec![];
+        let mut blobs = vec![];
+        let mut changes = Vec::with_capacity(edits.len());
+        for edit in edits {
+            changes.push(match edit {
+                Change::Put(p, f) => {
+                    let blob = Prepared::new(BLOB, f.data)?;
+                    let file = File {
+                        data: blob.id().clone(),
+                        executable: f.executable,
+                    };
+                    patch.insert(p.clone(), Some(file.clone()));
+                    blobs.push((p.clone(), f.executable, blob));
+                    Change::Put(p, file)
+                }
+                Change::Delete(p) => {
+                    patch.insert(p.clone(), None);
+                    Change::Delete(p)
+                }
+                Change::Rename(p, q) => {
+                    // The destination may sort before the source in the walk.
+                    let source = self.lookup(&root, &p)?.context("absent source")?;
+                    patch.insert(p.clone(), None);
+                    patch.insert(q.clone(), Some(source));
+                    renames.push((p.clone(), q.clone()));
+                    Change::Rename(p, q)
+                }
+            });
+        }
+        let (snapshot, pending) = self.prepare_patch(&root, &patch)?;
+        for change in &changes {
+            match change {
+                Change::Delete(p) => ensure!(pending.before[p].is_some(), "absent: {p}"),
+                Change::Rename(_, q) => {
+                    ensure!(pending.before[q].is_none(), "occupied destination")
+                }
+                Change::Put(..) => {}
+            }
+        }
+        // Identical to confirm + record with an empty `only`, including the
+        // operation receipt. A replay needs no second read of the editor.
+        let plan = Plan {
+            store: self.actor.clone(),
+            task: task.into(),
+            expected: expected.clone(),
+            before: pending.before,
+            changes,
+            outside_checked: false,
+        };
+        let payload = plan.payload(&[], message)?;
+        if let Some(t) = self.replay(&self.actor, request, &payload)? {
+            return Ok(t);
+        }
+        tx.commit()?;
+        self.count(|s| s.record_prepare_us += start.elapsed().as_micros() as u64);
+        for (path, executable, blob) in &blobs {
+            let current = read(path)?;
+            ensure!(
+                current.executable == *executable && current.data == blob.bytes(),
+                "changed since confirmation: {path}"
+            );
+        }
+        self.finish_record(&plan, request, message, &payload, renames, || {
+            // Append-only inserts are safe; reject destructive changes since
+            // the read snapshot before trusting its proofs or skipping nodes.
+            self.check_epoch(epoch)?;
+            for (_, _, blob) in blobs {
+                blob.store(self)?;
+            }
+            for node in pending.nodes {
+                node.store(self)?;
+            }
+            Ok(snapshot)
+        })
+    }
+
     pub fn record(
         &self,
         plan: &Plan,
@@ -104,7 +206,7 @@ impl Repo {
             "confirmation belongs to another store"
         );
         ensure!(plan.task != "main", "use a task, not main");
-        let payload = digest("record", &serde_json::to_vec(&(plan, only, message))?);
+        let payload = plan.payload(only, message)?;
         if let Some(t) = self.replay(&self.actor, request, &payload)? {
             return Ok(t);
         }
@@ -146,15 +248,30 @@ impl Repo {
                 }
             }
         }
+        self.finish_record(plan, request, message, &payload, renames, || {
+            for data in contents {
+                self.put(BLOB, &data)?;
+            }
+            self.patch(&root, &patch)
+        })
+    }
+
+    fn finish_record(
+        &self,
+        plan: &Plan,
+        request: &str,
+        message: &str,
+        payload: &str,
+        renames: Vec<(String, String)>,
+        write_snapshot: impl FnOnce() -> Result<Id>,
+    ) -> Result<Tip> {
         let tx = self.write()?;
-        if let Some(t) = self.replay(&self.actor, request, &payload)? {
+        let locked = Instant::now();
+        if let Some(t) = self.replay(&self.actor, request, payload)? {
             return Ok(t);
         }
         ensure!(self.tip(&plan.task)? == plan.expected, "stale tip");
-        for data in contents {
-            self.put(BLOB, &data)?;
-        }
-        let snapshot = self.patch(&root, &patch)?;
+        let snapshot = write_snapshot()?;
         let head = self.put_json(
             COMMIT,
             &Commit {
@@ -170,10 +287,11 @@ impl Repo {
         #[cfg(test)]
         crash_at("objects");
         let result = self.advance(&plan.task, &plan.expected, &head)?;
-        self.remember(&self.actor, request, &payload, &result)?;
+        self.remember(&self.actor, request, payload, &result)?;
         #[cfg(test)]
         crash_at("ref");
         tx.commit()?;
+        self.count(|s| s.record_lock_us += locked.elapsed().as_micros() as u64);
         #[cfg(test)]
         crash_at("reply");
         Ok(result)
@@ -221,13 +339,21 @@ mod tests {
         let file = || File::plain(vec![1, 2]);
         if let Ok(path) = std::env::var("TABULA_TEST_CHILD") {
             let repo = Repo::open(path).unwrap();
-            let plan = repo
-                .confirm("work", vec![Change::Put("a".into(), file())])
-                .unwrap();
-            repo.record(&plan, &[], "r", "m", |_| Ok(file())).unwrap();
+            let edits = vec![Change::Put("a".into(), file())];
+            if std::env::var("TABULA_TEST_API").as_deref() == Ok("fast") {
+                let tip = repo.tip("work").unwrap();
+                repo.record_fast("work", &tip, edits, "r", "m", |_| Ok(file()))
+                    .unwrap();
+            } else {
+                let plan = repo.confirm("work", edits).unwrap();
+                repo.record(&plan, &[], "r", "m", |_| Ok(file())).unwrap();
+            }
             panic!("did not stop");
         }
-        for stage in ["objects", "ref", "reply"] {
+        for (stage, api) in ["objects", "ref", "reply"]
+            .into_iter()
+            .flat_map(|stage| [(stage, "plan"), (stage, "fast")])
+        {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("db");
             let repo = Repo::init(&db).unwrap();
@@ -239,6 +365,7 @@ mod tests {
                 .args(["--exact", "record::tests::a09_process_stop"])
                 .env("TABULA_TEST_CHILD", &db)
                 .env("TABULA_TEST_STOP", stage)
+                .env("TABULA_TEST_API", api)
                 .status()
                 .unwrap();
             assert_eq!(status.code(), Some(81));
@@ -250,7 +377,7 @@ mod tests {
             );
             let t = repo.record(&plan, &[], "r", "m", |_| Ok(file())).unwrap();
             println!(
-                "recovery {stage} open+inspect+retry_us={}",
+                "recovery {api} {stage} open+inspect+retry_us={}",
                 start.elapsed().as_micros()
             );
             assert_eq!(t.generation, 1);

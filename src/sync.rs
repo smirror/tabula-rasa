@@ -13,7 +13,9 @@ use std::{
 };
 
 mod delta;
+mod series;
 pub use delta::SyncReport;
+pub use series::SeriesReport;
 
 // Older clients cannot enforce mandatory history dependencies.
 const MAGIC: &[u8; 8] = b"TABULA02";
@@ -82,6 +84,30 @@ impl Repo {
                 COMMIT => {
                     let c: Commit = serde_json::from_slice(&body)?;
                     ensure!(c.parents.len() <= 2, "unsupported parents");
+                    // A false move can silently distort later three-way comparisons.
+                    // Check ordinary edges on full transfer/audit as well as on
+                    // sparse admission. Rewrites compose edges and are checked below.
+                    if c.origin == crate::Origin::Ordinary
+                        && let Some(edges) = &c.renames
+                        && !edges.is_empty()
+                    {
+                        let [parent] = c.parents.as_slice() else {
+                            anyhow::bail!("move without a unique parent")
+                        };
+                        let old = self.commit(parent)?.snapshot;
+                        let mut seen = BTreeSet::new();
+                        for (from, to) in edges {
+                            let source = self.lookup(&old, from)?.context("absent move source")?;
+                            ensure!(
+                                seen.insert(from)
+                                    && seen.insert(to)
+                                    && self.lookup(&old, to)?.is_none()
+                                    && self.lookup(&c.snapshot, from)?.is_none()
+                                    && self.lookup(&c.snapshot, to)? == Some(source),
+                                "invalid move {from} -> {to}"
+                            );
+                        }
+                    }
                     if let Some((rid, event)) = producers.get(&id, &c)? {
                         required.insert(rid.clone());
                         // Never expand from the first part of a split into a
@@ -176,6 +202,7 @@ impl Repo {
                         }
                         Edit::Undo { .. } => anyhow::bail!("undo is local only"),
                     }
+                    self.validate_transformation(&r)?;
                     // New versions are already on the selected parent chain.
                     pending.extend(r.old.into_iter().map(|c| (COMMIT, c, String::new())));
                 }
@@ -192,7 +219,9 @@ impl Repo {
         if let Some(epoch) = cached {
             // A fetch can append dependencies during the walk. If the bound
             // changed, leave no new certificates; the caller will count in full.
-            if self.within_closure_bound()? {
+            // A series being validated inside its admission transaction may
+            // read existing certificates but must not publish provisional ones.
+            if self.db.is_autocommit() && self.within_closure_bound()? {
                 self.certify(
                     epoch,
                     found
@@ -208,6 +237,27 @@ impl Repo {
         }
         Ok(found)
     }
+    /// Explicit local full-history restore, never a fallback for sparse work.
+    /// Copy only the selected closure into a *new* store. Unlike a bundle no
+    /// single serialized inventory crosses a transport boundary. Keep object,
+    /// count and total payload limits, and never copy authority or proofs.
+    pub fn archive_local(&self, head: &str, path: impl AsRef<std::path::Path>) -> Result<usize> {
+        let epoch = self.epoch()?;
+        let required = self.closure(head, &self.relations()?, None)?;
+        let total: u64 = required.values().map(|(_, len)| *len as u64).sum();
+        ensure!(total <= MAX_TRANSFER, "archive too large");
+        let fresh = Repo::init(path)?;
+        let tx = fresh.write()?;
+        for (id, (kind, _)) in &required {
+            let body = self.get(kind, id)?;
+            ensure!(fresh.put(kind, &body)? == *id, "invalid archive object");
+        }
+        fresh.audit_full(head)?;
+        self.check_epoch(epoch)?;
+        tx.commit()?;
+        Ok(required.len())
+    }
+
     /// Re-read every reachable object, bypassing all local certificates.
     pub fn audit_full(&self, head: &str) -> Result<()> {
         let epoch = self.epoch()?;
@@ -327,7 +377,9 @@ impl Repo {
             self.put_json(REWRITE, event)?;
         }
         ensure!(
-            self.closure(&header.head, &relations, None)? == header.objects,
+            // Include existing producers: two valid but divergent bundles
+            // must not poison unrelated histories by reusing a rewrite ID.
+            self.closure(&header.head, &self.relations()?, None)? == header.objects,
             "incomplete or unrelated graph"
         );
         self.remember(
