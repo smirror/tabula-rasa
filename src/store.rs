@@ -1,0 +1,223 @@
+use anyhow::{ensure, Context, Result};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{cell::Cell, path::Path, time::Duration};
+
+pub type Id = String;
+pub(crate) const BLOB: &str = "blob";
+pub(crate) const NODE: &str = "node";
+pub(crate) const COMMIT: &str = "commit";
+pub const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Commit {
+    pub parents: Vec<Id>,
+    pub snapshot: Id,
+    pub author: String,
+    pub message: String,
+    pub operation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Tip {
+    pub head: Id,
+    pub generation: i64,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+pub struct Stats {
+    pub node_reads: u64,
+    pub node_writes: u64,
+    pub blob_bytes_read: u64,
+    pub blob_bytes_written: u64,
+}
+
+pub struct Repo {
+    pub(crate) db: Connection,
+    pub(crate) actor: Id,
+    stats: Cell<Stats>,
+}
+
+pub(crate) fn digest(kind: &str, body: &[u8]) -> Id {
+    format!(
+        "{:x}",
+        Sha256::new()
+            .chain_update(kind)
+            .chain_update([0])
+            .chain_update(body)
+            .finalize()
+    )
+}
+
+impl Repo {
+    pub fn init(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        std::fs::File::create_new(path)?;
+        let db = Self::connect(path)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.execute_batch("BEGIN IMMEDIATE;
+          CREATE TABLE identity(actor TEXT PRIMARY KEY);
+          INSERT INTO identity VALUES(lower(hex(randomblob(16))));
+          CREATE TABLE objects(id TEXT PRIMARY KEY, kind TEXT NOT NULL, data BLOB NOT NULL) WITHOUT ROWID;
+          CREATE TABLE refs(name TEXT PRIMARY KEY, head TEXT NOT NULL, generation INTEGER NOT NULL);
+          CREATE TABLE operations(actor TEXT, request TEXT, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor,request));
+          PRAGMA user_version=1;")?;
+        let repo = Self::load(db)?;
+        let snapshot = repo.put_json(NODE, &crate::tree::Node::default())?;
+        let genesis = repo.put_json(
+            COMMIT,
+            &Commit {
+                snapshot,
+                parents: vec![],
+                author: "tabula".into(),
+                operation: "init".into(),
+                message: "empty".into(),
+            },
+        )?;
+        repo.db.execute(
+            "INSERT INTO refs VALUES('main',?1,0), ('work',?1,0)",
+            [&genesis],
+        )?;
+        repo.db.execute_batch("COMMIT")?;
+        Ok(repo)
+    }
+
+    fn connect(path: &Path) -> Result<Connection> {
+        ensure!(path.symlink_metadata()?.is_file(), "not a regular store");
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(Duration::from_secs(15))?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        Ok(db)
+    }
+    fn load(db: Connection) -> Result<Self> {
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(version == 1, "unsupported store format");
+        let actor = db.query_row("SELECT actor FROM identity", [], |r| r.get(0))?;
+        Ok(Self {
+            db,
+            actor,
+            stats: Cell::default(),
+        })
+    }
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load(Self::connect(path.as_ref())?)
+    }
+    pub fn take_stats(&self) -> Stats {
+        self.stats.take()
+    }
+    pub(crate) fn write(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.db,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+    pub(crate) fn put(&self, kind: &str, body: &[u8]) -> Result<Id> {
+        ensure!(body.len() <= MAX_BYTES, "oversize object");
+        let id = digest(kind, body);
+        let count = self
+            .db
+            .prepare_cached("INSERT OR IGNORE INTO objects VALUES(?,?,?)")?
+            .execute(params![id, kind, body])?;
+        if count == 0 {
+            // A duplicate is safe only if the old bytes still match their address.
+            ensure!(self.get(kind, &id)? == body, "object mismatch");
+        } else {
+            let mut stats = self.stats.get();
+            if kind == NODE {
+                stats.node_writes += 1;
+            }
+            if kind == BLOB {
+                stats.blob_bytes_written += body.len() as u64;
+            }
+            self.stats.set(stats);
+        }
+        Ok(id)
+    }
+    pub(crate) fn get(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
+        let bytes: Vec<u8> = self
+            .db
+            .prepare_cached("SELECT data FROM objects WHERE id=? AND kind=? AND length(data)<=?")?
+            .query_row(params![id, kind, MAX_BYTES as i64], |r| r.get(0))
+            .optional()?
+            .with_context(|| format!("missing {kind}: {id}"))?;
+        ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
+        let mut stats = self.stats.get();
+        if kind == NODE {
+            stats.node_reads += 1;
+        }
+        if kind == BLOB {
+            stats.blob_bytes_read += bytes.len() as u64;
+        }
+        self.stats.set(stats);
+        Ok(bytes)
+    }
+    pub(crate) fn put_json(&self, kind: &str, value: &impl Serialize) -> Result<Id> {
+        self.put(kind, &serde_json::to_vec(value)?)
+    }
+    pub fn commit(&self, id: &str) -> Result<Commit> {
+        Ok(serde_json::from_slice(&self.get(COMMIT, id)?)?)
+    }
+    pub fn tip(&self, name: &str) -> Result<Tip> {
+        self.db
+            .query_row(
+                "SELECT head,generation FROM refs WHERE name=?",
+                [name],
+                |r| {
+                    Ok(Tip {
+                        head: r.get(0)?,
+                        generation: r.get(1)?,
+                    })
+                },
+            )
+            .with_context(|| format!("unknown ref: {name}"))
+    }
+    pub fn branch(&self, name: &str, head: &str) -> Result<Tip> {
+        crate::check_path(name)?;
+        self.commit(head)?;
+        self.db
+            .execute("INSERT INTO refs VALUES(?,?,0)", params![name, head])?;
+        Ok(Tip {
+            head: head.to_owned(),
+            generation: 0,
+        })
+    }
+    pub(crate) fn replay(&self, actor: &str, request: &str, payload: &str) -> Result<Option<Tip>> {
+        crate::check_path(request)?;
+        let row: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT payload,result FROM operations WHERE actor=? AND request=?",
+                params![actor, request],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((old, result)) = row {
+            ensure!(old == payload, "request ID reused with another payload");
+            return Ok(Some(serde_json::from_str(&result)?));
+        }
+        Ok(None)
+    }
+    pub(crate) fn remember(
+        &self,
+        actor: &str,
+        request: &str,
+        payload: &str,
+        result: &Tip,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO operations VALUES(?,?,?,?)",
+            params![actor, request, payload, serde_json::to_string(result)?],
+        )?;
+        Ok(())
+    }
+    // Only called under a write transaction, together with the operation receipt.
+    pub(crate) fn advance(&self, name: &str, expected: &Tip, head: &str) -> Result<Tip> {
+        ensure!(!self.db.is_autocommit(), "missing transaction");
+        let changed=self.db.execute("UPDATE refs SET head=?,generation=generation+1 WHERE name=? AND head=? AND generation=?",params![head,name,expected.head,expected.generation])?;
+        ensure!(changed == 1, "stale tip: {name}");
+        self.tip(name)
+    }
+}

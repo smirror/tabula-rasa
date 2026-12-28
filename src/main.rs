@@ -1,0 +1,122 @@
+use anyhow::{ensure, Result};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use tabula_rasa::{work, Change, Plan, Repo};
+
+#[derive(Parser)]
+#[command(about = "Scoped snapshot VCS (Unix prototype)")]
+struct Cli {
+    /// Keep this store outside the working directory.
+    #[arg(long)]
+    db: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    Init,
+    /// Bring in just the metadata of one version from another store.
+    FetchIndex {
+        source: PathBuf,
+        id: String,
+    },
+    FetchBody {
+        source: PathBuf,
+        id: String,
+        path: String,
+    },
+    /// Print the current immutable ID and generation.
+    Tip {
+        task: String,
+    },
+    Branch {
+        task: String,
+        from: String,
+    },
+    /// Confirm named paths; stdout is the receipt to save outside the view.
+    Check {
+        task: String,
+        root: PathBuf,
+        #[arg(long)]
+        delete: Vec<String>,
+        #[arg(long, value_name = "OLD:NEW")]
+        rename: Vec<String>,
+        paths: Vec<String>,
+    },
+    /// Commit all confirmed changes or just the listed paths.
+    Record {
+        plan: PathBuf,
+        root: PathBuf,
+        request: String,
+        message: String,
+        only: Vec<String>,
+    },
+    /// Show commit metadata including snapshot ID.
+    Show {
+        id: String,
+    },
+    /// Restore one path from a commit ID without overwriting anything.
+    Restore {
+        id: String,
+        root: PathBuf,
+        path: String,
+    },
+}
+fn print(value: impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string(&value)?);
+    Ok(())
+}
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if matches!(cli.cmd, Cmd::Init) {
+        return print(Repo::init(cli.db)?.tip("work")?);
+    }
+    let repo = Repo::open(cli.db)?;
+    match cli.cmd {
+        Cmd::Init => unreachable!(),
+        Cmd::FetchIndex { source, id } => repo.fetch_index(&Repo::open(source)?, &id),
+        Cmd::FetchBody { source, id, path } => repo.fetch_body(&Repo::open(source)?, &id, &path),
+        Cmd::Tip { task } => print(repo.tip(&task)?),
+        Cmd::Branch { task, from } => print(repo.branch(&task, &from)?),
+        Cmd::Check {
+            task,
+            root,
+            delete,
+            rename,
+            paths,
+        } => {
+            let mut edits = vec![];
+            for p in paths {
+                let f = work::read(&root, &p)?;
+                edits.push(Change::Put(p, f));
+            }
+            for p in delete {
+                edits.push(Change::Delete(p));
+            }
+            for pair in rename {
+                let (a, b) = pair
+                    .split_once(':')
+                    .ok_or_else(|| anyhow::anyhow!("expected OLD:NEW"))?;
+                edits.push(Change::Rename(a.into(), b.into()));
+            }
+            print(repo.confirm(&task, edits)?)
+        }
+        Cmd::Record {
+            plan,
+            root,
+            request,
+            message,
+            only,
+        } => {
+            ensure!(
+                plan.metadata()?.len() <= 16 * 1024 * 1024,
+                "oversize receipt"
+            );
+            let plan: Plan = serde_json::from_slice(&std::fs::read(plan)?)?;
+            print(repo.record(&plan, &only, &request, &message, |p| work::read(&root, p))?)
+        }
+        Cmd::Show { id } => print(repo.commit(&id)?),
+        Cmd::Restore { id, root, path } => work::restore(&root, &path, &repo.read(&id, &path)?),
+    }
+}
