@@ -38,7 +38,7 @@ struct Cell<'a> {
 }
 
 impl Cell<'_> {
-    fn run(self, db: &Path, base: &Tip, rounds: usize) -> Result<()> {
+    fn run(self, db: &Path, base: &Tip, rounds: usize, audit: bool) -> Result<()> {
         let Self {
             k,
             w,
@@ -51,6 +51,7 @@ impl Cell<'_> {
         if target != "main" {
             owner.branch(target, &base.head)?;
         }
+        let initial = owner.tip(target)?;
         let gate = Barrier::new(w + 1);
         let mut workers = vec![];
         let mut replies = vec![];
@@ -75,6 +76,8 @@ impl Cell<'_> {
         let mut wait = 0;
         let mut verify_us = 0;
         let mut preparations = 0;
+        let mut publications =
+            std::collections::BTreeMap::<i64, (String, Vec<(usize, usize)>)>::new();
         let (start, end, rows) = thread::scope(|scope| -> Result<_> {
             let mut handles = vec![];
             for (r, who, task, inputs, rx) in workers {
@@ -87,18 +90,18 @@ impl Cell<'_> {
             let tip=if prebuilt {inputs[i-1].clone()}else{save(&r,&task,who*k,k,i)?};
             let record_lock=r.take_stats().lock_wait_us;
             let submitted=Instant::now();let mut receipt=None;let mut attempts=0;let mut verified=0;let mut prep=0;
-            let finish=if queued {
+            let (finish,published)=if queued {
                 r.submit(target,&tip.head,&req,&[])?;receipt=Some(submitted.elapsed().as_micros());notify.send(())?;
-                let (round,at)=rx.recv()?;ensure!(round==i,"out-of-order acknowledgement");at
+                let (round,at)=rx.recv()?;ensure!(round==i,"out-of-order acknowledgement");(at,None)
             }else{loop {
                 attempts+=1;ensure!(attempts<=128,"starvation {req}");
                 let timer=Instant::now();let c=r.propose(target,&tip.head)?;prep+=timer.elapsed().as_micros();
                 let timer=Instant::now();let proof=verify(&r,&c)?;verified+=timer.elapsed().as_micros();
                 match r.adopt(&proof,&format!("take-{req}")) {
-                  Ok(_)=>break Instant::now(),Err(e) if e.to_string().starts_with("stale tip")=>continue,Err(e)=>return Err(e)
+                  Ok(t)=>break (Instant::now(),Some(t)),Err(e) if e.to_string().starts_with("stale tip")=>continue,Err(e)=>return Err(e)
                 }
             }};
-            let stats=r.take_stats();data.push((finish, json!({"who":who,"round":i,"submit_us":finish.duration_since(submitted).as_micros(),"total_us":finish.duration_since(begin).as_micros(),"receipt_us":receipt,"record_wait_us":record_lock,"lock_us":stats.lock_wait_us,"checks":attempts,"verify_us":verified,"prepare_us":prep})));
+            let stats=r.take_stats();data.push((finish, published, json!({"who":who,"round":i,"submit_us":finish.duration_since(submitted).as_micros(),"total_us":finish.duration_since(begin).as_micros(),"receipt_us":receipt,"record_wait_us":record_lock,"lock_us":stats.lock_wait_us,"checks":attempts,"verify_us":verified,"prepare_us":prep})));
         }
         Ok(data)
     }));
@@ -137,8 +140,25 @@ impl Cell<'_> {
             let mut rows = vec![];
             let mut end = start;
             for h in handles {
-                for (at, row) in h.join().expect("worker panicked")? {
+                for (at, published, row) in h.join().expect("worker panicked")? {
                     end = end.max(at);
+                    if audit {
+                        let who = row["who"].as_u64().unwrap() as usize;
+                        let round = row["round"].as_u64().unwrap() as usize;
+                        let tip = match published {
+                            Some(t) => t,
+                            None => owner
+                                .status(target, &format!("{who}-{round}"))?
+                                .context("missing entry")?
+                                .adopted
+                                .context("not published")?,
+                        };
+                        let (head, changes) = publications
+                            .entry(tip.generation)
+                            .or_insert_with(|| (tip.head.clone(), vec![]));
+                        ensure!(*head == tip.head, "two versions for one generation");
+                        changes.push((who, round));
+                    }
                     rows.push(row);
                 }
             }
@@ -177,9 +197,49 @@ impl Cell<'_> {
                 == owner.commit(&expected.head)?.snapshot,
             "result mismatch"
         );
+        if audit {
+            // Functional run only. The final history must contain every prior
+            // published head. Read every file of each one on a fresh peer.
+            let final_tip = owner.tip(target)?;
+            let dir = tempfile::tempdir()?;
+            let peer = Repo::init(dir.path().join("peer"))?;
+            let mut bundle = vec![];
+            owner.send(&final_tip.head, &mut bundle)?;
+            peer.receive(bundle.as_slice(), "transfer")?;
+            let mut model: Vec<_> = (0..self.n).map(|i| value(i, 0)).collect();
+            let mut last = vec![0; w];
+            let mut generation = initial.generation;
+            for (g, (head, changes)) in &publications {
+                generation += 1;
+                ensure!(*g == generation, "skipped publication");
+                for &(who, round) in changes {
+                    ensure!(last[who] + 1 == round, "lost or repeated change");
+                    last[who] = round;
+                    for (offset, file) in model[who * k..(who + 1) * k].iter_mut().enumerate() {
+                        *file = value(who * k + offset, round);
+                    }
+                }
+                ensure!(
+                    peer.index(head)?.len() == model.len(),
+                    "unexpected path set"
+                );
+                for (i, file) in model.iter().enumerate() {
+                    ensure!(
+                        peer.read(head, &key(i))? == *file,
+                        "restoration mismatch at {g}/{i}"
+                    );
+                }
+            }
+            ensure!(
+                generation == final_tip.generation
+                    && publications[&generation].0 == final_tip.head
+                    && last == vec![rounds; w],
+                "incomplete history"
+            );
+        }
         println!(
             "{}",
-            json!({"cell":self,"wall_us":end.duration_since(start).as_micros(),"checks":checks,"retries":retries,"lock_us":wait,"verify_us":verify_us,"prepare_us":preparations,"failed":0,"pending":0,"rows":rows})
+            json!({"cell":self,"restored_publications":publications.len(),"wall_us":end.duration_since(start).as_micros(),"checks":checks,"retries":retries,"lock_us":wait,"verify_us":verify_us,"prepare_us":preparations,"failed":0,"pending":0,"rows":rows})
         );
         Ok(())
     }
@@ -189,6 +249,7 @@ fn main() -> Result<()> {
     let n: usize = args.first().context("N required")?.parse()?;
     let small = args.iter().any(|s| s == "pilot");
     let smoke = args.iter().any(|s| s == "smoke");
+    let audit = args.iter().any(|s| s == "audit");
     let root = tempfile::tempdir()?;
     let seed = root.path().join("seed");
     let base = {
@@ -223,7 +284,12 @@ fn main() -> Result<()> {
                             prebuilt,
                             queued,
                         }
-                        .run(&db, &base, if smoke { 2 } else { 21 })?;
+                        .run(
+                            &db,
+                            &base,
+                            if smoke { 2 } else { 21 },
+                            audit,
+                        )?;
                     }
                     flip = !flip;
                 }
