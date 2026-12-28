@@ -16,6 +16,35 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     Init,
+    /// Materialize only selected paths of a pinned task into a fresh directory.
+    View {
+        task: String,
+        root: PathBuf,
+        paths: Vec<String>,
+    },
+    /// Compute a candidate without moving the target (source is a commit ID).
+    Propose {
+        target: String,
+        source: String,
+    },
+    Candidate {
+        id: String,
+    },
+    /// Run a trusted local check: verify ID PATH... -- PROGRAM ARGS...
+    Verify {
+        id: String,
+        #[arg(required = true)]
+        paths: Vec<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    Proof {
+        id: String,
+    },
+    Adopt {
+        proof: String,
+        request: String,
+    },
     /// Bring in just the metadata of one version from another store.
     FetchIndex {
         source: PathBuf,
@@ -75,6 +104,16 @@ fn main() -> Result<()> {
     let repo = Repo::open(cli.db)?;
     match cli.cmd {
         Cmd::Init => unreachable!(),
+        Cmd::View { task, root, paths } => {
+            let v = repo.view(&task)?;
+            v.expand(&repo, &root, &paths)?;
+            print(v)
+        }
+        Cmd::Propose { target, source } => print(repo.propose(&target, &source)?),
+        Cmd::Candidate { id } => print(repo.candidate(&id)?),
+        Cmd::Verify { id, paths, command } => print(repo.verify(&id, &paths, &command)?),
+        Cmd::Proof { id } => print(repo.verification(&id)?),
+        Cmd::Adopt { proof, request } => print(repo.adopt(&proof, &request)?),
         Cmd::FetchIndex { source, id } => repo.fetch_index(&Repo::open(source)?, &id),
         Cmd::FetchBody { source, id, path } => repo.fetch_body(&Repo::open(source)?, &id, &path),
         Cmd::Tip { task } => print(repo.tip(&task)?),

@@ -1,5 +1,9 @@
 //! Contracts shared by the reference model and the persistent implementation.
 mod fetch;
+mod integrate;
+mod view;
+pub use integrate::{Candidate, Verification};
+pub use view::View;
 mod record;
 pub mod reference;
 mod store;
