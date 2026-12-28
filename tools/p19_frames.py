@@ -16,6 +16,7 @@ from p17_flow import exercise as abc
 from p19_events import failed_pair, selective_reuse
 from p19_mixed import drive
 from p19_scale import exercise as scale
+from p19_schema import control, must_reject, push
 
 
 def tag(body):
@@ -100,44 +101,19 @@ class Selection:
         ]
 
 
-def check_control(db, value, allowed):
-    """Every embedded body must be at a named side of a permitted conflict."""
+def check_control(db, op, value, allowed):
+    """No free strings or byte arrays outside the exact named conflict sides."""
+    control(op, value, allowed)
     bodies = []
-
-    def visit(v):
-        if isinstance(v, dict):
-            if "paths" in v and isinstance(v["paths"], dict) and "left" in v:
-                assert set(v["paths"]) <= allowed
-                for path, sides in v["paths"].items():
-                    for side in ["base", "left", "right"]:
-                        info = sides[side]
-                        entry = Selection(db).file(v[side], path)
-                        assert (
-                            info
-                            and entry
-                            and bytes(info["data"]) == store(db, entry["data"], "blob")
-                        )
-                        bodies.append(info["data"])
-            for k, item in v.items():
-                assert k not in {
-                    "nodes",
-                    "snapshot",
-                    "objects",
-                    "commits_list",
-                    "manifest",
-                    "history",
-                }
-                visit(item)
-        elif isinstance(v, list):
-            if v and all(type(x) is int for x in v):
-                assert any(v is data for data in bodies)
-            for item in v:
-                visit(item)
-        elif isinstance(v, str):
-            assert len(v) <= 256
-
-    visit(value)
-    return len(bodies), sum(len(x) for x in bodies)
+    if op == "hub inspect" and value["conflict"]:
+        c = value["conflict"]
+        for path, sides in c["paths"].items():
+            for side in ("base", "left", "right"):
+                entry = Selection(db).file(c[side], path)
+                data = bytes(sides[side]["data"])
+                assert entry and data == store(db, entry["data"], "blob")
+                bodies.append(data)
+    return len(bodies), sum(map(len, bodies))
 
 
 class Audit(Lab):
@@ -209,6 +185,7 @@ class Audit(Lab):
         ):
             db.execute("BEGIN")
             selection = Selection(db)
+            negative = 0
             expected = []
             paths = []
             manifest = 0
@@ -259,6 +236,10 @@ class Audit(Lab):
                 requests = len(wanted)
                 expected = [tag(b"series"), *wanted]
                 if not m["exit"]:
+                    push(result, command[-3], command[-2])
+                    negative = must_reject(
+                        push, {**result, "extra": [1, 2, 3]}, command[-3], command[-2]
+                    )
                     envelope = [
                         f"hub/{who}",
                         command[-1],
@@ -293,7 +274,17 @@ class Audit(Lab):
                         if self.scenario == "decisions"
                         else {"x"}
                     )
-                    count, body = check_control(db, result, allowed)
+                    count, body = check_control(db, op, result, allowed)
+                    if op == "hub inspect":
+                        negative = must_reject(
+                            control, op, {**result, "extra": "unrelated"}, allowed
+                        )
+                        negative += must_reject(
+                            control,
+                            op,
+                            {**result, "main": {**result["main"], "leak": [1]}},
+                            allowed,
+                        )
                     if count:
                         assert op in ("hub inspect", "hub prepare") and (
                             who in ("op", "op2") or allowed <= self.scope(who)
@@ -374,6 +365,7 @@ class Audit(Lab):
                     "evidence_bytes": body,
                     "prefix_edges": selection.edges,
                     "matched": True,
+                    "rejected_mutations": negative,
                 }
             )
 
