@@ -100,6 +100,91 @@ fn destructive_sql_changes_invalidate_historical_proofs_across_connections() -> 
     Ok(())
 }
 #[test]
+fn replacement_under_a_committed_certificate_chunk_is_not_trusted() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("db");
+    let r = Repo::init(&db)?;
+    let initial = r.tip("main")?;
+    let seed = save(
+        &r,
+        "work",
+        "seed",
+        (0..3500_u32)
+            .map(|i| {
+                Change::Put(
+                    format!("files/{i:04}"),
+                    File::plain(i.to_be_bytes().to_vec()),
+                )
+            })
+            .collect(),
+    )?;
+    let c = r.propose("main", &seed.head)?;
+    let p = r.verify(&c, &["files/0000".into()], &["/usr/bin/true".into()])?;
+    let other = rusqlite::Connection::open(&db)?;
+    other.execute_batch("CREATE TRIGGER stop_after_chunk BEFORE INSERT ON certified
+        WHEN (SELECT count(*) FROM certified)=4096 BEGIN SELECT RAISE(ABORT,'chunk interruption'); END;")?;
+    let interrupted = r.submit("main", &seed.head, "entry", &[]).unwrap_err();
+    assert!(interrupted.to_string().contains("chunk interruption"));
+    drop(r);
+    other.execute_batch("DROP TRIGGER stop_after_chunk; PRAGMA recursive_triggers=OFF;")?;
+    assert_eq!(
+        other.query_row("SELECT count(*) FROM certified", [], |r| r.get::<_, i64>(0))?,
+        4096
+    );
+    // Replace one unique blob whose containing leaf, but not the blob itself,
+    // was in the first chunk. SQLite may suppress DELETE triggers for REPLACE.
+    let child:String=other.query_row("SELECT b.id FROM certified c JOIN objects n ON n.id=c.id
+        JOIN objects b ON b.id=json_extract(CAST(n.data AS TEXT),'$.file.data')
+        WHERE c.kind='node' AND b.kind='blob' AND NOT EXISTS(SELECT 1 FROM certified WHERE id=b.id) LIMIT 1",[],|r|r.get(0))?;
+    assert_eq!(
+        other.execute(
+            "INSERT OR REPLACE INTO objects VALUES(?1,'blob',x'01')",
+            [child]
+        )?,
+        1
+    );
+    drop(other);
+    let reopened = Repo::open(&db)?;
+    assert!(reopened.audit_full(&seed.head).is_err());
+    assert!(reopened.submit("main", &seed.head, "entry", &[]).is_err());
+    assert!(reopened.adopt(&p, "publish").is_err());
+    assert!(reopened.status("main", "entry")?.is_none());
+    assert_eq!(reopened.tip("main")?, initial);
+    Ok(())
+}
+
+#[test]
+fn installing_replacement_guard_discards_legacy_proofs_once() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("db");
+    let r = Repo::init(&db)?;
+    let seed = save(&r, "work", "seed", vec![put("input", 4)])?;
+    r.submit("main", &seed.head, "before", &[])?;
+    drop(r);
+    let other = rusqlite::Connection::open(&db)?;
+    let epoch = || {
+        other.query_row("SELECT value FROM integrity_epoch", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    let before = epoch()?;
+    other.execute_batch(
+        "DROP TRIGGER guard_replacement; PRAGMA recursive_triggers=OFF;
+        DELETE FROM certified WHERE kind='blob';
+        INSERT OR REPLACE INTO objects SELECT id,kind,x'ff' FROM objects WHERE kind='blob';",
+    )?;
+    assert_eq!(epoch()?, before);
+    assert!(
+        Repo::open(&db)?
+            .submit("main", &seed.head, "after", &[])
+            .is_err()
+    );
+    drop(Repo::open(&db)?);
+    assert_eq!(epoch()?, before + 1);
+    Ok(())
+}
+
+#[test]
 fn sparse_equal_subtree_is_not_proof_and_metadata_is_not_content() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let a = Repo::init(tmp.path().join("a"))?;

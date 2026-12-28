@@ -46,6 +46,14 @@ pub struct Tip {
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
 pub struct Stats {
+    /// File paths enumerated by named tree walks, counting repeated visits.
+    pub paths_enumerated: u64,
+    pub path_lookups: u64,
+    /// File entries examined by a content-addressed closure (not path names).
+    pub closure_files: u64,
+    /// SQLite logical row changes, including auxiliary tables, not disk I/O.
+    pub rows_written: u64,
+    pub materialized_bytes: u64,
     pub lock_wait_us: u64,
     pub object_bytes_read: u64,
     pub object_bytes_written: u64,
@@ -60,6 +68,7 @@ pub struct Repo {
     pub(crate) db: Connection,
     pub(crate) actor: Id,
     stats: Cell<Stats>,
+    last_changes: Cell<u64>,
     pub(crate) ancestry: std::cell::RefCell<crate::integrate::Ancestry>,
 }
 
@@ -132,6 +141,7 @@ impl Repo {
              CREATE INDEX IF NOT EXISTS pending_submissions ON submissions(target) WHERE adopted IS NULL;"
         )?;
         Ok(Self {
+            last_changes: Cell::new(db.total_changes()),
             db,
             actor,
             stats: Cell::default(),
@@ -142,7 +152,15 @@ impl Repo {
         Self::load(Self::connect(path.as_ref())?)
     }
     pub fn take_stats(&self) -> Stats {
-        self.stats.take()
+        let mut stats = self.stats.take();
+        let changes = self.db.total_changes();
+        stats.rows_written = changes - self.last_changes.replace(changes);
+        stats
+    }
+    pub(crate) fn count(&self, update: impl FnOnce(&mut Stats)) {
+        let mut stats = self.stats.get();
+        update(&mut stats);
+        self.stats.set(stats);
     }
     pub(crate) fn write(&self) -> Result<Transaction<'_>> {
         let start = std::time::Instant::now();
@@ -157,7 +175,9 @@ impl Repo {
         let id = digest(kind, body);
         let count = self
             .db
-            .prepare_cached("INSERT OR IGNORE INTO objects VALUES(?,?,?)")?
+            // Skip duplicates before INSERT: even an ignored row would run
+            // the BEFORE INSERT replacement guard and invalidate other readers.
+            .prepare_cached("INSERT INTO objects SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)")?
             .execute(params![id, kind, body])?;
         if count == 0 {
             // A duplicate is safe only if the old bytes still match their address.

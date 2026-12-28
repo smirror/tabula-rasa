@@ -36,6 +36,12 @@ pub struct Verification {
     pub command: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct PhaseStats {
+    pub stats: crate::Stats,
+    pub us: u128,
+}
+
 type Moves = BTreeSet<(String, String)>;
 
 // A deletion of x in both snapshots does not prove agreement: one side
@@ -346,6 +352,40 @@ impl Repo {
     }
     /// Only a local successful verification can move its exact target.
     pub fn adopt(&self, proof: &str, request: &str) -> Result<Tip> {
+        self.adopt_impl(proof, request, false, || {})
+    }
+    /// Benchmark the same admission path, separating validation from the
+    /// conditional write. A full run bypasses all completeness certificates.
+    /// Consumes connection counters. Replays do not have two phases.
+    pub fn measure_adoption(
+        &self,
+        proof: &str,
+        request: &str,
+        full: bool,
+    ) -> Result<(Tip, PhaseStats, PhaseStats)> {
+        self.take_stats();
+        let mut start = std::time::Instant::now();
+        let mut check = None;
+        let tip = self.adopt_impl(proof, request, full, || {
+            check = Some(PhaseStats {
+                us: start.elapsed().as_micros(),
+                stats: self.take_stats(),
+            });
+            start = std::time::Instant::now();
+        })?;
+        let publish = PhaseStats {
+            us: start.elapsed().as_micros(),
+            stats: self.take_stats(),
+        };
+        Ok((tip, check.context("already adopted")?, publish))
+    }
+    fn adopt_impl(
+        &self,
+        proof: &str,
+        request: &str,
+        full: bool,
+        checked: impl FnOnce(),
+    ) -> Result<Tip> {
         let verification = self.verification(proof)?;
         let c = self.candidate(&verification.candidate)?;
         let payload = format!("adopt:{proof}");
@@ -354,10 +394,17 @@ impl Repo {
         }
         // Work can be partial. A published main may not depend on a missing object.
         let epoch = if c.target == "main" || !c.submissions.is_empty() {
-            Some(self.require_complete(&c.head)?)
+            Some(if full {
+                let epoch = self.epoch()?;
+                self.audit_full(&c.head)?;
+                epoch
+            } else {
+                self.require_complete(&c.head)?
+            })
         } else {
             None
         };
+        checked();
         let tx = self.write()?;
         if let Some(epoch) = epoch {
             self.check_epoch(epoch)?;

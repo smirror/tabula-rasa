@@ -99,6 +99,59 @@ fn out_of_order_acceptance_and_atomic_batch_publication() -> Result<()> {
 }
 
 #[test]
+fn document_and_shared_policy_pass_separately_but_fail_together() -> Result<()> {
+    for reverse in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("store");
+        let r = Repo::init(&path)?;
+        let base = edit(&r, "work", &[("limit", b'9'), ("usage", b'2')])?;
+        let c = r.propose("main", &base.head)?;
+        let before = r.adopt(&proof(&r, &c)?, "seed")?;
+        r.branch("policy", &before.head)?;
+        r.branch("document", &before.head)?;
+        let mut proposals = [
+            ("policy", edit(&r, "policy", &[("limit", b'4')])?),
+            ("document", edit(&r, "document", &[("usage", b'7')])?),
+        ];
+        if reverse {
+            proposals.reverse();
+        }
+        let inputs = ["usage".into(), "limit".into()];
+        let cmd = [
+            "/bin/sh".into(),
+            "-ec".into(),
+            r#"test "$(cat usage)" -le "$(cat limit)""#.into(),
+        ];
+        let mut receipts = vec![];
+        for (key, t) in &proposals {
+            // 2 <= 4 and 7 <= 9 both hold on the original base.
+            r.verify(&r.propose("main", &t.head)?, &inputs, &cmd)?;
+            receipts.push(r.submit("main", &t.head, key, &[])?);
+        }
+        let batch = r.batch("main", 2)?;
+        assert_eq!(batch.included.len(), 2);
+        let c = batch.candidate.unwrap();
+        let head = r.candidate(&c)?.head;
+        assert_eq!(r.read(&head, "usage")?.data, b"7");
+        assert_eq!(r.read(&head, "limit")?.data, b"4");
+        let error = r.verify(&c, &inputs, &cmd).unwrap_err();
+        assert!(error.to_string().contains("verification failed"));
+        drop(r);
+        let r = Repo::open(path)?;
+        assert_eq!(r.tip("main")?, before);
+        for receipt in receipts {
+            assert!(receipt.adopted.is_none());
+            assert_eq!(
+                r.status("main", &receipt.submission.request)?,
+                Some(receipt)
+            );
+        }
+        assert_eq!(r.batch("main", 2)?.candidate, Some(c));
+    }
+    Ok(())
+}
+
+#[test]
 fn race_rejects_old_batch_proof_and_preserves_conflict_and_unrelated_work() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("db");

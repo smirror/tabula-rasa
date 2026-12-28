@@ -1,4 +1,6 @@
 //! Separate metadata-enumeration and publication costs. No network I/O.
+#[path = "incremental/phases.rs"]
+mod phases;
 use anyhow::{Result, ensure};
 use serde_json::json;
 use std::time::Instant;
@@ -68,7 +70,11 @@ fn trial(n: usize, h: usize) -> Result<()> {
 }
 fn main() -> Result<()> {
     for (n, h) in [(4000, 1), (4000, 32), (4000, 128), (40000, 1), (400000, 1)] {
-        trial(n, h)?;
+        if std::env::args().any(|arg| arg == "--phases") {
+            phases::trial(n, h)?;
+        } else {
+            trial(n, h)?;
+        }
     }
     Ok(())
 }

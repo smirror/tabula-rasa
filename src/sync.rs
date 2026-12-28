@@ -76,6 +76,7 @@ impl Repo {
                         "namespace conflict"
                     );
                     if let Some(f) = n.file {
+                        self.count(|s| s.closure_files += 1);
                         pending.push((BLOB, f.data));
                     }
                     pending.extend(n.children.into_values().map(|node| (NODE, node)));
