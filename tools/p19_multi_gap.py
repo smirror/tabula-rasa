@@ -16,6 +16,9 @@ def exercise(lab, side, holes, competing):
         {"old": b"seed", "other": b"original", "check": b"ok", "large": b"Z" * 1048576}
     )
     base = seed["head"]
+    # Operator rights without read must not expose comparison dependencies.
+    lab.policy["members"]["op2"]["grants"].remove("read")
+    lab.configure()
     lab.start()
     h = lab.hub
     amended = "intent" in holes
@@ -105,6 +108,8 @@ def exercise(lab, side, holes, competing):
         for args in [("inspect", "job"), ("select", key)]:
             h("c", *args, fail=True)
             assert lab.gap is None
+        h("op2", "select", key, fail=True)
+        assert lab.gap is None
         for who, args in [
             (owner, ["inspect", "job"]),
             ("op", ["select", key]),
@@ -128,7 +133,8 @@ def exercise(lab, side, holes, competing):
                 "scope_checked": True,
                 "owner_inspect": 1,
                 "operator_checks": 2,
-                "opaque_denials": 2,
+                "opaque_denials": 3,
+                "operator_without_read": 1,
                 "body_bytes": delivered["blob_bytes"],
             }
         )
@@ -163,6 +169,8 @@ def exercise(lab, side, holes, competing):
     )
     assert h(owner, "status", "job")["adopted"] == final
     assert h(first, "status", "job")["adopted"] == prior
+    lab.policy["members"]["op2"]["grants"].append("read")
+    lab.configure()
     assert lab.rpc("op2", "pull", final["head"], "restore")["complete"]
     lab.stop()
     for name, head in [
