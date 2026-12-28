@@ -78,8 +78,9 @@ class Selection:
         return [*self.stream, tag(encode({"head": head, "objects": len(self.stream)}))]
 
     def identity(self, head, path):
-        # These histories contain no renames or rewrites. Stop on the first
-        # parent proving absence, even if more unrelated history exists.
+        # Ordinary edits and the read-resumption fixture's no-draft amend.
+        # Stop on the first parent proving absence, not the history root.
+        intents = {}
         todo = [head]
         while todo:
             key = todo.pop()
@@ -87,14 +88,29 @@ class Selection:
                 continue
             if self.file(key, path):
                 c = json.loads(self.objects["commit"][key])
-                todo.extend(c["parents"])
+                if isinstance(c["origin"], dict):
+                    intent = c["origin"]["Rewrite"]
+                    (raw,) = self.db.execute(
+                        "SELECT data FROM objects WHERE kind='rewrite'"
+                    ).fetchone()
+                    event = json.loads(raw)
+                    assert (
+                        event["new"] == [key]
+                        and event["edit"]["Amend"]["draft"] is None
+                    )
+                    intents[intent] = encode(
+                        [event["task"], event["expected"], event["edit"]], ordered=True
+                    ).decode()
+                    todo.append(event["expected"]["head"])
+                else:
+                    todo.extend(c["parents"])
         proof = {
             kind + "s": {
                 key: raw.decode() for key, raw in sorted(self.objects[kind].items())
             }
             for kind in ("commit", "node")
         }
-        proof["intents"] = {}
+        proof["intents"] = intents
         return [
             tag(encode(proof, ordered=True)),
             tag(encode({"head": head, "path": path})),

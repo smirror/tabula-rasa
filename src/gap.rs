@@ -62,32 +62,38 @@ fn valid(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 impl Need {
+    pub(crate) fn matches_read(&self, op: &str, head: &str) -> bool {
+        self.operation == op && self.boundary == head && self.valid_scope()
+    }
+    fn valid_scope(&self) -> bool {
+        valid(&self.boundary)
+            && valid(&self.object)
+            && self.version.as_deref().is_none_or(valid)
+            && matches!(
+                self.kind.as_str(),
+                "commit" | "node" | "blob" | "rewrite-intent"
+            )
+            && self.prefix.as_ref().is_none_or(|p| {
+                p.len() <= 240 && p.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            })
+    }
     pub(crate) fn for_operation(
         error: anyhow::Error,
         operation: &str,
         boundary: &str,
     ) -> anyhow::Error {
-        if let Some(m) = error.downcast_ref::<Missing>()
-            && valid(boundary)
-            && valid(&m.id)
-            && m.at.as_deref().is_none_or(valid)
-            && matches!(
-                m.kind.as_str(),
-                "commit" | "blob" | "node" | "rewrite-intent"
-            )
-            && m.prefix.as_ref().is_none_or(|s| {
-                s.len() <= 240 && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
-            })
-        {
-            return Self {
+        if let Some(m) = error.downcast_ref::<Missing>() {
+            let need = Self {
                 operation: operation.into(),
                 boundary: boundary.into(),
                 kind: m.kind.clone(),
                 object: m.id.clone(),
                 version: m.at.clone(),
                 prefix: m.prefix.clone(),
+            };
+            if need.valid_scope() {
+                return need.into();
             }
-            .into();
         }
         error
     }

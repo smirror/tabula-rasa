@@ -277,6 +277,21 @@ fn supply(
 // address from the pinned head, including absence proofs. Buffer only the
 // selected set so neither end holds a write lock during network reads.
 type Selection = BTreeMap<Id, (&'static str, Vec<u8>)>;
+// Before the first frame of a read, a reserved length distinguishes a
+// bounded diagnostic from arbitrary bytes (including JSON-looking blobs).
+// Successful transfers keep the old wire format, including pull's magic.
+const READ_GAP: [u8; 4] = u32::MAX.to_be_bytes();
+fn read_start<'a>(io: &'a mut impl Read, op: &str, head: &str) -> Result<impl Read + 'a> {
+    let mut first = [0; 4];
+    io.read_exact(&mut first)?;
+    if first == READ_GAP {
+        let need: crate::gap::Need = take(io, 2048)?;
+        ensure!(need.matches_read(op, head), "unrelated read diagnostic");
+        return Err(need.into());
+    }
+    Ok(std::io::Cursor::new(first).chain(io))
+}
+
 fn sparse(
     repo: &Repo,
     head: &str,
@@ -308,7 +323,8 @@ fn sparse(
     for path in paths {
         let file = repo.lookup_with(&commit.snapshot, path, true, |id, prefix| {
             if !objects.contains_key(id) {
-                load(&mut objects, NODE, id)?;
+                load(&mut objects, NODE, id)
+                    .map_err(|e| crate::gap::Missing::locate(e, Some(head), prefix))?;
             }
             ensure!(objects[id].0 == NODE, "invalid node edge");
             let node: Node = serde_json::from_slice(&objects[id].1)?;
@@ -318,7 +334,8 @@ fn sparse(
         if let Some(f) = file
             && seen.insert(f.data.clone())
         {
-            load(&mut objects, BLOB, &f.data)?;
+            load(&mut objects, BLOB, &f.data)
+                .map_err(|e| crate::gap::Missing::locate(e, Some(head), path))?;
         }
     }
     Ok(objects)
@@ -334,6 +351,30 @@ impl Peer<'_> {
             session.require("read")?;
         }
         Ok(())
+    }
+
+    fn read_input<T>(
+        &self,
+        repo: &Repo,
+        io: &mut impl Write,
+        op: &str,
+        head: &str,
+        load: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.read()?;
+        let result = load();
+        self.current(repo)?;
+        match result {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                let error = crate::gap::Need::for_operation(e, op, head);
+                if let Some(need) = error.downcast_ref::<crate::gap::Need>() {
+                    io.write_all(&READ_GAP)?;
+                    put(io, need)?;
+                }
+                Err(error)
+            }
+        }
     }
 
     fn current(&self, repo: &Repo) -> Result<()> {
@@ -372,26 +413,31 @@ impl Repo {
     ) -> Result<Exchange> {
         let result = match action {
             Remote::Identity { head, path } => {
-                peer.read()?;
-                let proof = self.identity_witness(&head, &path)?;
-                peer.current(self)?;
+                let proof = peer.read_input(self, &mut io, "identity", &head, || {
+                    self.identity_witness(&head, &path)
+                })?;
                 send(&mut io, &proof)?;
                 json!({"head":head,"path":path})
             }
             Remote::Fetch { head, paths } => {
-                peer.read()?;
-                let objects = sparse(self, &head, &paths, |kind, id| {
-                    let data = self.get(kind, id)?;
-                    peer.current(self)?;
-                    send(&mut io, &data)?;
-                    Ok(data)
+                // Validate the entire bounded selection before emitting the
+                // first object. Keep only the order alongside sparse's map.
+                let mut order = Vec::new();
+                let objects = peer.read_input(self, &mut io, "fetch", &head, || {
+                    sparse(self, &head, &paths, |kind, id| {
+                        order.push(id.to_owned());
+                        self.get(kind, id)
+                    })
                 })?;
+                for key in order {
+                    peer.current(self)?;
+                    send(&mut io, &objects[&key].1)?;
+                }
                 json!({"head":head,"objects":objects.len()})
             }
             Remote::Pull { head, .. } => {
-                peer.read()?;
-                let header = self.manifest(&head)?;
-                peer.current(self)?;
+                let header =
+                    peer.read_input(self, &mut io, "pull", &head, || self.manifest(&head))?;
                 header.write(&mut io)?;
                 io.flush()?;
                 supply(
@@ -516,7 +562,7 @@ impl Repo {
         }
         let result = match action {
             Remote::Identity { head, path } => {
-                let proof = recv(&mut io, MAX_BYTES)?;
+                let proof = recv(&mut read_start(&mut io, "identity", &head)?, MAX_BYTES)?;
                 let receipt: Value = take(&mut io, CONTROL)?;
                 ensure!(
                     receipt == json!({"head":head,"path":path}),
@@ -525,7 +571,10 @@ impl Repo {
                 serde_json::to_value(self.import_identity(&head, &path, &proof)?)?
             }
             Remote::Fetch { head, paths } => {
-                let objects = sparse(self, &head, &paths, |_, _| recv(&mut io, MAX_BYTES))?;
+                let objects = {
+                    let mut data = read_start(&mut io, "fetch", &head)?;
+                    sparse(self, &head, &paths, |_, _| recv(&mut data, MAX_BYTES))?
+                };
                 let result: Value = take(&mut io, CONTROL)?;
                 ensure!(
                     result == json!({"head":head,"objects":objects.len()}),
@@ -543,7 +592,8 @@ impl Repo {
                 request,
                 limit,
             } => {
-                let header = Header::read(&mut io, self.closure_limit)?;
+                let header =
+                    Header::read(&mut read_start(&mut io, "pull", &head)?, self.closure_limit)?;
                 ensure!(header.head == head, "wrong pull head");
                 let report =
                     self.receive_delta(header, &request, limit, |_, id| need(&mut io, id))?;
