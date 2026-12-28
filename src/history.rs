@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type Edges = Vec<(String, String)>;
 
@@ -84,6 +84,65 @@ pub struct Rewrite {
 impl Rewrite {
     pub(crate) fn intent(&self) -> Result<Id> {
         intent(&self.task, &self.expected, &self.edit)
+    }
+
+    /// The input with the same snapshot as this output. A content amend
+    /// inherits the draft's edits; following the draft also reaches the old tip.
+    /// The first half of a split has no equivalent input: treating it as the
+    /// old tip would turn the deferred changes into apparent reversions.
+    pub(crate) fn comparison_input(&self, output: &str) -> Result<&Id> {
+        ensure!(
+            self.result.head == output,
+            "cannot merge an incomplete split"
+        );
+        Ok(match &self.edit {
+            Edit::Amend {
+                draft: Some(id), ..
+            } => id,
+            Edit::Amend { draft: None, .. } | Edit::Split { .. } | Edit::Squash { .. } => {
+                &self.expected.head
+            }
+            Edit::Undo { .. } => anyhow::bail!("undo is not a commit producer"),
+        })
+    }
+}
+
+/// Integration and transfer must agree on the exact operation that produced
+/// a version. Undo merely re-points a ref and must not introduce a dependency.
+pub(crate) struct Producers<'a> {
+    by_request: HashMap<(&'a str, &'a str), (&'a Id, &'a Rewrite)>,
+}
+
+impl<'a> Producers<'a> {
+    pub(crate) fn new(events: &'a [(Id, Rewrite)]) -> Result<Self> {
+        let mut by_request = HashMap::new();
+        for (id, event) in events {
+            if !matches!(event.edit, Edit::Undo { .. }) {
+                let key = (event.actor.as_str(), event.request.as_str());
+                ensure!(
+                    by_request.insert(key, (id, event)).is_none(),
+                    "ambiguous rewrite origin"
+                );
+            }
+        }
+        Ok(Self { by_request })
+    }
+
+    pub(crate) fn get(&self, id: &str, c: &Commit) -> Result<Option<(&'a Id, &'a Rewrite)>> {
+        let intent = match &c.origin {
+            crate::Origin::Ordinary => return Ok(None),
+            crate::Origin::Unknown => anyhow::bail!("unknown history provenance: {id}"),
+            crate::Origin::Rewrite(intent) => intent,
+        };
+        let &(rid, event) = self
+            .by_request
+            .get(&(c.author.as_str(), c.operation.as_str()))
+            .context("missing rewrite dependency; receive the complete bundle")?;
+        ensure!(
+            event.intent()? == *intent && event.new.iter().any(|out| out == id),
+            "conflicting rewrite dependency: {id}"
+        );
+        Ok(Some((rid, event)))
     }
 }
 fn intent(task: &str, expected: &Tip, edit: &Edit) -> Result<Id> {

@@ -1,14 +1,14 @@
 //! Offline transport between trusted peers. No refs, commands or verification
 //! receipts cross the boundary. Frames may arrive in any dependency order.
 use crate::{
-    history::REWRITE,
+    history::{Producers, REWRITE},
     store::{digest, BLOB, COMMIT, MAX_BYTES, NODE},
     Commit, Edit, Id, Origin, Repo, Rewrite, Tip,
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
 };
 
@@ -33,18 +33,7 @@ impl Repo {
         head: &str,
         events: &[(Id, Rewrite)],
     ) -> Result<BTreeMap<Id, (String, usize)>> {
-        // An undo re-points a local ref to an existing commit. It did not
-        // author that commit and must not expose the discarded branch.
-        let mut creators = HashMap::new();
-        for (id, event) in events {
-            if !matches!(event.edit, Edit::Undo { .. }) {
-                let key = (&event.actor, &event.request);
-                ensure!(
-                    creators.insert(key, (id, event)).is_none(),
-                    "ambiguous rewrite origin"
-                );
-            }
-        }
+        let producers = Producers::new(events)?;
         let mut required = BTreeSet::new();
         let mut pending = vec![(COMMIT, head.to_owned())];
         let mut found = BTreeMap::<Id, (String, usize)>::new();
@@ -58,28 +47,17 @@ impl Repo {
                 COMMIT => {
                     let c: Commit = serde_json::from_slice(&body)?;
                     ensure!(c.parents.len() <= 2, "unsupported parents");
-                    pending.push((NODE, c.snapshot));
-                    pending.extend(c.parents.into_iter().map(|p| (COMMIT, p)));
-                    match c.origin {
-                        Origin::Ordinary => {}
-                        Origin::Unknown => anyhow::bail!("unknown history provenance: {id}"),
-                        Origin::Rewrite(intent) => {
-                            let (rid, event) = creators.get(&(&c.author, &c.operation)).context(
-                                "missing rewrite dependency; receive the complete bundle",
-                            )?;
-                            ensure!(
-                                event.intent()? == intent && event.new.contains(&id),
-                                "conflicting rewrite dependency: {id}"
-                            );
-                            required.insert((*rid).clone());
-                            // Never expand from the first part of a split into a
-                            // later, unrequested tip. Its event must be reachable
-                            // from the chosen history independently.
-                            if event.result.head == id {
-                                pending.push((REWRITE, (*rid).clone()));
-                            }
+                    if let Some((rid, event)) = producers.get(&id, &c)? {
+                        required.insert(rid.clone());
+                        // Never expand from the first part of a split into a
+                        // later, unrequested tip. Its event must be reachable
+                        // from the chosen history independently.
+                        if event.result.head == id {
+                            pending.push((REWRITE, rid.clone()));
                         }
                     }
+                    pending.push((NODE, c.snapshot));
+                    pending.extend(c.parents.into_iter().map(|p| (COMMIT, p)));
                 }
                 NODE => {
                     let n: crate::tree::Node = serde_json::from_slice(&body)?;

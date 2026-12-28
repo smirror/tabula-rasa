@@ -1,4 +1,5 @@
 use crate::{
+    history::Producers,
     store::COMMIT,
     tree::{Index, Patch},
     work, Commit, Id, Repo, Tip, View,
@@ -66,15 +67,35 @@ fn check_moves(
 }
 
 impl Repo {
-    /// Missing history is not an empty merge base. Reject criss-cross ambiguity.
-    fn ancestors(&self, head: &str) -> Result<HashMap<Id, Vec<Id>>> {
+    /// Physical parents decide fast-forwards. For three-way comparisons, trace
+    /// edits through their snapshot inputs instead: an amend's physical parent
+    /// can predate the very file that two drafts are changing.
+    fn ancestors(
+        &self,
+        head: &str,
+        producers: Option<&Producers<'_>>,
+    ) -> Result<HashMap<Id, Vec<Id>>> {
         let mut seen = HashMap::new();
         let mut stack = vec![head.to_string()];
         while let Some(id) = stack.pop() {
             if seen.contains_key(&id) {
                 continue;
             }
-            let parents = self.commit(&id)?.parents;
+            let commit = self.commit(&id)?;
+            let producer = match producers {
+                None => None,
+                Some(events) => events.get(&id, &commit)?,
+            };
+            let parents = if let Some((_, edit)) = producer {
+                let input = edit.comparison_input(&id)?;
+                ensure!(
+                    self.commit(input)?.snapshot == commit.snapshot,
+                    "inconsistent rewrite input: {id}"
+                );
+                vec![input.clone()]
+            } else {
+                commit.parents
+            };
             stack.extend(parents.iter().cloned());
             seen.insert(id, parents);
         }
@@ -90,15 +111,19 @@ impl Repo {
         let mut moves = Moves::new();
         for id in ours.keys().filter(|id| !theirs.contains_key(*id)) {
             let c = self.commit(id)?;
-            if c.parents.len() == 1 {
+            // Rewrites repeat their inputs' rename metadata. Count only the
+            // original edges, or a move before the base looks like a new one.
+            if c.origin == crate::Origin::Ordinary && c.parents.len() == 1 {
                 moves.extend(c.renames.context("missing rename provenance")?);
             }
         }
         Ok(moves)
     }
     fn merge_base(&self, left: &str, right: &str) -> Result<(Id, Moves, Moves)> {
-        let a = self.ancestors(left)?;
-        let b = self.ancestors(right)?;
+        let events = self.relations()?;
+        let producers = Producers::new(&events)?;
+        let a = self.ancestors(left, Some(&producers))?;
+        let b = self.ancestors(right, Some(&producers))?;
         let mut common: BTreeSet<_> = a.keys().filter(|id| b.contains_key(*id)).collect();
         for (id, parents) in &a {
             if b.contains_key(id) {
@@ -109,20 +134,19 @@ impl Repo {
         }
         ensure!(common.len() == 1, "ambiguous or missing merge base");
         let base = common.pop_first().unwrap().clone();
-        if base == left || base == right {
-            return Ok((base, Moves::new(), Moves::new()));
-        }
         Ok((base, self.moves_since(&a, &b)?, self.moves_since(&b, &a)?))
     }
     /// Prepare an integration without moving either ref. Inputs are immutable IDs.
     pub fn propose(&self, target: &str, source: &str) -> Result<Id> {
         let expected = self.tip(target)?;
-        let (base, left_moves, right_moves) = self.merge_base(&expected.head, source)?;
-        let head = if base == expected.head {
-            source.into()
-        } else if base == source {
-            expected.head.clone()
+        // Logical ancestry is not permission to discard a physical parent.
+        // Only a real fast-forward needs no comparison of the two histories.
+        let (base, head) = if self.ancestors(source, None)?.contains_key(&expected.head) {
+            (expected.head.clone(), source.into())
+        } else if self.ancestors(&expected.head, None)?.contains_key(source) {
+            (source.into(), expected.head.clone())
         } else {
+            let (base, left_moves, right_moves) = self.merge_base(&expected.head, source)?;
             let ancestor = self.index(&base)?;
             let left = self.index(&expected.head)?;
             let right = self.index(source)?;
@@ -165,7 +189,7 @@ impl Repo {
                 },
             )?;
             tx.commit()?;
-            merged
+            (base, merged)
         };
         self.put_json(
             CANDIDATE,
