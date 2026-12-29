@@ -1,5 +1,6 @@
 //! cargo run --locked --release --example p9_record -- 4000 2 4 --api p9 --trials 5
 //! P9_SEED optionally names a persistent hub DB. Use a separate path per N.
+//! --worker-store ledger keeps the attribution ledger on workers (default: terminal).
 //! stdout: JSONL. W independent partial replicas, one closed loop per replica.
 //! Only the hub retains history. Each worker fetches K paths at its tip once.
 //! elapsed_us: first work::read through durable reply, excluding editor writes.
@@ -31,6 +32,13 @@ enum Api {
     P9,
 }
 
+#[derive(Clone, Copy, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum WorkerStore {
+    Terminal,
+    Ledger,
+}
+
 #[derive(Parser, Serialize)]
 struct Cell {
     n: usize,
@@ -38,6 +46,10 @@ struct Cell {
     w: usize,
     #[arg(long, default_value = "p8")]
     api: Api,
+    // p19_record compares the serialized cell exactly. Label each event instead.
+    #[serde(skip)]
+    #[arg(long, default_value = "terminal")]
+    worker_store: WorkerStore,
     #[arg(long, default_value_t = 5)]
     trials: usize,
     #[arg(long, default_value_t = 21)]
@@ -82,6 +94,7 @@ struct Stages {
     edit_us: u128,
 }
 struct Sample {
+    request: String,
     begin: Instant,
     end: Instant,
     cpu_us: Option<u64>,
@@ -165,6 +178,7 @@ impl Worker {
             let cpu_us = cpu_ns().zip(cpu).map(|(end, start)| (end - start) / 1000);
             let failed = reply.is_err();
             rows.push(Sample {
+                request,
                 begin,
                 end,
                 cpu_us,
@@ -218,7 +232,10 @@ fn trial(cell: &Cell, trial: usize, root: &Path, source: &Repo, base: &str) -> R
             paths: (who * cell.k..(who + 1) * cell.k).map(path).collect(),
             who,
         };
-        let repo = Repo::init(&worker.db)?;
+        let repo = match cell.worker_store {
+            WorkerStore::Terminal => Repo::init_terminal(&worker.db)?,
+            WorkerStore::Ledger => Repo::init(&worker.db)?,
+        };
         repo.fetch_paths(source, base, &worker.paths)?;
         let commit = repo.commit(base)?;
         ensure!(
@@ -270,6 +287,7 @@ fn trial(cell: &Cell, trial: usize, root: &Path, source: &Repo, base: &str) -> R
             println!(
                 "{}",
                 json!({"op":"record", "api":cell.api,"n":cell.n,"k":cell.k,"w":cell.w,
+                "worker_store":cell.worker_store,"request":row.request,
                 "trial":trial,"who":worker.who,"i":i,"first":i==0,"start_us":(row.begin-first).as_micros(),
                 "elapsed_us":(row.end-row.begin).as_micros(),"cpu_us":row.cpu_us,"cpu_scope":"thread",
                 "stages":row.stages,"stats":row.stats,"sqlite_vfs":row.io,"error":error})
@@ -281,7 +299,8 @@ fn trial(cell: &Cell, trial: usize, root: &Path, source: &Repo, base: &str) -> R
     }
     println!(
         "{}",
-        json!({"op":"trial","cell":cell,"trial":trial,"hub_history":HISTORY,"fetched_versions":1,"setup_us":setup_us,
+        json!({"op":"trial","cell":cell,"worker_store":cell.worker_store,"trial":trial,
+        "hub_history":HISTORY,"fetched_versions":1,"setup_us":setup_us,
         "wall_us":(last-first).as_micros(),"completed":completed,"failed":failures,
         "skipped":cell.w*cell.rounds-completed-failures,"verification_errors":errors,
         "io_scope":"work::read and editor payloads; SQLite xRead/xWrite requests and xSync, not OS calls or device IO"})
@@ -324,7 +343,8 @@ fn main() -> Result<()> {
     };
     println!(
         "{}",
-        json!({"op":"seed","cell":cell,"hub_history":HISTORY,"elapsed_us":start.elapsed().as_micros(),"sqlite":rusqlite::version(),
+        json!({"op":"seed","cell":cell,"worker_store":cell.worker_store,"base":base,
+            "hub_history":HISTORY,"elapsed_us":start.elapsed().as_micros(),"sqlite":rusqlite::version(),
             "os":std::env::consts::OS,"arch":std::env::consts::ARCH,"revision_label":std::env::var("P9_REVISION").ok()})
     );
     for i in 1..=cell.trials {

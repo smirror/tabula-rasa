@@ -5,6 +5,7 @@ use crate::{
     work,
 };
 use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -32,6 +33,11 @@ pub struct Candidate {
 }
 
 const CHECK_ATTEMPTS: &str = "CREATE TABLE IF NOT EXISTS check_attempts(candidate TEXT PRIMARY KEY, attempt INTEGER NOT NULL) WITHOUT ROWID;";
+
+// Local bookkeeping only, never a grant. A NULL binding remembers loss of
+// an older proof whose bytes were already unavailable on the first read.
+const PROOF_ATTEMPTS: &str = "CREATE TABLE IF NOT EXISTS proof_attempts(
+    proof TEXT PRIMARY KEY, candidate TEXT, attempt INTEGER) WITHOUT ROWID;";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verification {
@@ -367,8 +373,83 @@ impl Repo {
     pub fn candidate(&self, id: &str) -> Result<Candidate> {
         Ok(serde_json::from_slice(&self.get(CANDIDATE, id)?)?)
     }
-    pub fn verification(&self, id: &str) -> Result<Verification> {
+    // Callers must keep the same transaction through binding or retirement.
+    pub(crate) fn read_verification(&self, id: &str) -> Result<Verification> {
+        ensure!(!self.db.is_autocommit(), "missing transaction");
         Ok(serde_json::from_slice(&self.get(VERIFIED, id)?)?)
+    }
+    pub(crate) fn save_verification(&self, v: &Verification) -> Result<Id> {
+        ensure!(!self.db.is_autocommit(), "missing transaction");
+        let id = self.put_json(VERIFIED, v)?;
+        self.db.execute_batch(PROOF_ATTEMPTS)?;
+        // Only actual verification may replace an earlier miss for a not-yet
+        // issued ID. Restoring object bytes cannot do so.
+        self.db.execute(
+            "INSERT OR REPLACE INTO proof_attempts VALUES(?,?,?)",
+            params![id, v.candidate, v.attempt],
+        )?;
+        Ok(id)
+    }
+    // Backfill pre-index successes under the caller's evidence read lock.
+    // Return false if this exact proof was already observed unreadable.
+    pub(crate) fn bind_verification(&self, id: &str, v: &Verification) -> Result<bool> {
+        self.db.execute_batch(PROOF_ATTEMPTS)?;
+        self.db.execute(
+            "INSERT OR IGNORE INTO proof_attempts VALUES(?,?,?)",
+            params![id, v.candidate, v.attempt],
+        )?;
+        Ok(self.db.query_row(
+            "SELECT candidate IS NOT NULL FROM proof_attempts WHERE proof=?",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+    fn retire_attempt(&self, candidate: &str, attempt: i64) -> Result<()> {
+        if self.db.table_exists(None, "check_attempts")? {
+            self.db.execute(
+                "UPDATE check_attempts SET attempt=attempt+1 WHERE candidate=? AND attempt=?",
+                (candidate, attempt),
+            )?;
+        }
+        Ok(())
+    }
+    pub(crate) fn retire_proof(&self, id: &str) -> Result<()> {
+        ensure!(!self.db.is_autocommit(), "missing transaction");
+        self.db.execute_batch(PROOF_ATTEMPTS)?;
+        let mut bound: Option<(Id, i64)> = self.db.query_row(
+            "SELECT candidate,attempt FROM proof_attempts WHERE proof=? AND candidate IS NOT NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        if bound.is_none() && self.db.table_exists(None, "hub_attempts")? {
+            bound = self.db.query_row(
+                "SELECT candidate,attempt FROM hub_attempts WHERE proof=? AND attempt IS NOT NULL",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+        }
+        if let Some((candidate, attempt)) = bound {
+            self.retire_attempt(&candidate, attempt)?;
+        } else if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.db.execute(
+                "INSERT OR IGNORE INTO proof_attempts(proof) VALUES(?)",
+                [id],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn verification(&self, id: &str) -> Result<Verification> {
+        let tx = self.write()?;
+        let result = self.read_verification(id);
+        match &result {
+            Ok(v) if !self.bind_verification(id, v)? => {
+                self.retire_attempt(&v.candidate, v.attempt)?;
+            }
+            Ok(_) => {}
+            Err(_) => self.retire_proof(id)?,
+        }
+        tx.commit()?;
+        result
     }
     // Both verification engines cross the same durable boundary. Even a
     // failed first read must supersede any success for this candidate.
@@ -411,11 +492,8 @@ impl Repo {
     pub(crate) fn proof_candidate(&self, proof: &Verification) -> Result<Candidate> {
         let tx = self.write()?;
         let result = self.candidate(&proof.candidate);
-        if result.is_err() && tx.table_exists(None, "check_attempts")? {
-            tx.execute(
-                "UPDATE check_attempts SET attempt=attempt+1 WHERE candidate=? AND attempt=?",
-                (&proof.candidate, proof.attempt),
-            )?;
+        if result.is_err() {
+            self.retire_attempt(&proof.candidate, proof.attempt)?;
             tx.commit()?;
         }
         result
@@ -508,17 +586,14 @@ impl Repo {
         let tx = self.write()?;
         self.check_attempt(id, attempt)?;
         self.require_intact_attempt(id, attempt)?;
-        let proof = self.put_json(
-            VERIFIED,
-            &Verification {
-                candidate: id.into(),
-                attempt,
-                snapshot,
-                inputs: paths.to_vec(),
-                absent: absent.to_vec(),
-                command: command.to_vec(),
-            },
-        )?;
+        let proof = self.save_verification(&Verification {
+            candidate: id.into(),
+            attempt,
+            snapshot,
+            inputs: paths.to_vec(),
+            absent: absent.to_vec(),
+            command: command.to_vec(),
+        })?;
         tx.commit()?;
         Ok(proof)
     }

@@ -28,6 +28,46 @@ fn policy() -> Policy {
 }
 
 #[test]
+fn terminal_and_unmanaged_legacy_stores_cannot_be_promoted() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("worker");
+    drop(Repo::init_terminal(&path)?);
+    let worker = Repo::open(&path)?;
+    assert!(!worker.tracks_delivery()?);
+    assert!(worker.set_policy(&policy()).is_err());
+    assert!(!worker.db.table_exists(None, "hub_policy")?);
+    assert!(!worker.db.table_exists(None, "hub_deliveries")?);
+
+    let legacy = Repo::init(tmp.path().join("legacy"))?;
+    legacy.db.execute_batch(
+        "DROP TRIGGER mark_unattributed; DROP TABLE hub_deliveries;
+         CREATE TABLE hub_policy(target TEXT PRIMARY KEY, revision INTEGER, data TEXT);",
+    )?;
+    assert!(legacy.set_policy(&policy()).is_err());
+    assert!(!legacy.tracks_delivery()?);
+    Ok(())
+}
+
+#[test]
+fn legacy_hub_can_revoke_without_inventing_attribution() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("hub");
+    let admin = Repo::init(&path)?;
+    assert!(admin.tracks_delivery()?);
+    let first = admin.set_policy(&policy())?;
+    admin
+        .db
+        .execute_batch("DROP TRIGGER mark_unattributed; DROP TABLE hub_deliveries;")?;
+    let mut changed = policy();
+    changed.members.remove("alice");
+    let reopened = Repo::open(&path)?;
+    assert_eq!(reopened.set_policy(&changed)?, first + 1);
+    assert!(!reopened.tracks_delivery()?);
+    assert!(Session::open(&reopened, &leaf("a")).is_err());
+    Ok(())
+}
+
+#[test]
 fn one_identity_per_connection_and_no_implicit_grants() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("db");

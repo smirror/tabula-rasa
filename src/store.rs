@@ -133,8 +133,18 @@ const INSERT_OBJECT: &str =
     "INSERT INTO objects SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)";
 
 impl Repo {
+    /// Create a store capable of receiving managed submissions later.
     pub fn init(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::create(path.as_ref(), true)
+    }
+
+    /// A worker can fetch and record locally, but cannot issue a hub policy.
+    /// Never reconstruct an admission ledger from the commits it contains.
+    pub fn init_terminal(path: impl AsRef<Path>) -> Result<Self> {
+        Self::create(path.as_ref(), false)
+    }
+
+    fn create(path: &Path, track_delivery: bool) -> Result<Self> {
         std::fs::File::create_new(path)?;
         let db = Self::connect(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -146,15 +156,18 @@ impl Repo {
           INSERT INTO identity VALUES(lower(hex(randomblob(16))));
           CREATE TABLE objects(id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, data BLOB NOT NULL);
           CREATE INDEX by_kind ON objects(id) WHERE kind='rewrite';
-          -- Only new stores can attest to first admission. Managed series
-          -- reserve the authenticated sender before inserting the commit;
-          -- all other commits permanently retain unknown attribution.
-          CREATE TABLE hub_deliveries(version TEXT PRIMARY KEY, sender TEXT) WITHOUT ROWID;
-          CREATE TRIGGER mark_unattributed AFTER INSERT ON objects WHEN NEW.kind='commit'
-            BEGIN INSERT INTO hub_deliveries VALUES(NEW.id,NULL) ON CONFLICT DO NOTHING; END;
           CREATE TABLE refs(name TEXT PRIMARY KEY, head TEXT NOT NULL, generation INTEGER NOT NULL);
           CREATE TABLE operations(actor TEXT, request TEXT, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor,request)) WITHOUT ROWID;
           PRAGMA user_version=2;")?;
+        if track_delivery {
+            // Reserve the authenticated sender before a managed insert. Every
+            // other admission (including genesis) remains unattributed.
+            db.execute_batch(
+                "CREATE TABLE hub_deliveries(version TEXT PRIMARY KEY, sender TEXT) WITHOUT ROWID;
+                 CREATE TRIGGER mark_unattributed AFTER INSERT ON objects WHEN NEW.kind='commit'
+                   BEGIN INSERT INTO hub_deliveries VALUES(NEW.id,NULL) ON CONFLICT DO NOTHING; END;",
+            )?;
+        }
         let repo = Self::load(db)?;
         let snapshot = repo.put_json(NODE, &crate::tree::Node::default())?;
         let genesis = repo.put_json(

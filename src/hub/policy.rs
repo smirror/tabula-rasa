@@ -63,6 +63,17 @@ impl Repo {
         policy.validate()?;
         let data = serde_json::to_string(policy)?;
         let tx = self.write()?;
+        // Legacy hubs must still be able to rotate and revoke credentials.
+        // An empty schema is not evidence of an existing managed repository.
+        if !self.tracks_delivery()? {
+            let existing = tx.table_exists(None, "hub_policy")?
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM hub_policy WHERE target='main' AND revision>0)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            ensure!(existing, "cannot promote a store without a delivery ledger");
+        }
         self.hub_schema()?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS hub_policy(
