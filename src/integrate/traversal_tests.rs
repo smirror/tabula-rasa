@@ -68,6 +68,21 @@ fn listener_cache_revalidates_bytes_even_with_matching_epoch() -> Result<()> {
             Ok(())
         })?;
     }
+    repo.require_complete(&head)?;
+    assert!(repo.certified(repo.epoch()?, &head, COMMIT, "")?);
+    warm()?;
+    let fresh = Repo::open(&path)?;
+    slot.with_verified(&fresh, || {
+        assert!(fresh.ancestry.borrow().entries.contains_key(&edge));
+        Ok(())
+    })?;
+    repo.db
+        .execute("UPDATE objects SET data=x'00' WHERE id=?", [&edge])?;
+    slot.with_verified(&fresh, || {
+        assert!(fresh.ancestry.borrow().entries.is_empty());
+        assert!(fresh.physical_contains(&head, &root, false).is_err());
+        Ok(())
+    })?;
     Ok(())
 }
 

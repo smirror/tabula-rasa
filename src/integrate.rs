@@ -107,7 +107,6 @@ const HISTORY_CAPACITY: usize = 4096;
 pub(crate) struct Ancestry {
     epoch: i64,
     ordinary: ordinary::Index,
-    originals: HashMap<Id, Vec<u8>>,
     original_bytes: usize,
     entries: HashMap<Id, std::sync::Arc<Commit>>,
 }
@@ -117,7 +116,6 @@ impl Ancestry {
         // Indexed move positions refer to commits in this same cache.
         self.ordinary = ordinary::Index::default();
         self.entries.clear();
-        self.originals.clear();
         self.original_bytes = 0;
     }
 }
@@ -137,7 +135,7 @@ impl Repo {
             self.prepare.count(|c| c.capacity_clears += 1);
             cache.clear();
         }
-        cache.remember(id, bytes);
+        cache.original_bytes += bytes.len();
         cache.entries.insert(id.into(), c.clone());
         Ok(c)
     }

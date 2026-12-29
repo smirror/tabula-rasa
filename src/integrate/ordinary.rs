@@ -49,6 +49,36 @@ impl Index {
         self.rows.push(Row { id, bits });
     }
 
+    // All index rows are backed by entries and are cleared with them.
+    // Only a current *local* closure certificate covers a commit's ancestors.
+    // An uncertified intermediate must hash correctly and does not excuse a
+    // single parent check. Reverse postorder visits descendants first.
+    pub(super) fn covered(&self, repo: &Repo, epoch: i64, entries: usize) -> Result<bool> {
+        use crate::store::COMMIT;
+        if self.rows.len() != entries {
+            return Ok(false);
+        }
+        let mut covered = vec![0u64; entries.div_ceil(64)];
+        let mut misses = 0;
+        for (pos, row) in self.rows.iter().enumerate().rev() {
+            if covered[pos / 64] & (1 << (pos % 64)) != 0 {
+                continue;
+            }
+            if repo.certified(epoch, &row.id, COMMIT, "")? {
+                for (word, inherited) in covered.iter_mut().zip(&row.bits) {
+                    *word |= inherited;
+                }
+            } else {
+                misses += 1;
+                if misses > 64 {
+                    return Ok(false);
+                }
+                repo.get(COMMIT, &row.id)?;
+            }
+        }
+        Ok(true)
+    }
+
     fn base(&self, a: &Row, b: &Row) -> Result<&Row, BaseIssue> {
         // The last common bit is maximal, not necessarily unique. It is the
         // sole maximal element iff it reaches *every* other common bit.
