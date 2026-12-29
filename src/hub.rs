@@ -259,7 +259,10 @@ impl Repo {
         // Release before any evaluation, history walk or publication.
         let tx = self.write()?;
         let error = match read() {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                tx.commit()?;
+                return Ok(value);
+            }
             Err(e) if e.is::<EvidenceRead>() => e,
             Err(e) => return Err(e),
         };
@@ -273,17 +276,24 @@ impl Repo {
         } else {
             // A legacy proof can identify its candidate only when present.
             // With neither the proof nor a current binding, fail closed.
-            match self.verification(id) {
+            match self.read_verification(id) {
                 Ok(v) => {
                     self.check_attempt(&v.candidate, v.attempt)?;
                     (v.candidate, false)
                 }
                 Err(_) => {
-                    let (candidate, attempt): (Id, i64) = tx.query_row(
-                        "SELECT candidate,attempt FROM hub_attempts WHERE proof=?",
+                    let bound: Option<(Id, i64)> = tx.query_row(
+                        "SELECT candidate,attempt FROM hub_attempts WHERE proof=? AND attempt IS NOT NULL",
                         [id],
                         |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?;
+                    ).optional()?;
+                    let Some((candidate, attempt)) = bound else {
+                        // A local binding can retire a registered legacy proof,
+                        // but cannot authorize disclosure of a managed gap.
+                        self.retire_proof(id)?;
+                        tx.commit()?;
+                        anyhow::bail!("unavailable evidence");
+                    };
                     self.check_attempt(&candidate, attempt)?;
                     (candidate, true)
                 }
@@ -356,12 +366,8 @@ impl Repo {
             .optional()?
             .context("no active managed proof")?;
         ensure!(s.allows(&verifier, "verify"), "inactive verifier");
-        ensure!(
-            self.proof_matches_rule(id, &s.policy.rule)
-                .context(EvidenceRead)?,
-            "inactive verification"
-        );
-        let proof = self.verification(id).context(EvidenceRead)?;
+        let proof = self.read_verification(id).context(EvidenceRead)?;
+        ensure!(s.policy.rule.matches(&proof)?, "inactive verification");
         self.check_attempt(&proof.candidate, proof.attempt)?;
         let c = self.managed_candidate(s, &proof.candidate)?;
         // A restored input may still help retry calculate a new batch. It
@@ -369,6 +375,7 @@ impl Repo {
         if op != "retry" {
             self.require_intact_attempt(&proof.candidate, proof.attempt)?;
         }
+        ensure!(self.bind_verification(id, &proof)?, "unavailable evidence");
         Ok((c, proof))
     }
 
@@ -419,7 +426,16 @@ impl Repo {
         #[cfg(feature = "hub-trials")]
         trials::gate("before-register-proof");
         let tx = self.write()?;
-        let attempt = self.verification(&check.proof)?.attempt;
+        // The proof is local until registration commits. Its save transaction
+        // already bound the exact attempt, even if another check overtook us.
+        let attempt = match self.read_verification(&check.proof) {
+            Ok(v) => v.attempt,
+            Err(e) => {
+                self.retire_proof(&check.proof)?;
+                tx.commit()?;
+                return Err(e);
+            }
+        };
         self.check_attempt(candidate, attempt)?;
         self.require_intact_attempt(candidate, attempt)?;
         tx.execute_batch(HUB_ATTEMPTS)?;

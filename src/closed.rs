@@ -1,8 +1,9 @@
 //! A closed check reads only immutable repository inputs. Reuse its result,
 //! never its authority to publish: every success issues its own local proof.
+#[cfg(test)]
+use crate::integrate::VERIFIED;
 use crate::{
     File, Id, Repo, Verification, check_path,
-    integrate::VERIFIED,
     store::{BLOB, digest},
 };
 use anyhow::{Context, Result, ensure};
@@ -49,6 +50,13 @@ impl Rule {
             version: "1".into(),
             environment: "default".into(),
         }
+    }
+
+    pub(crate) fn matches(&self, proof: &Verification) -> Result<bool> {
+        let [engine, policy, _] = proof.command.as_slice() else {
+            return Ok(false);
+        };
+        Ok(engine == ENGINE && *policy == self.policy()?)
     }
 
     fn policy(&self) -> Result<Id> {
@@ -126,11 +134,7 @@ impl Repo {
     /// Policy match only. Adoption checks currency under its write lock and
     /// can still replay an already completed request after a later attempt.
     pub fn proof_matches_rule(&self, proof: &str, rule: &Rule) -> Result<bool> {
-        let proof = self.verification(proof)?;
-        let [engine, policy, _] = proof.command.as_slice() else {
-            return Ok(false);
-        };
-        Ok(engine == ENGINE && *policy == rule.policy()?)
+        rule.matches(&self.verification(proof)?)
     }
 
     // Only the optional cache may be unavailable. The current candidate and
@@ -237,7 +241,7 @@ impl Repo {
             self.check_epoch(epoch)?;
             self.check_attempt(id, attempt)?;
             self.require_intact_attempt(id, attempt)?;
-            let proof = self.put_json(VERIFIED, &check)?;
+            let proof = self.save_verification(&check)?;
             tx.commit()?;
             Ok(Checked { proof, reused })
         };
