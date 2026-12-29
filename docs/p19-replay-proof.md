@@ -1,4 +1,49 @@
-# 不足情報を開示しないときの証拠失効と、確定応答の再送
+# 候補を読み取れないときの証拠失効と、確定応答の再送
+
+## `e6b3b50` → `1e0959d`：欠損・破損に共通する規則
+
+**候補を元どおりに直しても、検証の成功は復活しない。** 読取に失敗した試行までを失効させる。新しい検証の成功、採用済み操作への同一応答、閲覧を許された人への不足通知はそれぞれ別の判断である。
+
+- ローカルの `verify_inputs` と `verify_rule` は `begin_verification` で `start_check` を確定してから候補を読む。旧証拠を使う採用・再利用・再合成が最初に読取失敗を観測する場合も、`proof_candidate` が書込ロック内で証拠の試行番号が現在と一致するときだけ番号を進める。
+- 常駐サービスでは認可・登録確認と物体読取を区別した。`managed_read` は `EvidenceRead` で識別した物体読取失敗を、欠損だけでなく整合性不一致でも、観測した即時トランザクション内で `hub_attempts.incomplete=1` として確定する。古い管理証拠の番号と現在のローカル試行が異なる場合は旧証拠を新しい番号に付け替えない。検証省略のヒントにも同じ処理を使う。純粋な欠損で対象・世代・閲覧権がそろう場合だけ `Need`、破損は通常拒否。未知の対象や権限拒否で他の試行を失効させない。
+
+### 比較結果
+
+`A=target/p19/attempt-v1`。旧版は `D/normal4`（`e6b3b50` は `1bfef1a` から文書差分のみ）、修正版は `A/normal` と `A/trials`。`A/build.json` に版と実行ファイルのハッシュを保存。合成ストアの別コピーだけで候補を除外、または同じIDの格納本文を不一致にし、元の行だけを戻した。試行・先端・受付票は巻き戻していない。
+
+| 証跡 | 観測 |
+|---|---|
+| `A/unit.txt` | 2検証入口、採用、再利用、再合成 × 欠損・破損。試行1→2で失効し、3での新規成功後に採用。 |
+| `A/{before,normal}-cli2.json` | 通常CLI各10条件。両入口の欠損・破損4件とも旧版は試行1に留まり、復元後に別候補で検証省略・元候補で旧証拠採用。修正版は試行2となり両方とも4→0件。新規検証後のみ採用。正常・別候補・未知IDも照合し、別DBで各20版を復元。 |
+| `A/{before,normal,trials}-tls.json` | 同一ホスト実TLS各8条件。破損の検証（閲覧可・不可）、採用、再合成で通常拒否。旧版の `(attempt,incomplete)=(1,0)` が修正版では `(1,1)`、旧証拠の検証省略・採用とも4→0件。閲覧可の欠損だけ不足通知。未知・無権限・候補IDを証拠として指定した3対照は正当な証拠を維持。各16版を切離し復元。 |
+| `A/{normal,trials}-{opaque_gap,correction_gap,marker,settle_replay}.json`、`A/fence.json` | 下記の非開示・修正・旧形式・並行書込の回帰を再確認。各版で `settle` 確定応答喪失4件から8/8再送成功、対照44拒否、16版復元。上の実TLS試験で `publish` 同一要求も照合。 |
+
+再現は `python3 -B tools/p19_candidate_read.py BINARY`、`python3 -B tools/p19_opaque_gap.py BINARY --candidate-reads`。旧版には `--before` を付ける（旧不具合の再現を期待する指定であり合格扱いしない）。
+
+### 回帰照合（`1e0959d`）
+
+`A/{fmt,clippy,ruff2,debug,release}.txt`：fmt、Clippy全機能・全ターゲット警告禁止、Ruff成功。debug/releaseの全機能・全ターゲット各137成功、0失敗、1 ignored。`A/ruff.txt` は新しい試験の辞書記法の指摘で、記法修正後に再検査。`A/p12_15_flow.jsonl` は独立モデルの8版263項目で本文・モード・親・操作・ファイルIDが一致。`A/p18_{scope,faults}.jsonl` は停止7回、処理中の改訂3回を含む。`A/p19_restore.jsonl` は11版53項目3票。`A/p19_{managed_gap,retry_gap,offline_failure,failed_answer}.jsonl` は7・13・8・6条件。負荷による中断 `A/before-cli.err` と `A/p19_read_resume.err` は合格に含めない。
+
+`A/p19_{read_resume,multi_gap,answer_gap,resume}-2.jsonl` で9・13・12・8条件を完走。`target/p19/attempt-main` は再合成・競合採用の12対ずつを完走したが混在中に負荷停止（`A/main.err`）。`target/p19/attempt-recording-record/report.json` のW16継続p95比 **1.118446** は回帰。完走と合格を区別し、この9対は次の測定に混ぜていない。
+
+### 最終版 `448960a`：記録回帰への対処と再測定
+
+[再照合条件](p19-attempt-recheck.md)のとおり `src/record.rs` の高速記録で、確定済みのパッチから決まるコミットを準備段階で直列化しIDを計算する。準備時間に含め、ファイルの再読取を省かない。書込ロック下で再送・先端・完全性世代を再確認し、本文・索引・コミットの順で同じ重複照合付きINSERT文を使う。先端と操作結果も同じトランザクションで記録する。通常の二段階記録も同じコミット生成関数を使うが、スナップショットの作成は従来どおりロック内。
+
+`V=target/p19/attempt-v2`。`V/build.json` が実行版、`V/unit.txt` で記録の6試験、`V/{fmt,clippy,ruff,debug,release}.txt` で上記と同じ検査に成功（debug/release各137成功、0失敗、1 ignored）。`V/cli.json` と `V/{tls,trials-tls}.json` は `A` の修正版と全行一致。`V/{settle,trials-settle,managed,restore,fence,marker}.json` と `V/p12_15_flow.jsonl`、`V/p18_{scope,faults}.jsonl`、`V/p19_{retry_gap,offline_failure,failed_answer,read_resume,multi_gap,answer_gap,resume,opaque_gap,correction_gap}.jsonl` を再実行。上記各条件に成功し、切離し11版53項目3票、独立モデル8版263項目も再照合した。
+
+次表のパスは `target/p19/` から。時間は各側の中央値、比は各対の比の中央値。`V/check.py` で原データを再集計し、出力ディレクトリごとに `checked.json` を保存した。
+
+| 条件・原本 | 判定 |
+|---|---|
+| `attempt-final/retry/report.json` | 失効コミット＋索引7620→0 B、再合成3790.5→574.5 µs（比0.154、12/12短縮）。再合成VFS書込比0.105、再合成＋再検証＋採用比0.465。独立p50/p95比最大1.029。 |
+| `attempt-final/latency/report.json` | 競合照会→検証済み採用146.00→88.82 ms（比0.605、12/12短縮）。回答後0.501、確認込み0.669、共有先ローカル0.969。次の混在開始前に負荷停止（`V/main.err`）。 |
+| `attempt-waves/mixed-summary.json` | 別出力でW16全7対を先頭から測定。全体p95は1364.91→1005.71 ms（比0.737、7/7短縮）。締切1100 ms内は中央値14→16、計98→111件。最終両側112/112採用、保留0。毎秒11.71→15.91件。独立p50/p95比1.045/1.046。全14試行で16端末のCLI区間重なり最小28.605 ms、全件切離し復元。 |
+| `attempt-second-record/report.json`、`attempt-second/record16.json` | W1/16各9対。W16初回p50/p95比0.944/0.992、継続1.060/1.078、処理量0.929。継続時間・処理量は基準より悪いが閾値内。保持時間p95比1.069、待ち時間p95比1.235。変更だけの効果とは断定できない。 |
+
+再現は下記のビルド方法で両版を別名保存し、`tools/p19_remeasure.py` に新しい出力名と通常版・計測版の順で渡す。記録は `--phase record`、再合成・競合採用は `--phase retry --phase latency`、混在は `--phase mixed --isolated-submit`。1分負荷14未満、空き10 GiB超のときだけ順次実行する。以前のP15.5先行比較・長期試験は[最終照合](p155-p19-final.md)の当時の版の証跡であり、今回の版で再走したとはしない。末尾の未検証範囲は変わらない。
+
+## 以前の結果：`783dcc0` → `1bfef1a`
 
 [前の検査](p19-correction-gap.md)では修正前後の候補に対して正当な不足通知を確認した。`783dcc0` の監査の2点は、どちらも証拠物体の読取と採用権限を切り分ける問題だが、必要な処理は逆になる。
 
