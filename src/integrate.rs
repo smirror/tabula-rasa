@@ -11,6 +11,10 @@ use std::{
     process::Command,
 };
 
+mod ordinary;
+#[cfg(test)]
+mod traversal_tests;
+
 const CANDIDATE: &str = "candidate";
 pub(crate) const VERIFIED: &str = "verified";
 
@@ -87,12 +91,25 @@ pub(crate) fn unique_base(a: &HashMap<Id, Vec<Id>>, b: &HashMap<Id, Vec<Id>>) ->
     common.pop_first().cloned()
 }
 
-/// A bounded, connection-local read cache, never a completeness proof.
+const HISTORY_CAPACITY: usize = 4096;
+
+/// Connection-local commit reads and physical reachability only. Neither
+/// certifies snapshots, grants, or completeness for publication.
 #[derive(Default)]
 pub(crate) struct Ancestry {
     epoch: i64,
+    ordinary: ordinary::Index,
     entries: HashMap<Id, std::sync::Arc<Commit>>,
 }
+
+impl Ancestry {
+    fn clear(&mut self) {
+        // Indexed move positions refer to commits in this same cache.
+        self.ordinary = ordinary::Index::default();
+        self.entries.clear();
+    }
+}
+
 impl Repo {
     fn history_commit(&self, id: &str) -> Result<std::sync::Arc<Commit>> {
         let mut cache = self.ancestry.borrow_mut();
@@ -102,10 +119,10 @@ impl Repo {
             return Ok(c.clone());
         }
         let c = std::sync::Arc::new(self.commit(id)?);
-        if cache.entries.len() >= 4096 {
+        if cache.entries.len() >= HISTORY_CAPACITY {
             #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.capacity_clears += 1);
-            cache.entries.clear();
+            cache.clear();
         }
         cache.entries.insert(id.into(), c.clone());
         Ok(c)
@@ -186,11 +203,21 @@ impl Repo {
         }
         Ok(moves)
     }
-    fn merge_base(&self, left: &str, right: &str) -> Result<Result<MergeBase, BaseIssue>> {
+    fn merge_base(
+        &self,
+        left: &str,
+        right: &str,
+        full: bool,
+    ) -> Result<Result<MergeBase, BaseIssue>> {
         #[cfg(feature = "hub-trials")]
         let _phase = self.prepare.phase("base");
         let events = self.relations()?;
         let producers = Producers::new(&events)?;
+        // Always read and validate the current relations, including unrelated
+        // events. Insertions need not advance the destructive-change epoch.
+        if !full && let Some(result) = self.ancestry.borrow().ordinary_base(left, right, &events)? {
+            return Ok(result);
+        }
         let a = self.ancestors(left, Some(&producers))?;
         let b = self.ancestors(right, Some(&producers))?;
         // Missing objects have already stopped the walk with a typed error.
@@ -202,22 +229,37 @@ impl Repo {
                 BaseIssue::Disjoint
             }));
         };
-        // Two independent replacements of the same old version can have
-        // identical physical parents. Use only events on these two histories.
-        let mut amended = [false; 2];
-        for (_, event) in events {
-            if matches!(event.edit, Edit::Amend { .. }) && event.expected.head == base {
-                amended[0] |= a.contains_key(&event.result.head);
-                amended[1] |= b.contains_key(&event.result.head);
-            }
-        }
+        let parallel_amend = parallel_amend(&events, &base, |id| {
+            [a.contains_key(id), b.contains_key(id)]
+        });
         Ok(Ok(MergeBase {
             base,
             left_moves: self.moves_since(&a, &b)?,
             right_moves: self.moves_since(&b, &a)?,
-            parallel_amend: amended == [true; 2],
+            parallel_amend,
         }))
     }
+}
+
+fn parallel_amend(
+    events: &[(Id, crate::Rewrite)],
+    base: &str,
+    contains: impl Fn(&str) -> [bool; 2],
+) -> bool {
+    // Two independent replacements of the same old version can have
+    // identical physical parents. Use only events on these two histories.
+    let mut amended = [false; 2];
+    for (_, event) in events {
+        if matches!(event.edit, Edit::Amend { .. }) && event.expected.head == base {
+            let [left, right] = contains(&event.result.head);
+            amended[0] |= left;
+            amended[1] |= right;
+        }
+    }
+    amended == [true; 2]
+}
+
+impl Repo {
     /// Prepare an integration without moving either ref. Inputs are immutable IDs.
     pub fn propose(&self, target: &str, source: &str) -> Result<Id> {
         self.proposal(target, source, false)
@@ -262,22 +304,22 @@ impl Repo {
                 if !cache.entries.is_empty() && cache.epoch != epoch {
                     self.prepare.count(|c| c.epoch_clears += 1);
                 }
-                cache.entries.clear();
+                cache.clear();
                 cache.epoch = epoch;
             }
         }
         // Logical ancestry is not permission to discard a physical parent.
         // Only a real fast-forward needs no comparison of the two histories.
-        let result = if self.ancestors(source, None)?.contains_key(left_tip) {
+        let result = if self.physical_contains(source, left_tip, full)? {
             #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.fast_forward += 1);
             Combination::Ready(left_tip.into(), source.into())
-        } else if self.ancestors(left_tip, None)?.contains_key(source) {
+        } else if self.physical_contains(left_tip, source, full)? {
             #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.already_included += 1);
             Combination::Ready(source.into(), left_tip.into())
         } else {
-            let common = match self.merge_base(left_tip, source)? {
+            let common = match self.merge_base(left_tip, source, full)? {
                 Ok(common) => common,
                 Err(issue) => {
                     #[cfg(feature = "hub-trials")]

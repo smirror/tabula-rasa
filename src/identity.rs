@@ -12,6 +12,8 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod decision;
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct IdentityStep {
     pub version: FileCursor,

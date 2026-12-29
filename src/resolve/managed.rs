@@ -100,14 +100,14 @@ impl Repo {
                 let Some(file) = file else { return Ok(None) };
                 self.get(BLOB, &file.data)
                     .map_err(|e| crate::gap::Missing::locate(e, Some(head), path))?;
-                let identity = self.file_identity(head, path).map_err(|e| {
+                let identity = self.decision_file_id(head, path).map_err(|e| {
                     if answering {
                         e
                     } else {
                         self.comparison_failure(e, Some(head))
                     }
                 })?;
-                Ok(Some(identity.file_id))
+                Ok(Some(identity))
             };
             let identities = Identities {
                 base: identity(&plan.base, &entry.base)?,
