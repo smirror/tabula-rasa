@@ -123,3 +123,66 @@ fn only_current_service_success_can_publish_and_same_request_is_atomic() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn invalidated_same_attempt_cannot_register_or_adopt_until_next_attempt() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hub");
+    let r = Repo::init(&path)?;
+    let head = input(&r)?;
+    let settings = policy();
+    r.set_policy(&settings)?;
+    let rpc = |leaf, body| call(&path, leaf, body);
+    rpc('a', json!({"op":"submit","head":head,"request":"job"}))?;
+    let prepare = json!({"op":"prepare","limit":1});
+    let cid = rpc('c', prepare.clone())?["candidate"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let saved = r.verify_rule(&cid, &settings.rule, None)?.proof;
+    let raw: Vec<u8> = r.db.query_row(
+        "SELECT data FROM objects WHERE id=? AND kind='candidate'",
+        [&cid],
+        |row| row.get(0),
+    )?;
+    r.db.execute(
+        "DELETE FROM objects WHERE id=? AND kind='candidate'",
+        [&cid],
+    )?;
+    assert!(rpc('c', json!({"op":"check","candidate":cid})).is_err());
+    r.db.execute(
+        "INSERT INTO objects VALUES(?,'candidate',?)",
+        params![cid, raw],
+    )?;
+    assert!(r.require_intact_attempt(&cid, 1).is_err());
+    assert!(r.adopt(&saved, "local").is_err());
+    let operator = Session::open(&r, &"c".repeat(64))?;
+    let rows = r.db.execute(
+        "INSERT INTO hub_attempts VALUES(?,?,?,?,0) ON CONFLICT(candidate) DO UPDATE SET
+         proof=excluded.proof, attempt=excluded.attempt, generation=excluded.generation, incomplete=0
+         WHERE hub_attempts.incomplete=0
+            OR (hub_attempts.attempt IS NOT NULL AND hub_attempts.attempt<excluded.attempt)",
+        params![cid, saved, 1_i64, r.tip("main")?.generation],
+    )?;
+    assert_eq!(rows, 0);
+    // Also verify local save fences if an in-flight attempt N is marked incomplete
+    // without mutating objects (integrity_epoch unchanged).
+    r.db.execute(
+        "UPDATE hub_attempts SET attempt=3, incomplete=1 WHERE candidate=?",
+        [&cid],
+    )?;
+    assert!(r.verify_rule(&cid, &settings.rule, None).is_err());
+    assert!(
+        r.verify(&cid, &["check".into()], &["/usr/bin/true".into()])
+            .is_err()
+    );
+    let fresh = r.verify_managed(&operator, &cid, Some(&saved))?;
+    assert!(!fresh.reused);
+    assert_ne!(fresh.proof, saved);
+    let tip = rpc(
+        'd',
+        json!({"op":"publish","proof":fresh.proof,"request":"publish"}),
+    )?;
+    assert_eq!(tip["head"], head);
+    Ok(())
+}

@@ -241,7 +241,7 @@ def main():
             data = {
                 k: v["paired_working_over_base"]["median"]
                 for k, v in json.loads(raw)["summary"]["16"].items()
-                if k == "records_s" or ".elapsed_us.p" in k and not "per" in k
+                if k == "records_s" or ".elapsed_us.p" in k and "per" not in k
             }
             with (out / "record16.json").open("x") as f:
                 json.dump(

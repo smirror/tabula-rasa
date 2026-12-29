@@ -390,15 +390,21 @@ impl Repo {
         let check = self
             .verify_rule(candidate, &s.policy.rule, reusable)
             .map_err(|e| crate::gap::Need::for_operation(e, "check", &c.head))?;
+        #[cfg(feature = "hub-trials")]
+        trials::gate("before-register-proof");
         let tx = self.write()?;
         let attempt = self.verification(&check.proof)?.attempt;
         self.check_attempt(candidate, attempt)?;
+        self.require_intact_attempt(candidate, attempt)?;
         tx.execute_batch(HUB_ATTEMPTS)?;
-        tx.execute(
+        let rows = tx.execute(
             "INSERT INTO hub_attempts VALUES(?,?,?,?,0) ON CONFLICT(candidate) DO UPDATE SET
-             proof=excluded.proof, attempt=excluded.attempt, generation=excluded.generation, incomplete=0",
+             proof=excluded.proof, attempt=excluded.attempt, generation=excluded.generation, incomplete=0
+             WHERE hub_attempts.incomplete=0
+                OR (hub_attempts.attempt IS NOT NULL AND hub_attempts.attempt<excluded.attempt)",
             params![candidate, check.proof, attempt, c.expected.generation],
         )?;
+        ensure!(rows == 1, "incomplete verification; check again");
         self.db.execute(
             "INSERT INTO hub_proofs VALUES(?,?,?)",
             params![check.proof, s.revision, s.principal],

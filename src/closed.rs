@@ -216,6 +216,7 @@ impl Repo {
         let save = |tx: rusqlite::Transaction<'_>, reused| -> Result<Checked> {
             self.check_epoch(epoch)?;
             self.check_attempt(id, attempt)?;
+            self.require_intact_attempt(id, attempt)?;
             let proof = self.put_json(VERIFIED, &check)?;
             tx.commit()?;
             Ok(Checked { proof, reused })

@@ -419,6 +419,7 @@ impl Repo {
         }
         let tx = self.write()?;
         self.check_attempt(id, attempt)?;
+        self.require_intact_attempt(id, attempt)?;
         let proof = self.put_json(
             VERIFIED,
             &Verification {

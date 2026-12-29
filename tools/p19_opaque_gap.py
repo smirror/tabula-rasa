@@ -4,6 +4,7 @@ import argparse
 import json
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -35,11 +36,18 @@ READ_CASES = (
     "wrong-proof-corrupt",
 )
 
+RACE_CASES = (
+    "register-race-missing",
+    "register-race-corrupt",
+)
+
 
 def exercise(lab, case, before, intermediate):
     publishing = case.startswith("publish")
     corrupt = case.endswith("-corrupt")
-    must_retire = publishing or case.startswith(("check", "retry"))
+    must_retire = (
+        publishing or case.startswith(("check", "retry")) or case in RACE_CASES
+    )
     lab.policy["members"]["c"]["grants"] = ["adopt" if publishing else "verify"]
     if "reader" in case or case.startswith("retry"):
         lab.policy["members"]["c"]["grants"].append("read")
@@ -59,12 +67,14 @@ def exercise(lab, case, before, intermediate):
     assert joined != first
     lab.stop()
     missing = proof if case == "publish-proof" else first
-    if corrupt:
-        damage(lab, first, True)
-    elif case != "intact":
-        partial_copy(lab, {missing})
+    if case not in ("intact", *RACE_CASES):
+        if corrupt:
+            damage(lab, first, True)
+        else:
+            partial_copy(lab, {missing})
     marker = None
-    lab.start()
+    gate = "before-register-proof" if case in RACE_CASES else None
+    lab.start(gate=gate)
     if case == "check-race":
         with interrupt(lab, "observed-gap", "c", "check", first):
             if intermediate:
@@ -82,6 +92,95 @@ def exercise(lab, case, before, intermediate):
         assert lab.gap is None
         assert h("op", "select", "hub/a/job")["candidate"] == first
         lab.restart()
+    elif case in RACE_CASES:
+        raced_proof = None
+        with ThreadPoolExecutor(1) as pool:
+            blocked = pool.submit(h, "op", "check", first, fail=not before)
+            try:
+                lab.gated(gate)
+                assert not blocked.done()
+                with closing(sqlite3.connect(lab.root / "hub/repo")) as db:
+                    saved = db.execute(
+                        "SELECT data FROM objects WHERE id=? AND kind='candidate'",
+                        (first,),
+                    ).fetchone()[0]
+                    assert (
+                        db.execute(
+                            "SELECT attempt FROM check_attempts WHERE candidate=?",
+                            (first,),
+                        ).fetchone()[0]
+                        == 2
+                    )
+                    if gate == "before-register-proof":
+                        rows = db.execute(
+                            "SELECT id,data FROM objects WHERE kind='verified'"
+                        ).fetchall()
+                        matches = [
+                            oid
+                            for oid, raw in rows
+                            if json.loads(raw).get("candidate") == first
+                            and json.loads(raw).get("attempt") == 2
+                        ]
+                        assert len(matches) == 1
+                        raced_proof = matches[0]
+                    if corrupt:
+                        db.execute(
+                            "UPDATE objects SET data=x'00' WHERE id=? AND kind='candidate'",
+                            (first,),
+                        )
+                    else:
+                        db.execute(
+                            "DELETE FROM objects WHERE id=? AND kind='candidate'",
+                            (first,),
+                        )
+                    db.commit()
+                h("c", "check", first, fail=True)
+                assert lab.gap is None
+                with closing(
+                    sqlite3.connect(f"file:{lab.root}/hub/repo?mode=ro", uri=True)
+                ) as db:
+                    assert db.execute(
+                        "SELECT attempt,incomplete FROM hub_attempts WHERE candidate=?",
+                        (first,),
+                    ).fetchone() == (2, 1)
+                if corrupt:
+                    with closing(sqlite3.connect(lab.root / "hub/repo")) as db:
+                        db.execute(
+                            "UPDATE objects SET data=? WHERE id=? AND kind='candidate'",
+                            (saved, first),
+                        )
+                        db.commit()
+                else:
+                    assert h("op", "select", "hub/a/job")["candidate"] == first
+            finally:
+                lab.release()
+            res = blocked.result(timeout=10)
+        if before:
+            raced_proof = res["proof"]
+        else:
+            assert res is None and lab.gap is None
+        with closing(
+            sqlite3.connect(f"file:{lab.root}/hub/repo?mode=ro", uri=True)
+        ) as db:
+            marker = db.execute(
+                "SELECT attempt,incomplete FROM hub_attempts WHERE candidate=?",
+                (first,),
+            ).fetchone()
+            registered = (
+                db.execute(
+                    "SELECT count(*) FROM hub_proofs WHERE id=?", (raced_proof,)
+                ).fetchone()[0]
+                if raced_proof
+                else 0
+            )
+        assert marker == (2, int(not before)), (case, marker)
+        assert registered == int(before)
+        lab.restart()
+        if not before:
+            h("op", "publish", proof, "stale1", fail=True)
+            assert lab.gap is None and h("op", "tip") == seed
+        if raced_proof:
+            proof = raced_proof
     elif case == "intact":
         # No read is needed for a complete authorized verification.
         current = h("c", "check", first)["proof"]
@@ -171,6 +270,14 @@ def exercise(lab, case, before, intermediate):
     assert h("b", "status", "job") == receipts["b"]
     assert lab.rpc("op2", "pull", adopted["head"], "restore")["complete"]
     lab.stop()
+    if case in RACE_CASES and not before:
+        with closing(
+            sqlite3.connect(f"file:{lab.root}/hub/repo?mode=ro", uri=True)
+        ) as db:
+            assert db.execute(
+                "SELECT attempt,incomplete FROM hub_attempts WHERE candidate=?",
+                (first,),
+            ).fetchone() == (3, 0)
     for i, (version, body) in enumerate([(base, b"old"), (adopted["head"], b"a")]):
         lab.cli("op2", "audit", version)
         lab.cli("op2", "restore-all", version, f"v{i}")
@@ -201,14 +308,22 @@ def main():
     )
     p.add_argument(
         "--case",
-        choices=(*CASES, *READ_CASES, "check-local", "check-race"),
+        choices=(*CASES, *READ_CASES, *RACE_CASES, "check-local", "check-race"),
         action="append",
     )
     p.add_argument("--candidate-reads", action="store_true")
+    p.add_argument("--same-attempt-races", action="store_true")
     args = p.parse_args()
     assert __debug__
+    default = (
+        RACE_CASES
+        if args.same_attempt_races
+        else READ_CASES
+        if args.candidate_reads
+        else CASES
+    )
     rows = []
-    for case in args.case or (READ_CASES if args.candidate_reads else CASES):
+    for case in args.case or default:
         guard()
         start = time.monotonic()
         with Probe.open(args.binary) as lab:
