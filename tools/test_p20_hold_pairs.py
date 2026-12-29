@@ -42,7 +42,9 @@ def measurement():
         if op not in ("tip", "prepare"):
             if op not in ("fetch", "push"):
                 op = "hub " + op
-            data["calls"].append(dict(op=op, sent=1, received=2, elapsed_us=10, exit=0))
+            data["calls"].append(
+                {"op": op, "sent": 1, "received": 2, "elapsed_us": 10, "exit": 0}
+            )
     pending = [r for r in data["rows"] if "adopted" not in r]
     for c, r in zip(data["calls"][-7:], pending):
         c["who"] = r["who"]
@@ -66,12 +68,13 @@ def shift(row, delta):
 
 def endpoints(early, late):
     blocks = {
-        k: dict(prepare_wall_ns=v, first_commit_us=v)
+        k: {"prepare_wall_ns": v, "first_commit_us": v}
         for k, v in [("1-32", early), ("417-448", late)]
     }
-    return dict(
-        medians_excluding_initial=dict(blocks=blocks), independent=dict(p95_all_us=1)
-    )
+    return {
+        "medians_excluding_initial": {"blocks": blocks},
+        "independent": {"p95_all_us": 1},
+    }
 
 
 class HoldPairsTests(unittest.TestCase):
