@@ -517,7 +517,7 @@ def drive(
     # Audit annotates rows and strips object IDs. Keep the live receipts only
     # for the opt-in continuation; never turn a censored row into a success.
     rows = [r.copy() for r in entries] if continue_pending else entries
-    audit_restore(lab, rows, expected, tip)
+    pending_controls = audit_restore(lab, rows, expected, tip)
     marks.append(load(lab, start))
     data = {
         "width": width,
@@ -533,6 +533,7 @@ def drive(
         "peer_peak": sizes,
         "growth": diff(after, original),
         "full_restore": True,
+        "pending_controls": pending_controls,
     }
     if diagnostic_pending is not None:
         if meters:
@@ -631,6 +632,25 @@ def audit_restore(lab, entries, expected, tip):
                 )
     lab.start()
     assert lab.hub("op", "tip") == tip
+    # After closing the measurement, read both choices as the original
+    # submitter. Do not fold this extra work into the 449 prepare calls or
+    # count these censored requests as resolved. Retain no bodies in logs.
+    pending_controls = []
+    for r in entries:
+        if "adopted" in r:
+            continue
+        notice = lab.hub(r["who"], "inspect", r["job"])
+        assert notice["state"] == "conflict" and notice["main"] == tip
+        assert notice["status"]["submission"]["request"] == r["key"]
+        assert notice["status"]["submission"]["source"] == r["source"]
+        c = notice["conflict"]
+        assert list(c["paths"]) == ["shared"] and c["right"] == r["source"]
+        sides = c["paths"]["shared"]
+        assert bytes(sides["base"]["data"]) == b"base"
+        assert bytes(sides["left"]["data"]) == expected["shared"]
+        assert bytes(sides["right"]["data"]) == r["body"].encode()
+        assert expected["shared"] != r["body"].encode()
+        pending_controls.append(r["key"])
     assert lab.rpc("op2", "pull", tip["head"], "full")["complete"]
     lab.stop()
     lab.cli("op2", "audit", tip["head"])
@@ -645,6 +665,7 @@ def audit_restore(lab, entries, expected, tip):
                 "SELECT 1 FROM objects WHERE id=? AND kind='commit'", [r.pop("source")]
             ).fetchone()
             assert bool(exists) == ("adopted" in r)
+    return pending_controls
 
 
 def main():

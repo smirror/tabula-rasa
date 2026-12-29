@@ -53,6 +53,11 @@ def check_measurement(data):
     )
     pending = sorted(r["who"] for r in data["rows"] if "adopted" not in r)
     require(
+        sorted(data["pending_controls"])
+        == sorted(r["key"] for r in data["rows"] if "adopted" not in r),
+        "pending alternatives",
+    )
+    require(
         all(c["op"] == "hub status" for c in rpc[-7:])
         and sorted(c["who"] for c in rpc[-7:]) == pending,
         "pending status",
@@ -181,7 +186,7 @@ def aggregate(paths):
         "performance_pass": all(g["pass"] for g in gates.values()),
         "external_evidence_required": [
             "binary provenance, same host/clock, fresh stores, complete attempt log",
-            "original receipts and both alternatives, separate continuation and restore",
+            "separate continuation and second detached restore",
             "no shortcuts or deferred work; full recomputation equivalence",
         ],
     }

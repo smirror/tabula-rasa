@@ -46,6 +46,7 @@ def measurement():
                 {"op": op, "sent": 1, "received": 2, "elapsed_us": 10, "exit": 0}
             )
     pending = [r for r in data["rows"] if "adopted" not in r]
+    data["pending_controls"] = [r["key"] for r in pending]
     for c, r in zip(data["calls"][-7:], pending):
         c["who"] = r["who"]
     return data
@@ -145,6 +146,7 @@ class HoldPairsTests(unittest.TestCase):
             (data["calls"][-1], "who", "a"),
             (data["marks"][1], "load", [14]),
             (data, "full_restore", False),
+            (data, "pending_controls", data["pending_controls"][:-1]),
             (data["summary"]["all"], "pending", 0),
         ]:
             original = obj.copy()
