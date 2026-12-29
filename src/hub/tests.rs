@@ -125,6 +125,47 @@ fn only_current_service_success_can_publish_and_same_request_is_atomic() -> Resu
 }
 
 #[test]
+fn managed_start_scopes_only_an_unbound_legacy_gap() -> Result<()> {
+    for (marker, expected) in [(None, 1), (Some(0), 0), (Some(1), 1)] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hub");
+        let r = Repo::init(&path)?;
+        let head = input(&r)?;
+        let settings = policy();
+        r.set_policy(&settings)?;
+        call(
+            &path,
+            'a',
+            json!({"op":"submit","head":head,"request":"job"}),
+        )?;
+        let batch = call(&path, 'c', json!({"op":"prepare","limit":1}))?;
+        let id = batch["candidate"].as_str().unwrap();
+        let old = r.verify_rule(id, &settings.rule, None)?.proof;
+        r.db.execute(
+            "UPDATE hub_attempts SET incomplete=1, attempt=? WHERE candidate=?",
+            params![marker, id],
+        )?;
+        if marker.is_none() {
+            assert!(r.adopt(&old, "local").is_err());
+        }
+        // Observe the committed boundary from a second connection, before
+        // evaluation or proof registration can replace the marker.
+        let managed = Repo::open(&path)?;
+        let _session = Session::open(&managed, &"c".repeat(64))?;
+        assert_eq!(managed.start_check(id)?, 2);
+        let retired: i64 = r.db.query_row(
+            "SELECT attempt FROM hub_attempts WHERE candidate=? AND incomplete=1 AND proof IS NULL",
+            [id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(retired, expected);
+        assert!(r.adopt(&old, "local").is_err());
+        r.require_intact_attempt(id, 2)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn invalidated_same_attempt_cannot_register_or_adopt_until_next_attempt() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("hub");

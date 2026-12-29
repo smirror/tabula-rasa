@@ -306,9 +306,9 @@ impl Repo {
             [id],|r|r.get(0),
         )?;
         // A legacy gap before the first managed check had no attempt number.
-        // Starting a new local attempt atomically fences every preceding one;
-        // do not extend that unknown marker to a future successful check.
-        if self.hub_guard.get().is_none() && tx.table_exists(None, "hub_attempts")? {
+        // Both local and managed starts fence every preceding attempt here.
+        // Bound only that unknown gap; never clear a numbered invalidation.
+        if tx.table_exists(None, "hub_attempts")? {
             tx.execute(
                 "UPDATE hub_attempts SET attempt=?-1 WHERE candidate=? AND incomplete=1
                  AND proof IS NULL AND attempt IS NULL",
