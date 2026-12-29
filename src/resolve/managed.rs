@@ -330,6 +330,8 @@ impl Repo {
 
     fn group_answer(&self, key: &str, group: &Group) -> Result<Option<Patch>> {
         let Some(id) = self.decision_id(key)? else {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.group_misses += 1);
             return Ok(None);
         };
         let bytes = self
@@ -346,6 +348,8 @@ impl Repo {
                     .map_err(|e| crate::gap::Missing::decision(e, Some(path)))?;
             }
         }
+        #[cfg(feature = "hub-trials")]
+        self.prepare.count(|c| c.group_hits += 1);
         Ok(Some(patch))
     }
 
@@ -363,6 +367,8 @@ impl Repo {
             for (key, group) in &groups {
                 match self.group_answer(key, group) {
                     Err(e) if e.is::<crate::gap::Missing>() => {
+                        #[cfg(feature = "hub-trials")]
+                        self.prepare.count(|c| c.missing_object += 1);
                         // An independent advance may have invalidated the
                         // original ticket without changing this group's key.
                         // Persist only a fresh ticket, never a partial answer.
@@ -373,6 +379,9 @@ impl Repo {
                     found => answered.extend(found?.into_iter().flatten()),
                 }
             }
+        } else {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.reuse_denied += 1);
         }
         if ticket.plan.paths.keys().eq(answered.keys()) {
             // Only explicitly answered paths belong to the owner. The rest

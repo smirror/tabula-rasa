@@ -44,6 +44,8 @@ impl Repo {
         Ok(serde_json::from_str(&data)?)
     }
     pub(crate) fn may_reuse_answer(&self, request: &str) -> Result<bool> {
+        #[cfg(feature = "hub-trials")]
+        let _phase = self.prepare.phase("authorization");
         let (owner, _) = parts(request)?;
         let policy = self.active_policy()?;
         Ok(policy.members.get(owner).is_some_and(|m| {
@@ -54,6 +56,8 @@ impl Repo {
         }))
     }
     pub(crate) fn decision_context(&self, ticket: &Ticket) -> Result<Id> {
+        #[cfg(feature = "hub-trials")]
+        let auth = self.prepare.phase("authorization");
         let policy = self.active_policy()?;
         let owner = self.managed_owner(&ticket.item)?;
         let mut deps = Vec::new();
@@ -64,6 +68,8 @@ impl Repo {
             self.managed_owner(&dep.submission)?;
             deps.push(dep);
         }
+        #[cfg(feature = "hub-trials")]
+        drop(auth);
         let inputs = self.decision_inputs(&ticket.left, &policy.rule)?;
         Ok(digest(
             "decision-context",

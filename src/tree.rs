@@ -262,8 +262,12 @@ impl Repo {
             let same = ids[0] == ids[1] && ids[1] == ids[2];
             if same && let Some(id) = &ids[0] {
                 if self.certified(epoch, id, "index", &prefix)? {
+                    #[cfg(feature = "hub-trials")]
+                    self.prepare.count(|c| c.index_hits += 1);
                     continue;
                 }
+                #[cfg(feature = "hub-trials")]
+                self.prepare.count(|c| c.index_misses += 1);
                 // A matching ID alone is not proof that a sparse replica has
                 // the subtree. Cache only after the entire walk succeeds.
                 checked.insert((id.clone(), prefix.clone()));

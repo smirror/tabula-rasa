@@ -97,10 +97,14 @@ impl Repo {
     fn history_commit(&self, id: &str) -> Result<std::sync::Arc<Commit>> {
         let mut cache = self.ancestry.borrow_mut();
         if let Some(c) = cache.entries.get(id) {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.ancestry_hits += 1);
             return Ok(c.clone());
         }
         let c = std::sync::Arc::new(self.commit(id)?);
         if cache.entries.len() >= 4096 {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.capacity_clears += 1);
             cache.entries.clear();
         }
         cache.entries.insert(id.into(), c.clone());
@@ -114,6 +118,12 @@ impl Repo {
         head: &str,
         producers: Option<&Producers<'_>>,
     ) -> Result<HashMap<Id, Vec<Id>>> {
+        #[cfg(feature = "hub-trials")]
+        let _phase = self.prepare.phase(if producers.is_some() {
+            "logical"
+        } else {
+            "physical"
+        });
         // Keep the side of the original walk for physical parents, logical
         // rewrite inputs and missing producer evidence alike.
         self.walk_ancestors(head, producers)
@@ -148,6 +158,8 @@ impl Repo {
             stack.extend(parents.iter().cloned());
             seen.insert(id, parents);
         }
+        #[cfg(feature = "hub-trials")]
+        self.prepare.count(|c| c.visited += seen.len());
         Ok(seen)
     }
     // Only commits exclusive to this side contribute edges. A merge carries
@@ -175,6 +187,8 @@ impl Repo {
         Ok(moves)
     }
     fn merge_base(&self, left: &str, right: &str) -> Result<Result<MergeBase, BaseIssue>> {
+        #[cfg(feature = "hub-trials")]
+        let _phase = self.prepare.phase("base");
         let events = self.relations()?;
         let producers = Producers::new(&events)?;
         let a = self.ancestors(left, Some(&producers))?;
@@ -238,10 +252,16 @@ impl Repo {
         source: &str,
         full: bool,
     ) -> Result<Combination> {
+        #[cfg(feature = "hub-trials")]
+        let _phase = self.prepare.phase("combine");
         let epoch = self.epoch()?;
         {
             let mut cache = self.ancestry.borrow_mut();
             if full || cache.epoch != epoch {
+                #[cfg(feature = "hub-trials")]
+                if !cache.entries.is_empty() && cache.epoch != epoch {
+                    self.prepare.count(|c| c.epoch_clears += 1);
+                }
                 cache.entries.clear();
                 cache.epoch = epoch;
             }
@@ -249,17 +269,25 @@ impl Repo {
         // Logical ancestry is not permission to discard a physical parent.
         // Only a real fast-forward needs no comparison of the two histories.
         let result = if self.ancestors(source, None)?.contains_key(left_tip) {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.fast_forward += 1);
             Combination::Ready(left_tip.into(), source.into())
         } else if self.ancestors(left_tip, None)?.contains_key(source) {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.already_included += 1);
             Combination::Ready(source.into(), left_tip.into())
         } else {
             let common = match self.merge_base(left_tip, source)? {
                 Ok(common) => common,
                 Err(issue) => {
+                    #[cfg(feature = "hub-trials")]
+                    self.prepare.count(|c| c.no_base += 1);
                     self.check_epoch(epoch)?;
                     return Ok(Combination::NoBase(issue));
                 }
             };
+            #[cfg(feature = "hub-trials")]
+            let comparison = self.prepare.phase("comparison");
             let indexes = if full {
                 [
                     self.index(&common.base)?,
@@ -270,6 +298,8 @@ impl Repo {
                 self.comparison_indexes([&common.base, left_tip, source], epoch)?
             };
             let (mut plan, automatic) = self.compare(common, indexes, [left_tip, source])?;
+            #[cfg(feature = "hub-trials")]
+            drop(comparison);
             if plan.paths.is_empty() {
                 let tx = self.write()?;
                 self.check_epoch(epoch)?;

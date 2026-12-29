@@ -177,6 +177,8 @@ impl Repo {
         limit: usize,
     ) -> Result<Batch> {
         ensure!((1..=256).contains(&limit), "batch size must be 1..256");
+        #[cfg(feature = "hub-trials")]
+        let tickets = self.prepare.phase("tickets");
         let expected = self.tip("main")?;
         let mut q = self.db.prepare(
             "SELECT s.payload, h.owner FROM submissions s JOIN hub_owners h ON h.request=s.request AND h.payload=s.payload
@@ -185,12 +187,22 @@ impl Repo {
         let mut rows = q.query([])?;
         let mut todo = Vec::new();
         while let Some(row) = rows.next()? {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.rows += 1);
+            #[cfg(feature = "hub-trials")]
+            let auth = self.prepare.phase("authorization");
             if session.allows(&row.get::<_, String>(1)?, "submit") {
+                #[cfg(feature = "hub-trials")]
+                drop(auth);
+                #[cfg(feature = "hub-trials")]
+                self.prepare.count(|c| c.authorized += 1);
                 todo.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
             }
         }
         drop(rows);
         drop(q);
+        #[cfg(feature = "hub-trials")]
+        drop(tickets);
         self.pick_batch("main", limit, expected, todo, None)
     }
 
@@ -225,6 +237,10 @@ impl Repo {
             let count = chosen.len();
             let mut later = vec![];
             for item in todo {
+                #[cfg(feature = "hub-trials")]
+                let deps = self.prepare.phase("dependencies");
+                #[cfg(feature = "hub-trials")]
+                self.prepare.count(|c| c.dependencies += item.after.len());
                 let mut missing = vec![];
                 for key in &item.after {
                     if !report.included.contains(key)
@@ -236,15 +252,21 @@ impl Repo {
                     }
                 }
                 if !missing.is_empty() {
+                    #[cfg(feature = "hub-trials")]
+                    self.prepare.count(|c| c.waiting += 1);
                     report.waiting.insert(item.request.clone(), missing);
                     later.push(item);
                     continue;
                 }
                 report.waiting.remove(&item.request);
                 if chosen.len() == limit {
+                    #[cfg(feature = "hub-trials")]
+                    self.prepare.count(|c| c.deferred += 1);
                     report.deferred.push(item.request);
                     continue;
                 }
+                #[cfg(feature = "hub-trials")]
+                drop(deps);
                 report.rows_compared += 1;
                 let locate = |e| self.comparison_failure(e, None);
                 let mut answered = Vec::new();
@@ -258,6 +280,8 @@ impl Repo {
                         continue;
                     }
                     Combination::Blocked(plan, automatic) => {
+                        #[cfg(feature = "hub-trials")]
+                        let _phase = self.prepare.phase("conflict");
                         let b = plan.base.clone();
                         let reason = plan.reason(&head, &item.source);
                         match self
@@ -275,11 +299,15 @@ impl Repo {
                             .map_err(locate)?
                         {
                             Review::Reused(next, paths) => {
+                                #[cfg(feature = "hub-trials")]
+                                self.prepare.count(|c| c.reused += 1);
                                 answered = paths;
                                 report.reused.push(item.request.clone());
                                 (b, next)
                             }
                             Review::Pending(conflict) => {
+                                #[cfg(feature = "hub-trials")]
+                                self.prepare.count(|c| c.pending += 1);
                                 if chosen.is_empty()
                                     && item.after.is_empty()
                                     && let Some(cache) = &mut skips
@@ -314,6 +342,10 @@ impl Repo {
             report.rows_suppressed = cache.save(self, target)?;
         }
         if let Some(last) = chosen.last() {
+            #[cfg(feature = "hub-trials")]
+            let _phase = self.prepare.phase("save");
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.included += chosen.len());
             // The candidate address binds every receipt and the final snapshot.
             report.candidate = Some(self.save_candidate(&Candidate {
                 target: target.into(),

@@ -64,8 +64,12 @@ impl Walk {
                 None
             };
             let raw = if let Some(raw) = cached {
+                #[cfg(feature = "hub-trials")]
+                r.prepare.count(|c| c.intent_hits += 1);
                 raw
             } else {
+                #[cfg(feature = "hub-trials")]
+                r.prepare.count(|c| c.intent_misses += 1);
                 if self.local.is_none() {
                     let mut intents = BTreeMap::new();
                     for (_, event) in r.relations()? {
@@ -236,6 +240,11 @@ impl Walk {
             todo.extend(parents.iter().cloned());
             graph.insert(id, parents);
         }
+        #[cfg(feature = "hub-trials")]
+        r.prepare.count(|c| {
+            c.graph_walks += 1;
+            c.graph_visited += graph.len();
+        });
         Ok(graph)
     }
 
@@ -347,8 +356,12 @@ impl Walk {
 impl Repo {
     /// Derive the stable identity using local metadata only.
     pub fn file_identity(&self, head: &str, path: &str) -> Result<FileIdentity> {
+        #[cfg(feature = "hub-trials")]
+        let _phase = self.prepare.phase("identity");
         let tx = self.db.unchecked_transaction()?;
         let result = Walk::default().trace(self, head, path)?;
+        #[cfg(feature = "hub-trials")]
+        self.prepare.count(|c| c.visited += result.lineage.len());
         tx.commit()?;
         Ok(result)
     }

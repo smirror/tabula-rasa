@@ -147,6 +147,8 @@ impl Repo {
         c: &Candidate,
         answered: &[String],
     ) -> Result<()> {
+        #[cfg(feature = "hub-trials")]
+        let _phase = self.prepare.phase("authorization");
         ensure!(
             c.target == "main" && !c.submissions.is_empty(),
             "not a managed batch"
@@ -169,6 +171,8 @@ impl Repo {
     }
     fn register_batch(&self, s: &Session, batch: &Batch) -> Result<()> {
         if let Some(id) = &batch.candidate {
+            #[cfg(feature = "hub-trials")]
+            let _phase = self.prepare.phase("register");
             let tx = self.write()?;
             let candidate = self.candidate(id)?;
             self.authorize_inputs(s, &candidate, &batch.reused)?;
@@ -589,8 +593,12 @@ impl Repo {
                 Ok(json!(b))
             }
             Call::Prepare { limit } => {
+                #[cfg(feature = "hub-trials")]
+                let grants = self.prepare.phase("authorization");
                 s.require("verify")?;
                 s.require("read")?;
+                #[cfg(feature = "hub-trials")]
+                drop(grants);
                 let mut batch = self.managed_batch(s, limit)?;
                 self.register_batch(s, &batch)?;
                 batch.details.clear();

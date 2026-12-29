@@ -1,4 +1,18 @@
-"""Isolated mTLS publication waves with real clients, fixed answers and explicit censoring."""
+"""Isolated mTLS publication waves with real clients, fixed answers and explicit censoring.
+
+Separate W16 runs (OUT BINARY --cycles 448 plus one of):
+  --continue-pending       audit the censored run, then resolve and audit again
+  --diagnostic-pending 7   original pressure; compare with --diagnostic-pending 0
+  --diagnostic-pending 7 --no-restarts --repeat-prepare 1
+
+Zero omits seven competing submissions at startup, not seven publications:
+the same nine edits by role are adopted, followed by identical four-edit waves.
+History length matches, not receipt count, object IDs or physical layout. There
+is no remote delete-pending operation. Repeats are real managed prepares (can
+write candidate metadata), not read-only or cold-cache simulations. Restart
+control covers the measured waves only; restore always reopens the service.
+Continuation is in the same disposable trial, not a resume from a JSON file.
+"""
 
 import argparse
 import hashlib
@@ -114,6 +128,33 @@ def add_members(lab, width):
     return users
 
 
+class DetailLab(Lab):
+    """Keep P16 process cleanup but accept the opt-in extended server meter."""
+
+    def stop(self):
+        if self.server is None:
+            return
+        # P16's reader requires exactly the original five keys. Disable just
+        # that reader after launch; the child already has its own environment.
+        stats = self.env.pop("TABULA_TRIAL_STATS")
+        try:
+            super().stop()
+        finally:
+            self.env["TABULA_TRIAL_STATS"] = stats
+        with (self.root / "measurements").open("rb") as stream:
+            for line in stream:
+                if line.startswith(b"{") and line.rstrip().endswith(b"}"):
+                    row = json.loads(line)
+                    assert row.keys() - {"prepare_detail"} == {
+                        "op",
+                        "wall_ns",
+                        "cpu_ns",
+                        "stats",
+                        "vfs",
+                    }
+                    self.server_stats.append(row)
+
+
 class SubmitClient(Lab):
     """Only launch the existing CLI. Never create stores or inherit a server."""
 
@@ -164,7 +205,7 @@ def check_overlap(inputs):
     return overlap, skew
 
 
-def wave(lab, peers, base, number, hot, expected, launchers=None):
+def wave(lab, peers, base, number, hot, expected, launchers=None, *, repeats=0):
     name = f"job-{number}"
 
     def stage(who):
@@ -241,6 +282,10 @@ def wave(lab, peers, base, number, hot, expected, launchers=None):
     overlap, skew = check_overlap(inputs)
     pack = lab.hub("op", "prepare")
     formed = clock()
+    if repeats:
+        for _ in range(repeats):
+            assert lab.hub("op", "prepare") == pack
+        assert lab.hub("op", "tip")["head"] == base
     taken = [r for r in inputs if r["key"] in pack["included"]]
     held = [r for r in inputs if r["key"] not in pack["included"]]
     assert len(taken) == len(pack["included"]) == len(peers) - max(0, len(hot) - 1)
@@ -368,7 +413,19 @@ def summary(rows, deadline, first, observed):
     return result
 
 
-def drive(lab, width, cycles, fast, deadline, launchers=None):
+def drive(
+    lab,
+    width,
+    cycles,
+    fast,
+    deadline,
+    launchers=None,
+    *,
+    diagnostic_pending=None,
+    no_restarts=False,
+    repeat_prepare=0,
+    continue_pending=False,
+):
     start = clock()
     users = add_members(lab, width)
     hot = users[: width // 2]
@@ -388,8 +445,12 @@ def drive(lab, width, cycles, fast, deadline, launchers=None):
         for who in users:
             sizes[who] = max(sizes.get(who, 0), space(lab, who))
 
+    opening, contenders = users, hot
+    if diagnostic_pending == 0:
+        contenders = hot[:1]
+        opening = contenders + users[len(hot) :]
     tip, entries, waiting, counts = wave(
-        lab, users, initial["head"], 0, hot, expected, launchers
+        lab, opening, initial["head"], 0, contenders, expected, launchers
     )
     first = min(r["start_submit"] for r in entries)
     waves = [counts]
@@ -406,15 +467,22 @@ def drive(lab, width, cycles, fast, deadline, launchers=None):
             else expected["shared"] == b"base"
         )
     else:
-        assert len(waiting) == 7
+        assert len(waiting) == (7 if diagnostic_pending is None else diagnostic_pending)
+        probes = {1, (cycles + 1) // 2, cycles} if repeat_prepare else set()
         independent = users[len(hot) :]
         for n in range(1, cycles + 1):
-            if n % 16 == 0:
+            if not no_restarts and n % 16 == 0:
                 lab.restart()
                 restarts += 1
                 assert lab.hub("op", "tip") == tip
             subset = independent[4 * (n % 2) : 4 * (n % 2) + 4]
-            nxt, r, blocked, stats = wave(lab, subset, tip["head"], n, [], expected)
+            repeats = repeat_prepare if n in probes else 0
+            nxt, r, blocked, stats = wave(
+                lab, subset, tip["head"], n, [], expected, repeats=repeats
+            )
+            if diagnostic_pending is not None:
+                stats["prepare_calls"] = 1 + repeats
+                stats["base_generation"] = tip["generation"]
             assert not blocked and nxt["generation"] == tip["generation"] + 1
             tip = nxt
             entries.extend(r)
@@ -425,7 +493,10 @@ def drive(lab, width, cycles, fast, deadline, launchers=None):
                 marks[-1]["elapsed_us"] < 600_000_000 and marks[-1]["hub_bytes"] < 2**30
             )
         for r in waiting:
-            assert lab.hub(r["who"], "status", r["job"])["adopted"] is None
+            receipt = lab.hub(r["who"], "status", r["job"])
+            assert receipt["adopted"] is None
+            assert receipt["submission"]["request"] == r["key"]
+            assert receipt["submission"]["source"] == r["source"]
             r["reason"] = "awaiting answer"
     end = clock()
     measure_space()
@@ -443,6 +514,91 @@ def drive(lab, width, cycles, fast, deadline, launchers=None):
     calls = lab.calls[:]
     lab.stop()
     meters = lab.server_stats[:]
+    # Audit annotates rows and strips object IDs. Keep the live receipts only
+    # for the opt-in continuation; never turn a censored row into a success.
+    rows = [r.copy() for r in entries] if continue_pending else entries
+    audit_restore(lab, rows, expected, tip)
+    marks.append(load(lab, start))
+    data = {
+        "width": width,
+        "cycles": cycles,
+        "strategy": "fast" if fast else "initial",
+        "restarts": restarts,
+        "summary": metrics,
+        "waves": waves,
+        "rows": rows,
+        "calls": calls,
+        "server": meters,
+        "marks": marks,
+        "peer_peak": sizes,
+        "growth": diff(after, original),
+        "full_restore": True,
+    }
+    if diagnostic_pending is not None:
+        if meters:
+            assert sum(m["op"] == "prepare" for m in meters) == (
+                1 + cycles + len(probes) * repeat_prepare
+            )
+        data["diagnostic"] = {
+            "pending": diagnostic_pending,
+            "restart_interval": 0 if no_restarts else 16,
+            "repeat_prepare": repeat_prepare,
+            "probe_waves": sorted(probes),
+        }
+    if continue_pending:
+        data["continuation"] = continue_hold(
+            lab, entries, waiting, expected, tip, fast, deadline, first, start, hot
+        )
+    return data
+
+
+def continue_hold(
+    lab, entries, waiting, expected, tip, fast, deadline, first, start, hot
+):
+    # The first audit pulled into op2. Require a fresh store for the second
+    # pull so even an old, now unreachable source cannot pass by being cached.
+    (lab.root / "op2").rename(lab.root / "before-answer")
+    (lab.root / "op2").mkdir()
+    lab.cli("op2", "init")
+    call_start, meter_start = len(lab.calls), len(lab.server_stats)
+    lab.start()
+    assert lab.hub("op", "tip") == tip
+    originals = {r["key"]: r["source"] for r in waiting}
+    assert len(originals) == 7
+    for r in waiting:
+        del r["reason"]
+    final, order = finish(lab, waiting, expected, tip, fast)
+    assert final["generation"] == tip["generation"] + 7
+    assert expected["shared"].decode().split("+") == sorted(f"{u}-0" for u in hot)
+    metrics = summary(entries, deadline, first, clock())
+    assert metrics["all"]["adopted"] == len(entries)
+    mark = load(lab, start)
+    assert mark["elapsed_us"] < 600_000_000 and mark["hub_bytes"] < 2**30
+    lab.restart()
+    for i, r in enumerate(sorted(waiting, key=lambda row: row["accepted"]), 1):
+        st = lab.hub(r["who"], "status", r["job"])
+        assert st["submission"]["request"] == r["key"]
+        assert st["submission"]["source"] == originals[r["key"]]
+        assert st["adopted"]["head"] == r["published_head"]
+        assert st["adopted"]["generation"] == tip["generation"] + i
+    lab.stop()
+    calls, meters = lab.calls[call_start:], lab.server_stats[meter_start:]
+    audit_restore(lab, entries, expected, final)
+    restored = load(lab, start)
+    assert restored["elapsed_us"] < 600_000_000 and restored["hub_bytes"] < 2**30
+    return {
+        "summary": metrics,
+        "rows": waiting,
+        "order": order,
+        "calls": calls,
+        "server": meters,
+        "marks": [mark, restored],
+        "original_receipts_confirmed": len(originals),
+        "full_restore": True,
+    }
+
+
+def audit_restore(lab, entries, expected, tip):
     # Join actual attempts (including superseded or failed checks) to all
     # included receipts. A deferred conflict is not in the first candidate.
     by_key = {r["key"]: r for r in entries}
@@ -489,22 +645,6 @@ def drive(lab, width, cycles, fast, deadline, launchers=None):
                 "SELECT 1 FROM objects WHERE id=? AND kind='commit'", [r.pop("source")]
             ).fetchone()
             assert bool(exists) == ("adopted" in r)
-    marks.append(load(lab, start))
-    return {
-        "width": width,
-        "cycles": cycles,
-        "strategy": "fast" if fast else "initial",
-        "restarts": restarts,
-        "summary": metrics,
-        "waves": waves,
-        "rows": entries,
-        "calls": calls,
-        "server": meters,
-        "marks": marks,
-        "peer_peak": sizes,
-        "growth": diff(after, original),
-        "full_restore": True,
-    }
 
 
 def main():
@@ -519,9 +659,35 @@ def main():
         action="store_true",
         help="one independent CLI launcher per W16 submitter (single wave)",
     )
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--continue-pending",
+        action="store_true",
+        help="after the censored audit, answer all seven and audit again",
+    )
+    modes.add_argument(
+        "--diagnostic-pending",
+        type=int,
+        choices=[0, 7],
+        help="separate long-run control (0 starts with nine submissions)",
+    )
+    p.add_argument("--no-restarts", action="store_true", help="diagnostics only")
+    p.add_argument(
+        "--repeat-prepare",
+        type=int,
+        choices=range(4),
+        default=0,
+        help="extra prepares before check on first/middle/last follow-up (diagnostics only)",
+    )
     p.add_argument("--deadline-ms", type=int, default=1100)
     p.add_argument("--trial-parent", type=Path, help="parent-owned scratch directory")
     args = p.parse_args()
+    if (args.continue_pending or args.diagnostic_pending is not None) and (
+        args.width != 16 or not 1 <= args.cycles <= 448
+    ):
+        p.error("hold modes require W16 and --cycles 1..448 (448 for full runs)")
+    if (args.no_restarts or args.repeat_prepare) and args.diagnostic_pending is None:
+        p.error("restart and repeat controls require --diagnostic-pending")
     assert __debug__ and (
         not args.cycles or (args.width == 16 and 1 <= args.cycles <= 448)
     )
@@ -538,7 +704,8 @@ def main():
             initializer=init_launcher,
             initargs=(ctx.Barrier(16, timeout=20),),
         )
-    with Lab.open(args.binary, parent=args.trial_parent) as lab, pool as launchers:
+    driver = DetailLab if os.getenv("TABULA_PREPARE_DETAIL") == "1" else Lab
+    with driver.open(args.binary, parent=args.trial_parent) as lab, pool as launchers:
         data = drive(
             lab,
             args.width,
@@ -546,6 +713,10 @@ def main():
             not args.initial,
             args.deadline_ms * 1000,
             launchers,
+            diagnostic_pending=args.diagnostic_pending,
+            no_restarts=args.no_restarts,
+            repeat_prepare=args.repeat_prepare,
+            continue_pending=args.continue_pending,
         )
     data["sha256"] = hashlib.sha256(args.binary.read_bytes()).hexdigest()
     data["deadline_ms"] = args.deadline_ms

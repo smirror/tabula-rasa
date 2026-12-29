@@ -74,6 +74,8 @@ pub struct Repo {
     // A service connection is bound once, before dispatch. Ordinary local
     // operations have no network session and perform no policy SQL.
     pub(crate) hub_guard: Cell<Option<i64>>,
+    #[cfg(feature = "hub-trials")]
+    pub(crate) prepare: crate::hub::trials::prepare::Detail,
     stats: Cell<Stats>,
     last_changes: Cell<u64>,
     pub(crate) closure_limit: usize,
@@ -223,6 +225,8 @@ impl Repo {
             last_changes: Cell::new(db.total_changes()),
             db,
             actor,
+            #[cfg(feature = "hub-trials")]
+            prepare: Default::default(),
             stats: Cell::default(),
             ancestry: Default::default(),
         })
@@ -316,6 +320,8 @@ impl Repo {
             })?;
         ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
         let mut stats = self.stats.get();
+        #[cfg(feature = "hub-trials")]
+        self.prepare.read(kind);
         stats.object_bytes_read += bytes.len() as u64;
         if kind == COMMIT {
             stats.commit_reads += 1;
