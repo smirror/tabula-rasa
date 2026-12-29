@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import resource
-import shutil
 import statistics
 import subprocess
 import tempfile
@@ -14,6 +13,7 @@ from pathlib import Path
 
 from p16_service import Lab
 from p17_flow import answer, publish
+from p19_remeasure import guard
 
 SEED = {"x": b"base", "check": b"config", "extra": b"Z" * 1048576}
 FIXED = b"B+A"
@@ -179,7 +179,7 @@ def main():
     for i in range(args.reps):
         names = list(bins)
         for name in names[i % len(names) :] + names[: i % len(names)]:
-            assert shutil.disk_usage(out).free > 10 * 2**30
+            start_resources = guard(out)
             t = us()
             if name in ("p15", "local"):
                 with tempfile.TemporaryDirectory(dir=out) as scratch:
@@ -192,6 +192,7 @@ def main():
             row.update(
                 trial=i,
                 fixture_us=duration,
+                start_resources=start_resources,
                 load=os.getloadavg(),
                 peak_child_rss=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
             )

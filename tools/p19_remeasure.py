@@ -15,6 +15,7 @@ import statistics as st
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -24,13 +25,28 @@ ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / "target/p19"
 
 
-def guard():
+def guard(root=ARCHIVE):
     load = os.getloadavg()[0]
-    free = shutil.disk_usage(ARCHIVE).free
-    if load >= (os.cpu_count() or 1) or free <= 10 * 2**30:
+    free = shutil.disk_usage(root).free
+    cpus = os.cpu_count() or 1
+    limit = min(14, cpus)
+    allowed = load < limit and free > 10 * 2**30
+    sample = {
+        "time_ns": time.time_ns(),
+        "cpu_count": cpus,
+        "limit": limit,
+        "load1": load,
+        "free_bytes": free,
+        "allowed": allowed,
+    }
+    if log := os.environ.get("P19_GUARD_LOG"):
+        with Path(log).open("a") as f:
+            print(json.dumps(sample), file=f)
+    if not allowed:
         raise RuntimeError(
             f"resource stop before next phase: load={load:.2f} free_GiB={free // 2**30}"
         )
+    return sample
 
 
 def run_wave(cmd, timeout, **options):
