@@ -162,27 +162,55 @@ impl Repo {
             let tx = self.write()?;
             let candidate = self.candidate(id)?;
             self.authorize_inputs(s, &candidate, &batch.reused)?;
-            // Bind freshness even before the first check. Re-selection must
-            // never clear an existing attempt or an incomplete marker.
-            tx.execute_batch(HUB_ATTEMPTS)?;
-            tx.execute(
-                "INSERT INTO hub_attempts(candidate,generation,incomplete) VALUES(?,?,0)
-                 ON CONFLICT(candidate) DO UPDATE SET generation=excluded.generation
-                 WHERE generation IS NULL",
-                params![id, candidate.expected.generation],
-            )?;
-            self.db.execute(
-                "INSERT OR IGNORE INTO hub_candidates VALUES(?,?,?)",
-                params![
-                    id,
-                    s.revision,
-                    review::encode_answers(&batch.reused, &batch.answer_stages)?
-                ],
+            self.register_candidate(
+                &tx,
+                s,
+                id,
+                &candidate,
+                review::encode_answers(&batch.reused, &batch.answer_stages)?,
             )?;
             tx.commit()?;
         }
         Ok(())
     }
+
+    // Selection, retry and owner correction must record the same freshness
+    // evidence before the first check. Replaying a registration cannot clear
+    // an existing attempt or an incomplete marker.
+    fn register_candidate(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        s: &Session,
+        id: &str,
+        candidate: &Candidate,
+        answers: String,
+    ) -> Result<()> {
+        tx.execute_batch(HUB_ATTEMPTS)?;
+        tx.execute(
+            "INSERT INTO hub_attempts(candidate,generation,incomplete) VALUES(?,?,0)
+             ON CONFLICT(candidate) DO UPDATE SET generation=excluded.generation
+             WHERE generation IS NULL",
+            params![id, candidate.expected.generation],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO hub_candidates VALUES(?,?,?)",
+            params![id, s.revision, answers],
+        )?;
+        Ok(())
+    }
+
+    fn registered_generation(&self, id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT generation FROM hub_attempts WHERE candidate=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     fn candidate_answers(
         &self,
         id: &str,
@@ -251,14 +279,7 @@ impl Repo {
                 error
             }
             Err(e) if e.is::<crate::gap::Missing>() => {
-                let generation: Option<i64> = tx
-                    .query_row(
-                        "SELECT generation FROM hub_attempts WHERE candidate=?",
-                        [&candidate],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten();
+                let generation = self.registered_generation(&candidate)?;
                 if op != "retry" {
                     ensure!(
                         Some(self.tip("main")?.generation) == generation,

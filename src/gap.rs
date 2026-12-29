@@ -119,9 +119,8 @@ impl Need {
                 || (self.version.is_none()
                     && self.prefix.is_none()
                     && match (self.operation.as_str(), self.kind.as_str()) {
-                        ("check", "candidate") | ("retry" | "publish", "verified") => {
-                            self.object == self.boundary
-                        }
+                        ("check" | "inspect" | "correct", "candidate")
+                        | ("retry" | "publish", "verified") => self.object == self.boundary,
                         // The requested proof names the missing candidate.
                         ("retry" | "publish", "candidate") => true,
                         _ => false,

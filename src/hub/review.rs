@@ -303,21 +303,51 @@ impl Repo {
         &self,
         s: &Session,
         request: &str,
-        candidate: Option<&str>,
+        correction: Option<(&str, &Answer)>,
     ) -> Result<Vec<(Id, BTreeSet<String>, i64)>> {
         let mut failures = Vec::new();
         let main = self.tip("main")?;
         let mut q=self.db.prepare("SELECT candidate,scope,attempt FROM hub_failures WHERE request=? AND revision=? AND (?3 IS NULL OR candidate=?3) ORDER BY candidate")?;
-        let mut rows = q.query(params![request, s.revision, candidate])?;
+        let mut rows = q.query(params![request, s.revision, correction.map(|(id, _)| id)])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let attempt: i64 = row.get(2)?;
-            if self.candidate(&id)?.expected == main && self.check_attempt(&id, attempt).is_ok() {
-                failures.push((
-                    id,
-                    serde_json::from_str(&row.get::<_, String>(1)?)?,
-                    attempt,
-                ));
+            if self.check_attempt(&id, attempt).is_err() {
+                continue;
+            }
+            let scope: BTreeSet<String> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            // A missing object must not turn an invalid correction into a
+            // disclosure. Only the owner's current failure row binds scope.
+            if let Some((_, answer)) = correction {
+                ensure!(
+                    !answer.is_empty() && answer.keys().all(|p| scope.contains(p)),
+                    "outside owner correction scope"
+                );
+            }
+            match self.candidate(&id) {
+                Ok(c) if c.expected == main => failures.push((id, scope, attempt)),
+                Ok(_) => continue,
+                Err(e) if e.is::<crate::gap::Missing>() => {
+                    // Fence the policy, failed attempt and generation again
+                    // before disclosing the owner's missing candidate ID.
+                    let _tx = self.write()?;
+                    self.check_attempt(&id, attempt)?;
+                    self.candidate_answers(&id, s.revision)?;
+                    let generation = self
+                        .registered_generation(&id)?
+                        .context("unbound failure")?;
+                    if generation != main.generation {
+                        continue;
+                    }
+                    ensure!(self.tip("main")? == main, "repeat after advance");
+                    let op = if correction.is_some() {
+                        "correct"
+                    } else {
+                        "inspect"
+                    };
+                    return Err(crate::gap::Need::for_operation(e, op, &id));
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(failures)
@@ -330,31 +360,35 @@ impl Repo {
         answer: &Answer,
     ) -> Result<Value> {
         let item = self.owned_pending(s, request)?;
-        let (_, scope, attempt) = self
-            .outstanding_failures(s, &item.request, Some(id))?
+        let (_, _, attempt) = self
+            .outstanding_failures(s, &item.request, Some((id, answer)))?
             .pop()
             .context("no current failure")?;
-        ensure!(
-            answer.keys().all(|p| scope.contains(p)),
-            "outside owner correction scope"
-        );
         let next = self
             .correct(id, answer)
             .map_err(|e| crate::gap::Need::for_operation(e, "correct", id))?;
         let tx = self.write()?;
         self.check_attempt(id, attempt)?;
         let (mut answered, mut stages) = self.candidate_answers(id, s.revision)?;
+        let replacement = self.candidate(&next)?;
+        ensure!(
+            self.tip("main")? == replacement.expected,
+            "stale correction"
+        );
         stages.push(AnswerStage {
             request: item.request.clone(),
-            head: self.candidate(&next)?.head,
+            head: replacement.head.clone(),
             paths: answer.keys().cloned().collect(),
         });
         if !answered.contains(&item.request) {
             answered.push(item.request);
         }
-        self.db.execute(
-            "INSERT OR IGNORE INTO hub_candidates VALUES(?,?,?)",
-            params![next, s.revision, encode_answers(&answered, &stages)?],
+        self.register_candidate(
+            &tx,
+            s,
+            &next,
+            &replacement,
+            encode_answers(&answered, &stages)?,
         )?;
         tx.commit()?;
         Ok(json!({"candidate":next}))
