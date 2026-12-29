@@ -448,6 +448,19 @@ fn trial(dir: &Path, mode: &str, case: Case, report: &mut Value) -> Result<()> {
         first["retry"] == last && first["new"] == !present && first["sync"].is_object(),
         "first-open retry disagrees with audit or lacks sync evidence"
     );
+    if matches!(case, Case::KillSync | Case::SyncEio) {
+        // A complete but previously unsynced receipt cannot authorize an
+        // immediate success just because recovery made it visible.
+        let kind = match mode {
+            "sqlite" | "rocksdb" | "lmdb" => "fsync",
+            _ => "fullfsync",
+        };
+        ensure!(
+            first["sync"][kind]["calls"].as_u64().is_some_and(|n| n > 0)
+                && first["sync"][kind]["errors"] == 0,
+            "missing successful {kind} on first retry after uncertain sync"
+        );
+    }
     ensure!(
         !invalid_response,
         "unexpected write response or missed stop"

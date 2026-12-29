@@ -66,7 +66,24 @@ pub fn workers(
             .map(|_| Ok(Backend::P20(crate::p20::P20::open(&path)?)))
             .collect(),
         _ => {
+            // Only after an unclean close: a complete WAL commit can be visible
+            // to a replay even if its original xSync failed. Clean startup and
+            // the measured commit path retain the P9 settings.
+            let hot_wal = matches!(mode, "sqlite" | "sqlite-full") && {
+                let wal = dir.join("shared-wal");
+                wal.try_exists()? && wal.metadata()?.len() > 0
+            };
             let stores = store::workers(dir, store_mode(mode)?, w)?;
+            if hot_wal && let Store::Sqlite(db) = &stores[0] {
+                let (busy, frames, copied): (i64, i64, i64) =
+                    db.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+                ensure!(
+                    busy == 0 && frames == copied && frames >= 0,
+                    "cannot checkpoint recovered WAL"
+                );
+            }
             // As in Group, persist recovered receipts before acknowledging retries.
             if let Store::Fjall(db, ..) = &stores[0] {
                 db.persist(fjall::PersistMode::SyncAll)?;
