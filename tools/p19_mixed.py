@@ -4,14 +4,15 @@ import argparse
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import resource
 import shutil
 import sqlite3
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from pathlib import Path
 from threading import Barrier
 
@@ -113,7 +114,57 @@ def add_members(lab, width):
     return users
 
 
-def wave(lab, peers, base, number, hot, expected):
+class SubmitClient(Lab):
+    """Only launch the existing CLI. Never create stores or inherit a server."""
+
+    def __init__(self, root, binary, origin, endpoint):
+        self.root, self.binary = root, binary
+        self.origin, self.endpoint = origin, endpoint
+        self.env = {**os.environ, "TMPDIR": str(root)}
+        self.calls = []
+
+
+def init_launcher(gate):
+    global launch_gate
+    launch_gate = gate
+
+
+def launch_submit(task):
+    config, row = task
+    client = SubmitClient(*config)
+    # No interpreter startup or coordinator IPC inside the request interval.
+    # Each launcher records its own real times, not the barrier release time.
+    launch_gate.wait()
+    start = clock()
+    receipt = client.remote_cli(row["who"], "hub", "submit", row["source"], row["job"])
+    accepted = clock()
+    assert receipt["adopted"] is None and receipt["submission"]["request"] == row["key"]
+    assert receipt["submission"]["source"] == row["source"]
+    (call,) = client.calls
+    rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    assert rss < 2 * 2**30
+    return (
+        row["key"],
+        start,
+        accepted,
+        call,
+        rss,
+        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+    )
+
+
+def check_overlap(inputs):
+    starts = [r["start_submit"] for r in inputs]
+    overlap = min(r["accepted"] for r in inputs) - max(starts)
+    skew = max(starts) - min(starts)
+    if len(inputs) > 1 and overlap <= 0:
+        raise AssertionError(
+            f"submission intervals do not overlap: {overlap=} us {skew=} us"
+        )
+    return overlap, skew
+
+
+def wave(lab, peers, base, number, hot, expected, launchers=None):
     name = f"job-{number}"
 
     def stage(who):
@@ -158,12 +209,36 @@ def wave(lab, peers, base, number, hot, expected):
             receipt["adopted"] is None and receipt["submission"]["request"] == r["key"]
         )
 
-    parallel(inputs, submit)
+    cli_overlap = None
+    if launchers is None:
+        parallel(inputs, submit)
+    else:
+        assert lab.server.poll() is None and len(inputs) == 16
+        config = (lab.root, lab.binary, lab.origin, lab.endpoint)
+        results = launchers.map(launch_submit, ((config, r) for r in inputs))
+        calls = []
+        for row, result in zip(inputs, results, strict=True):
+            key, start, accepted, call, rss, launcher_rss = result
+            assert key == row["key"] and call["who"] == row["who"]
+            row.update(
+                start_submit=start,
+                accepted=accepted,
+                submit_rss=rss,
+                launcher_rss=launcher_rss,
+            )
+            calls.append(call)
+        assert sum(row["launcher_rss"] for row in inputs) < 2 * 2**30
+        # Also require overlap inside Lab.cli, excluding launcher setup,
+        # worker IPC, and receipt validation. Never delay an early finish.
+        assert all(c["op"] == "hub submit" and c["exit"] == 0 for c in calls)
+        cli_overlap = min(c["start_us"] + c["elapsed_us"] for c in calls) - max(
+            c["start_us"] for c in calls
+        )
+        if cli_overlap <= 0:
+            raise AssertionError(f"CLI submissions do not overlap: {cli_overlap=} us")
+        lab.calls.extend(sorted(calls, key=lambda c: c["start_us"] + c["elapsed_us"]))
     first = min(r["start_submit"] for r in inputs)
-    overlap = min(r["accepted"] for r in inputs) - max(
-        r["start_submit"] for r in inputs
-    )
-    assert overlap > 0 or len(inputs) == 1
+    overlap, skew = check_overlap(inputs)
     pack = lab.hub("op", "prepare")
     formed = clock()
     taken = [r for r in inputs if r["key"] in pack["included"]]
@@ -200,6 +275,9 @@ def wave(lab, peers, base, number, hot, expected):
             "accepted": len(inputs),
             "initially_published": len(taken),
             "submit_overlap_us": overlap,
+            "submit_start_skew_us": skew,
+            "submit_cli_overlap_us": cli_overlap,
+            "launch": "spawn" if launchers is not None else "thread",
             "first_commit_us": published - first,
             "created": diff(inventory(lab), before),
         },
@@ -290,7 +368,7 @@ def summary(rows, deadline, first, observed):
     return result
 
 
-def drive(lab, width, cycles, fast, deadline):
+def drive(lab, width, cycles, fast, deadline, launchers=None):
     start = clock()
     users = add_members(lab, width)
     hot = users[: width // 2]
@@ -310,7 +388,9 @@ def drive(lab, width, cycles, fast, deadline):
         for who in users:
             sizes[who] = max(sizes.get(who, 0), space(lab, who))
 
-    tip, entries, waiting, counts = wave(lab, users, initial["head"], 0, hot, expected)
+    tip, entries, waiting, counts = wave(
+        lab, users, initial["head"], 0, hot, expected, launchers
+    )
     first = min(r["start_submit"] for r in entries)
     waves = [counts]
     measure_space()
@@ -434,16 +514,38 @@ def main():
     p.add_argument("--width", type=int, choices=[1, 4, 16], default=16)
     p.add_argument("--cycles", type=int, default=0)
     p.add_argument("--initial", action="store_true")
+    p.add_argument(
+        "--isolated-submit",
+        action="store_true",
+        help="one independent CLI launcher per W16 submitter (single wave)",
+    )
     p.add_argument("--deadline-ms", type=int, default=1100)
+    p.add_argument("--trial-parent", type=Path, help="parent-owned scratch directory")
     args = p.parse_args()
     assert __debug__ and (
         not args.cycles or (args.width == 16 and 1 <= args.cycles <= 448)
     )
     os.environ["TABULA_TRIAL_STATS"] = "1"
     assert not args.out.exists()
-    with Lab.open(args.binary) as lab:
+    pool = nullcontext()
+    if args.isolated_submit:
+        if args.width != 16 or args.cycles:
+            p.error("--isolated-submit requires a single W16 wave")
+        ctx = multiprocessing.get_context("spawn")
+        pool = ProcessPoolExecutor(
+            16,
+            mp_context=ctx,
+            initializer=init_launcher,
+            initargs=(ctx.Barrier(16, timeout=20),),
+        )
+    with Lab.open(args.binary, parent=args.trial_parent) as lab, pool as launchers:
         data = drive(
-            lab, args.width, args.cycles, not args.initial, args.deadline_ms * 1000
+            lab,
+            args.width,
+            args.cycles,
+            not args.initial,
+            args.deadline_ms * 1000,
+            launchers,
         )
     data["sha256"] = hashlib.sha256(args.binary.read_bytes()).hexdigest()
     data["deadline_ms"] = args.deadline_ms

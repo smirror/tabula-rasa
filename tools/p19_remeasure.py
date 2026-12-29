@@ -10,9 +10,12 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import statistics as st
 import subprocess
 import sys
+import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 from p19_report import read, trial
@@ -30,6 +33,27 @@ def guard():
         )
 
 
+def run_wave(cmd, timeout, **options):
+    # The driver cannot clean up Lab.open() if it is killed. Keep the outer
+    # temporary directory and the fresh process group under the caller's control.
+    with (
+        tempfile.TemporaryDirectory(dir=ARCHIVE) as scratch,
+        subprocess.Popen(
+            [*cmd, "--trial-parent", scratch], start_new_session=True, **options
+        ) as child,
+    ):
+        try:
+            code = child.wait(timeout=timeout)
+        except BaseException:
+            # Signal only this trial's group, including CLI and hub children.
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+            raise
+        if code:
+            raise subprocess.CalledProcessError(code, cmd)
+
+
 def run(log, script, *args, timeout=480, stats=False):
     guard()
     env = dict(os.environ, TMPDIR=str(ARCHIVE))
@@ -38,18 +62,15 @@ def run(log, script, *args, timeout=480, stats=False):
     if stats:
         env["TABULA_TRIAL_STATS"] = "1"
     with log.open("xb") as out, log.with_suffix(".err").open("xb") as err:
-        subprocess.run(
-            [sys.executable, "-B", ROOT / "tools" / script, *args],
-            cwd=ROOT,
-            env=env,
-            check=True,
-            timeout=timeout,
-            stdout=out,
-            stderr=err,
-        )
+        cmd = [sys.executable, "-B", ROOT / "tools" / script, *args]
+        options = {"cwd": ROOT, "env": env, "stdout": out, "stderr": err}
+        if script == "p19_mixed.py":
+            run_wave(cmd, timeout, **options)
+        else:
+            subprocess.run(cmd, check=True, timeout=timeout, **options)
 
 
-def mixed(out, initial, fast):
+def mixed(out, initial, fast, isolated_submit=False):
     pairs = []
     metrics = {m: [] for m in ("initial", "fast")}
     for i in range(7):
@@ -64,11 +85,27 @@ def mixed(out, initial, fast):
                 b,
                 "--width",
                 "16",
+                *(["--isolated-submit"] if isolated_submit else []),
                 *flags,
                 timeout=90,
             )
             d = read(f)
             rows = d["rows"]
+            overlap = min(row["accepted"] for row in rows) - max(
+                row["start_submit"] for row in rows
+            )
+            wave = d["waves"][0]
+            assert wave["launch"] == ("spawn" if isolated_submit else "thread")
+            assert wave["submit_overlap_us"] == overlap > 0
+            if isolated_submit:
+                calls = [c for c in d["calls"] if c["op"] == "hub submit"]
+                assert len(calls) == len({c["who"] for c in calls}) == 16
+                cli_overlap = min(c["start_us"] + c["elapsed_us"] for c in calls) - max(
+                    c["start_us"] for c in calls
+                )
+                assert wave["submit_cli_overlap_us"] == cli_overlap > 0
+            assert d["deadline_ms"] == 1100 and d["full_restore"]
+            assert d["sha256"] == hashlib.sha256(b.read_bytes()).hexdigest()
             r = trial(d)
             assert all(
                 s["checks"] == 1
@@ -80,6 +117,10 @@ def mixed(out, initial, fast):
             v = [s["adopted"] - s["start_submit"] for s in rows]
             assert len(v) == 16 and max(v) == r["all_successful_us_95"]
             pair[mode] = {
+                "launch": wave["launch"],
+                "overlap_us": overlap,
+                "start_skew_us": wave["submit_start_skew_us"],
+                "cli_overlap_us": wave["submit_cli_overlap_us"],
                 "submitted": len(v),
                 "adopted": sum(s["confirmed"] >= s["adopted"] for s in rows),
                 "p95_us": max(v),
@@ -115,6 +156,11 @@ def main():
     p.add_argument("trials", type=Path)
     phases = ["retry", "latency", "mixed", "record"]
     p.add_argument("--phase", choices=phases, action="append")
+    p.add_argument(
+        "--isolated-submit",
+        action="store_true",
+        help="use independent W16 launchers on both sides of all pairs",
+    )
     args = p.parse_args()
     if not __debug__ or not args.name.replace("-", "").isalnum():
         p.error("use Python assertions and a new alphanumeric or hyphenated name")
@@ -172,7 +218,7 @@ def main():
                 stats=True,
             )
         elif phase == "mixed":
-            mixed(out, initial, fast)
+            mixed(out, initial, fast, args.isolated_submit)
         else:
             run(out / "record.txt", "p19_record.py", record, "--reps", "9")
             raw = (record / "report.json").read_bytes()

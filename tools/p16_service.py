@@ -63,8 +63,8 @@ def keys(who):
 class Lab(PeerLab):
     @classmethod
     @contextmanager
-    def open(cls, binary):
-        parent = Path.cwd() / "target/p19"
+    def open(cls, binary, *, parent=None):
+        parent = parent or Path.cwd() / "target/p19"
         parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=parent) as tmp:
             lab = cls(Path(tmp), Path(binary).resolve())
@@ -228,6 +228,11 @@ class Lab(PeerLab):
 
     def rpc(self, who, *args, port=None, **options):
         assert self.server.poll() is None
+        return self.remote_cli(who, *args, port=port, **options)
+
+    def remote_cli(self, who, *args, port=None, **options):
+        # A separate benchmark driver can invoke the same CLI without
+        # inheriting the coordinator's live Popen or its descriptors.
         operation = "hub " + args[1] if args[0] == "hub" else args[0]
         address = f"{LOOPBACK}:{port or self.endpoint[1]}"
         tls = ["--name", "localhost", *keys(who), "--peer", "../hub.pem"]
