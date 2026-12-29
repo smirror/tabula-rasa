@@ -8,6 +8,8 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+mod differential;
 mod ready;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
