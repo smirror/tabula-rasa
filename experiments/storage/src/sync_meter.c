@@ -7,6 +7,66 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
+#include <limits.h>
+#include <string.h>
+#include <sys/uio.h>
+
+// Only the isolated recovery child arms a fault. Its ledger is outside the
+// scratch directory. Match both the current directory and the DB prefix, so
+// neither pipes nor arbitrary file descriptors can be faulted.
+static _Atomic unsigned fault;
+static _Atomic uint64_t hits;
+void selection_fault(unsigned kind) {
+    if (kind) hits=0;
+    fault=kind;
+}
+uint64_t selection_hits(void) { return hits; }
+static int trial_fd(int fd) {
+    if (fd<=2) return 0;
+    char cwd[PATH_MAX], path[PATH_MAX];
+    int saved=errno;
+    int matched=getcwd(cwd,sizeof(cwd)) && strstr(cwd,"/storage-tmp-") &&
+        fcntl(fd,F_GETPATH,path)==0 && strncmp(path,cwd,strlen(cwd))==0 &&
+        strncmp(path+strlen(cwd),"/shared",7)==0;
+    errno=saved;
+    return matched;
+}
+static int fault_sync(int fd) {
+    unsigned kind=fault;
+    if ((kind!=1 && kind!=4) || !trial_fd(fd)) return 0;
+    hits++;
+    if (kind==4) raise(SIGSTOP);
+    errno=EIO;
+    return 1;
+}
+static int fault_write(int fd,size_t *size) {
+    unsigned kind=fault;
+    if ((kind!=2 && kind!=3) || !trial_fd(fd)) return 0;
+    uint64_t previous=atomic_fetch_add(&hits,1);
+    if (kind==2 && previous==0 && *size>1) {
+        *size/=2;
+        return 0;
+    }
+    errno=kind==2 ? EIO : ENOSPC;
+    return 1;
+}
+static ssize_t app_write(int fd, const void *data, size_t n) {
+    if (fault_write(fd,&n)) return -1;
+    return write(fd,data,n);
+}
+static ssize_t app_pwrite(int fd, const void *data, size_t n, off_t off) {
+    if (fault_write(fd,&n)) return -1;
+    return pwrite(fd,data,n,off);
+}
+static ssize_t app_writev(int fd, const struct iovec *iov, int count) {
+    if (count>0 && fault) {
+        size_t n=iov[0].iov_len;
+        if (fault_write(fd,&n)) return -1;
+        if (n<iov[0].iov_len) return write(fd,iov[0].iov_base,n);
+    }
+    return writev(fd,iov,count);
+}
 
 // One measurement window per benchmark process. Counts/times are summed
 // across threads, not fractions of wall time when syncs can overlap.
@@ -31,6 +91,7 @@ static int observe(int op, uint64_t start, int result) {
     return result;
 }
 static int app_fsync(int fd) {
+    if (fault_sync(fd)) return -1;
     if (!enabled) return fsync(fd);
     uint64_t start = now();
     return observe(0, start, fsync(fd));
@@ -41,6 +102,7 @@ static int app_msync(void *addr, size_t len, int flags) {
     return observe(3, start, msync(addr,len,flags));
 }
 __attribute__((used)) static int app_flush(int fd, int op) {
+    if (fault_sync(fd)) return -1;
     if (!enabled) return fcntl(fd,op,0);
     uint64_t start = now();
     return observe(op==F_FULLFSYNC ? 1 : 2, start, fcntl(fd,op,0));
@@ -53,5 +115,6 @@ __attribute__((naked)) static int app_fcntl(int fd, int op, ...) {
 }
 __attribute__((used,section("__DATA,__interpose")))
 static const struct { const void *observer; const void *original; } observers[] = {
-    {app_fsync, fsync}, {app_fcntl, fcntl}, {app_msync, msync}
+    {app_fsync, fsync}, {app_fcntl, fcntl}, {app_msync, msync},
+    {app_write, write}, {app_pwrite, pwrite}, {app_writev, writev}
 };

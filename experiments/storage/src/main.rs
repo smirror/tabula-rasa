@@ -15,6 +15,8 @@ mod native;
 #[cfg(all(feature = "selection", p20_archive))]
 mod p20;
 #[cfg(all(feature = "selection", feature = "sync-meter"))]
+mod recovery;
+#[cfg(all(feature = "selection", feature = "sync-meter"))]
 mod selection;
 #[cfg(feature = "sync-meter")]
 mod sync_probe;
@@ -245,6 +247,8 @@ fn main() -> Result<()> {
         [flag] if flag == "--sync-probe" => sync_probe::run(),
         #[cfg(all(feature = "selection", feature = "sync-meter"))]
         [flag, spec] if flag == "--selection" => selection::run(spec),
+        #[cfg(all(feature = "selection", feature = "sync-meter"))]
+        [flag, spec] if flag == "--recovery" => recovery::run(spec),
         #[cfg(feature = "selection")]
         [flag] if flag == "--hybrid" => hybrid::run(),
         #[cfg(feature = "selection")]

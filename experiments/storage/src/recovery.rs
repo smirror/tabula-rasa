@@ -1,0 +1,399 @@
+//! Process recovery checks, never run in a measured writer.
+use crate::{
+    backend, meter,
+    record::{Record, Rows, prepare},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{self, Read, Seek, Write},
+    os::unix::process::ExitStatusExt,
+    path::Path,
+    process::{self, Child, Command, ExitStatus},
+    sync::{Arc, Barrier},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Case {
+    Race,
+    KillAck,
+    KillSync,
+    SyncEio,
+    ShortWrite,
+    Enospc,
+}
+
+impl Case {
+    fn fault(self) -> u32 {
+        match self {
+            Self::SyncEio => 1,
+            Self::ShortWrite => 2,
+            Self::Enospc => 3,
+            Self::KillSync => 4,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum Action {
+    Write(Case),
+    Verify { last: usize, uncertain: bool },
+}
+
+// Recompute from deterministic inputs, not recovered heads, receipts or keys.
+// 2 and 3 are alternatives with the same parent; only one can be published.
+fn series() -> Result<[Arc<Record>; 4]> {
+    let make = |id, old: Option<&tabula_rasa::Tip>| {
+        prepare(0, id, 2, old, |p| Ok(crate::contents(0, id, p)))
+    };
+    let (a, first) = make(0, None)?;
+    let (b, second) = make(1, Some(&first))?;
+    let (c, _) = make(2, Some(&second))?;
+    let (d, _) = make(3, Some(&second))?;
+    Ok([a, b, c, d].map(Arc::new))
+}
+
+fn emit(event: Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{event}")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn write(mode: &str, case: Case) -> Result<()> {
+    let records = series()?;
+    let width = if case == Case::Race { 2 } else { 1 };
+    let mut writers = backend::workers(&env::current_dir()?, mode, width, 4, 100)?;
+    for (id, record) in records[..2].iter().enumerate() {
+        ensure!(writers[0].write(record)?, "seed replay");
+        emit(json!({"ack":id}))?;
+    }
+    match case {
+        Case::Race => {
+            let gate = Barrier::new(2);
+            let [left, right] = &mut writers[..] else {
+                bail!("expected two writers")
+            };
+            let race = |writer: &mut backend::Backend, id: usize| -> Result<()> {
+                gate.wait();
+                match writer.write(&records[id]) {
+                    Ok(true) => emit(json!({"ack":id})),
+                    Ok(false) => bail!("race replay"),
+                    Err(e) if e.to_string() == "stale tip" || e.is::<fjall::Conflict>() => {
+                        emit(json!({"rejected":id,"reason":e.to_string()}))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            thread::scope(|s| {
+                let a = s.spawn(|| race(left, 2));
+                let b = race(right, 3);
+                a.join().expect("race writer panic")?;
+                b
+            })
+        }
+        Case::KillAck => {
+            ensure!(writers[0].write(&records[2])?, "unexpected replay");
+            emit(json!({"ack":2}))?;
+            // SAFETY: stop only this child, keeping all writer handles open.
+            unsafe {
+                libc::raise(libc::SIGSTOP);
+            }
+            bail!("resumed after ack")
+        }
+        _ => {
+            emit(json!({"arming":case.fault()}))?;
+            meter::arm_fault(case.fault());
+            let result = writers[0].write(&records[2]);
+            let hits = meter::fault_hits();
+            meter::arm_fault(0);
+            let event = match result {
+                Ok(new) => json!({"ack":2,"new":new,"hits":hits}),
+                Err(e) => json!({"error":format!("{e:#}"),"hits":hits}),
+            };
+            emit(event)?;
+            // Do not let close/checkpoint hide an incomplete write.
+            process::exit(0)
+        }
+    }
+}
+
+fn verify(mode: &str, last: usize, uncertain: bool) -> Result<()> {
+    ensure!(matches!(last, 2 | 3));
+    let records = series()?;
+    let cwd = env::current_dir()?;
+    let dir = cwd.as_path();
+    let mut expected = Rows::new();
+    let apply = |rows: &mut Rows, r: &Record| {
+        rows.extend(r.objects.clone());
+        rows.insert(r.receipt.0.clone(), r.receipt.1.clone());
+        rows.insert(r.tip.0.clone(), r.tip.1.clone());
+    };
+    apply(&mut expected, &records[0]);
+    apply(&mut expected, &records[1]);
+    let actual = backend::load(dir, mode)?;
+    let absent = uncertain && actual == expected;
+    apply(&mut expected, &records[last]);
+    ensure!(
+        absent || actual == expected,
+        "restart mismatch: {} rows; expected {} with final request",
+        actual.len(),
+        expected.len()
+    );
+    emit(json!({"recovered_rows":actual.len(),"last_present":!absent}))?;
+
+    let mut writer = backend::workers(dir, mode, 1, 4, 100)?.remove(0);
+    for (id, should_apply) in [(0, false), (1, false), (last, absent), (last, false)] {
+        let new = writer.write(&records[id])?;
+        emit(json!({"retry":id,"new":new}))?;
+        ensure!(new == should_apply, "unexpected retry result");
+    }
+    let reused = Arc::new(prepare(0, 0, 2, None, |_| Ok(vec![42]))?.0);
+    for (request, reason) in [
+        (&records[5 - last], "stale tip"),
+        (&reused, "request ID reused"),
+    ] {
+        let error = writer
+            .write(request)
+            .err()
+            .context("invalid request accepted")?;
+        ensure!(error.to_string() == reason, "expected {reason}: {error:#}");
+        emit(json!({"rejected":reason}))?;
+    }
+    drop(writer);
+    ensure!(backend::load(dir, mode)? == expected, "post-retry mismatch");
+    emit(json!({"verified_rows":expected.len()}))
+}
+
+fn child(arg: &str) -> Result<()> {
+    let (mode, action): (&str, Action) = serde_json::from_str(arg)?;
+    let cwd = env::current_dir()?;
+    // SAFETY: getppid has no arguments or preconditions.
+    let parent = unsafe { libc::getppid() };
+    ensure!(
+        backend::MODES.contains(&mode)
+            && cwd.parent() == Some(Path::new(crate::SCRATCH).canonicalize()?.as_path())
+            && cwd
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("storage-tmp-"))
+            && env::var("P9_RECOVERY_OWNER").ok() == Some(format!("{parent}:{}", cwd.display())),
+        "not a recovery child"
+    );
+    match action {
+        Action::Write(case) => {
+            ensure!(
+                fs::read_dir(".")?.next().is_none(),
+                "nonempty recovery directory"
+            );
+            write(mode, case)
+        }
+        Action::Verify { last, uncertain } => verify(mode, last, uncertain),
+    }
+}
+
+// A terminal waitpid result consumes the child: never signal that PID again.
+fn wait(child: &mut Child, evidence: &mut Value) -> Result<bool> {
+    let start = Instant::now();
+    loop {
+        let mut raw = 0;
+        // SAFETY: wait only for this freshly spawned child with live status storage.
+        let pid = unsafe {
+            libc::waitpid(
+                child.id() as libc::pid_t,
+                &mut raw,
+                libc::WUNTRACED | libc::WNOHANG,
+            )
+        };
+        if pid < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                if error.raw_os_error() != Some(libc::ECHILD) {
+                    child.kill()?;
+                    child.wait()?;
+                }
+                return Err(error.into());
+            }
+        } else if pid > 0 {
+            let status = ExitStatus::from_raw(raw);
+            evidence["status"] = json!(status.to_string());
+            if let Some(signal) = status.stopped_signal() {
+                child.kill()?;
+                let killed = child.wait()?;
+                evidence["termination"] = json!(killed.to_string());
+                ensure!(
+                    signal == libc::SIGSTOP && killed.signal() == Some(libc::SIGKILL),
+                    "unexpected stop or termination"
+                );
+                return Ok(true);
+            }
+            ensure!(status.success(), "child {status}");
+            return Ok(false);
+        }
+        if start.elapsed() >= Duration::from_secs(30) {
+            child.kill()?;
+            evidence["timeout"] = json!(child.wait()?.to_string());
+            bail!("recovery child timed out");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn launch(dir: &Path, mode: &str, action: Action, evidence: &mut Value) -> Result<bool> {
+    // Parent-owned external ledger, never inside the fault hook's cwd. A
+    // regular file avoids pipe backpressure and retains partial failure logs.
+    let mut ledger = tempfile::tempfile_in(crate::SCRATCH)?;
+    let mut child = Command::new(env::current_exe()?)
+        .current_dir(dir)
+        .env(
+            "P9_RECOVERY_OWNER",
+            format!("{}:{}", process::id(), dir.display()),
+        )
+        .arg("--recovery")
+        .arg(serde_json::to_string(&(mode, action))?)
+        .stdout(ledger.try_clone()?)
+        .spawn()?;
+    evidence["pid"] = json!(child.id());
+    let result = wait(&mut child, evidence);
+    ledger.rewind()?;
+    let mut text = String::new();
+    ledger.read_to_string(&mut text)?;
+    evidence["events"] = json!([]);
+    for line in text.lines() {
+        let event: Value =
+            serde_json::from_str(line).with_context(|| format!("bad event {line:?}"))?;
+        evidence["events"].as_array_mut().unwrap().push(event);
+    }
+    result
+}
+
+fn trial(dir: &Path, mode: &str, case: Case, report: &mut Value) -> Result<()> {
+    let stopped = launch(dir, mode, Action::Write(case), &mut report["writer"])?;
+    let events = report["writer"]["events"].as_array().context("no events")?;
+    ensure!(
+        events.starts_with(&[json!({"ack":0}), json!({"ack":1})]),
+        "missing prior acknowledgements"
+    );
+    let mut uncovered = false;
+    let mut invalid_response = false;
+    let (last, uncertain) = match case {
+        Case::Race => {
+            ensure!(!stopped && events.len() == 4, "incomplete race");
+            let race = &events[2..];
+            let winner = race
+                .iter()
+                .find_map(|v| v["ack"].as_u64())
+                .context("no race winner")?;
+            ensure!(
+                matches!(winner, 2 | 3) && race.iter().any(|v| v["rejected"] == 5 - winner),
+                "expected one winner and one rejection"
+            );
+            (winner as usize, false)
+        }
+        Case::KillAck => {
+            ensure!(
+                stopped && events[2..] == [json!({"ack":2})],
+                "missing stop after success"
+            );
+            (2, false)
+        }
+        _ => {
+            ensure!(
+                events.get(2) == Some(&json!({"arming":case.fault()})),
+                "missing fault marker"
+            );
+            if stopped {
+                ensure!(
+                    case == Case::KillSync && events.len() == 3,
+                    "unexpected stop or response before sync"
+                );
+                (2, true)
+            } else {
+                ensure!(events.len() == 4, "missing fault result");
+                let response = &events[3];
+                let hits = response["hits"].as_u64().context("missing hit count")?;
+                let ack = response["ack"] == 2;
+                uncovered = hits == 0;
+                invalid_response = if uncovered {
+                    !ack || response["new"] != true
+                } else {
+                    case == Case::KillSync || ack || !response["error"].is_string()
+                };
+                (2, !ack)
+            }
+        }
+    };
+    report["uncovered"] = json!(uncovered);
+    report["invalid_response"] = json!(invalid_response);
+    ensure!(
+        !launch(
+            dir,
+            mode,
+            Action::Verify { last, uncertain },
+            &mut report["audit"]
+        )?,
+        "audit stopped"
+    );
+    let verified = report["audit"]["events"]
+        .as_array()
+        .and_then(|events| events.last())
+        .and_then(|v| v["verified_rows"].as_u64());
+    ensure!(
+        verified.is_some_and(|n| n > 0),
+        "missing final audit evidence"
+    );
+    ensure!(
+        !invalid_response,
+        "unexpected write response or missed stop"
+    );
+    Ok(())
+}
+
+pub fn run(arg: &str) -> Result<()> {
+    if arg.starts_with('[') {
+        return child(arg).inspect_err(|e| {
+            let _ = emit(json!({"child_error":format!("{e:#}")}));
+        });
+    }
+    ensure!(
+        backend::MODES.contains(&arg),
+        "unknown recovery mode: {arg}"
+    );
+    let mut complete = true;
+    for case in [
+        Case::Race,
+        Case::KillAck,
+        Case::KillSync,
+        Case::SyncEio,
+        Case::ShortWrite,
+        Case::Enospc,
+    ] {
+        let mut report = json!({"mode":arg,"case":case});
+        let result = (|| -> Result<()> {
+            let tmp = crate::scratch()?;
+            let dir = tmp.path().canonicalize()?;
+            let result = trial(&dir, arg, case, &mut report);
+            tmp.close()?;
+            ensure!(!dir.try_exists()?, "recovery directory not removed");
+            result
+        })();
+        let status = match result {
+            Err(e) => {
+                report["error"] = json!(format!("{e:#}"));
+                "failed"
+            }
+            Ok(()) if report["uncovered"] == true => "uncovered",
+            Ok(()) => "passed",
+        };
+        complete &= status == "passed";
+        report["status"] = json!(status);
+        emit(report)?;
+    }
+    ensure!(complete, "{arg}: failed or uncovered recovery cases");
+    Ok(())
+}

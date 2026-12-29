@@ -1,8 +1,24 @@
 use serde_json::{Value, json};
 
 unsafe extern "C" {
+    #[cfg(feature = "selection")]
+    fn selection_fault(kind: u32);
+    #[cfg(feature = "selection")]
+    fn selection_hits() -> u64;
     fn selection_start();
     fn selection_stop(out: *mut u64);
+}
+
+#[cfg(feature = "selection")]
+pub fn arm_fault(kind: u32) {
+    // SAFETY: the recovery child calls this with a private scratch cwd.
+    unsafe { selection_fault(kind) }
+}
+
+#[cfg(feature = "selection")]
+pub fn fault_hits() -> u64 {
+    // SAFETY: reads a process-local atomic counter.
+    unsafe { selection_hits() }
 }
 
 pub fn reset() {
