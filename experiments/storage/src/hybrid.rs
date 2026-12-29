@@ -437,8 +437,22 @@ fn crash(hybrid: bool, after: bool) -> Result<Value> {
     let start = Instant::now();
     let index = audit(&dir, hybrid, 1, n, 2, &orphans)?;
     let audit_ns = start.elapsed().as_nanos();
-    // Remove the entire derived index, reopen and rebuild without it.
+    // Corrupt a real, disposable derived row first. A bad reachability
+    // index must fail the audit before any orphan reclamation is attempted.
     let path = dir.join("shared");
+    {
+        let db = OptimisticTxDatabase::builder(&path).open()?;
+        let kv = db.keyspace("kv", Default::default)?;
+        let mut tx = db.write_tx()?.durability(Some(PersistMode::SyncAll));
+        let key = index.keys().next().context("empty index")?;
+        tx.insert(&kv, key.as_bytes(), b"corrupt".as_slice());
+        tx.commit()??;
+    }
+    ensure!(
+        audit(&dir, hybrid, 1, n, 2, &orphans).is_err(),
+        "undetected index corruption"
+    );
+    // Remove the entire derived index, reopen and rebuild without it.
     {
         let db = OptimisticTxDatabase::builder(&path).open()?;
         let kv = db.keyspace("kv", Default::default)?;

@@ -373,6 +373,45 @@ mod tests {
     }
 
     #[test]
+    fn existing_object_ids_survive_both_wire_envelopes() -> Result<()> {
+        // Keep the authoritative encoded body, not a re-encoded projection.
+        let trace = crate::trace::Trace::generate_k(12, 1, 2, 2)?;
+        for mode in [Mode::Json, Mode::Buffa] {
+            let (mut tx, mut rx) = pair()?;
+            for (key, value) in &trace.changes[0][1].objects {
+                let bytes = match mode {
+                    Mode::Json => serde_json::to_vec(&(key, value))?,
+                    Mode::Buffa => wire::Row {
+                        key: key.clone(),
+                        value: value.clone(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                };
+                ensure!(bytes.len() < MAX_META);
+                tx.write_all(&bytes)?;
+                let mut data = vec![0; bytes.len()];
+                rx.read_exact(&mut data)?;
+                let (got, body): (String, Vec<u8>) = match mode {
+                    Mode::Json => serde_json::from_slice(&data)?,
+                    Mode::Buffa => {
+                        let row = wire::Row::decode_from_slice(&data)?;
+                        (row.key, row.value)
+                    }
+                };
+                let (kind, id) = got.split_once('/').context("missing object type")?;
+                let digest = Sha256::new()
+                    .chain_update(kind)
+                    .chain_update([0])
+                    .chain_update(&body)
+                    .finalize();
+                ensure!(format!("{digest:x}") == id && &got == key && &body == value);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn projections_over_loopback() -> Result<()> {
         let store = fixture();
         for query in [Query::History, Query::Partial, Query::Diff] {

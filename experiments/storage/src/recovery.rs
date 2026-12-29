@@ -124,6 +124,51 @@ fn write(mode: &str, case: Case) -> Result<()> {
     }
 }
 
+// Independent of prepare()/its row encoder: walk the published tip, validate
+// object addresses, then compare paths, input bytes and receipt transitions.
+fn verify_chain(rows: &Rows, ids: &[usize]) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use tabula_rasa::{Commit, Tip};
+    let get = |kind: &str, id: &str| -> Result<&[u8]> {
+        let bytes = rows
+            .get(&format!("{kind}/{id}"))
+            .context("missing object")?;
+        let digest = Sha256::new()
+            .chain_update(kind)
+            .chain_update([0])
+            .chain_update(bytes)
+            .finalize();
+        ensure!(format!("{digest:x}") == id, "object address mismatch");
+        Ok(bytes)
+    };
+    let mut tip: Tip = serde_json::from_slice(&rows["tip/w0"])?;
+    for (generation, &id) in ids.iter().enumerate().rev() {
+        let op = format!("w0-{id}");
+        ensure!(tip.generation == (generation + 1) as i64);
+        let c: Commit = serde_json::from_slice(get("commit", &tip.head)?)?;
+        ensure!(c.operation == op && c.parents.len() == usize::from(generation > 0));
+        let root: crate::record::Node = serde_json::from_slice(get("node", &c.snapshot)?)?;
+        ensure!(root.children.len() == 2 && root.file.is_none());
+        for path in *b"ab" {
+            let leaf: crate::record::Node =
+                serde_json::from_slice(get("node", &root.children[&path])?)?;
+            let file = leaf.file.context("missing leaf")?;
+            ensure!(
+                leaf.children.is_empty()
+                    && !file.executable
+                    && get("blob", &file.data)? == crate::contents(0, id, path)
+            );
+        }
+        let (old, next): (Option<Tip>, Tip) =
+            serde_json::from_slice(&rows[&format!("receipt/{op}")])?;
+        ensure!(next == tip && old.as_ref().map(|t| &t.head) == c.parents.first());
+        if let Some(parent) = old {
+            tip = parent;
+        }
+    }
+    Ok(())
+}
+
 fn verify(mode: &str, last: usize, uncertain: bool) -> Result<()> {
     ensure!(matches!(last, 2 | 3));
     let records = series()?;
@@ -146,7 +191,9 @@ fn verify(mode: &str, last: usize, uncertain: bool) -> Result<()> {
         actual.len(),
         expected.len()
     );
-    emit(json!({"recovered_rows":actual.len(),"last_present":!absent}))?;
+    let ids = [0, 1, last];
+    verify_chain(&actual, &ids[..if absent { 2 } else { 3 }])?;
+    emit(json!({"recovered_rows":actual.len(),"last_present":!absent,"chain_verified":true}))?;
 
     let mut writer = backend::workers(dir, mode, 1, 4, 100)?.remove(0);
     for (id, should_apply) in [(0, false), (1, false), (last, absent), (last, false)] {
@@ -167,7 +214,9 @@ fn verify(mode: &str, last: usize, uncertain: bool) -> Result<()> {
         emit(json!({"rejected":reason}))?;
     }
     drop(writer);
-    ensure!(backend::load(dir, mode)? == expected, "post-retry mismatch");
+    let final_rows = backend::load(dir, mode)?;
+    ensure!(final_rows == expected, "post-retry mismatch");
+    verify_chain(&final_rows, &ids)?;
     emit(json!({"verified_rows":expected.len()}))
 }
 

@@ -52,8 +52,17 @@ impl Trace {
         ensure!(workers * k <= files && files > 0);
         let tmp = scratch()?;
         let path_db = tmp.path().join("source");
-        let repo = Repo::init(&path_db)?;
+        drop(Repo::init(&path_db)?);
         let db = Connection::open(&path_db)?;
+        // The private fixture has no operations yet. Remove the random author
+        // from commit IDs so a separately prepared matrix slice is identical.
+        ensure!(
+            db.execute(
+                "UPDATE identity SET actor='0123456789abcdef0123456789abcdef'",
+                []
+            )? == 1
+        );
+        let repo = Repo::open(&path_db)?;
         // The fixture owns this append-only source. Capture the exact new blob,
         // radix node and commit bytes after each successful core operation.
         let mut high = 0i64;

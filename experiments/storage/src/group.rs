@@ -19,6 +19,7 @@ struct Inner {
     queue: Option<mpsc::SyncSender<Request>>,
     worker: Option<JoinHandle<()>>,
     stats: Arc<Mutex<Stats>>,
+    db: Option<OptimisticTxDatabase>,
 }
 
 impl Drop for Inner {
@@ -42,14 +43,14 @@ impl Group {
         match engine {
             "log-group" => {
                 let mut log = Log::open(path, "log", None)?;
-                Self::start(limit, wait, move |records| log.write_batch(records))
+                Self::start(limit, wait, None, move |records| log.write_batch(records))
             }
             "fjall-group" => {
                 let db = OptimisticTxDatabase::builder(path).open()?;
                 let space = db.keyspace("kv", Default::default)?;
                 // A recovered receipt may predate a failed sync.
                 db.persist(PersistMode::SyncAll)?;
-                Self::start(limit, wait, move |records| {
+                Self::start(limit, wait, Some(db.clone()), move |records| {
                     let mut tx = db.write_tx()?.durability(Some(PersistMode::SyncAll));
                     let mut results = Vec::with_capacity(records.len());
                     for record in records {
@@ -78,6 +79,7 @@ impl Group {
     fn start(
         limit: usize,
         wait: Duration,
+        db: Option<OptimisticTxDatabase>,
         mut commit: impl FnMut(&[Arc<Record>]) -> Result<Vec<Result<bool>>> + Send + 'static,
     ) -> Result<Self> {
         let (queue, rx) = mpsc::sync_channel::<Request>(limit);
@@ -129,6 +131,7 @@ impl Group {
             queue: Some(queue),
             worker: Some(worker),
             stats,
+            db,
         })))
     }
 
@@ -146,6 +149,8 @@ impl Group {
     pub fn stats(&self) -> Value {
         let stats = self.0.stats.lock().unwrap();
         json!({
+            "compactions_completed":self.0.db.as_ref().map(|db|db.inner().compactions_completed()),
+            "compaction_micros":self.0.db.as_ref().map(|db|db.inner().time_compacting().as_micros()),
             "batches": stats.sizes.values().sum::<usize>(),
             "batch_sizes": stats.sizes,
             "committed": stats.committed,
@@ -212,7 +217,7 @@ mod tests {
 
     #[test]
     fn failed_sync_stops_writer() -> Result<()> {
-        let group = Group::start(1, Duration::ZERO, |_| {
+        let group = Group::start(1, Duration::ZERO, None, |_| {
             Err(std::io::Error::other("sync failed").into())
         })?;
         let r = record(0, 0)?;

@@ -49,6 +49,8 @@ def execute(exe, spec, action, cwd):
 def trials(args):
     if args.phase == "pilot":
         shapes = [(4000, 2, 2, 4)]
+    elif args.phase == "sync":
+        shapes = [(40000, 2, 1, 32)]
     elif args.phase == "tune":
         shapes = [(40000, 2, w, 64) for w in (1, 16, 32)]
     elif args.phase == "scale":
@@ -67,7 +69,7 @@ def trials(args):
                 settings = [(1, 0)] + list(
                     itertools.product((4, 16, 32), (0, 100, 300))
                 )
-            elif mode in GROUPS and args.phase != "pilot":
+            elif mode in GROUPS and args.phase not in ("pilot", "sync"):
                 settings = [configs[mode]]
             else:
                 settings = [(16, 0)] if mode in GROUPS else [(1, 0)]
@@ -143,7 +145,9 @@ def run(args, save):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("bin", type=Path)
-    p.add_argument("phase", choices=["pilot", "tune", "common", "long", "scale"])
+    p.add_argument(
+        "phase", choices=["pilot", "sync", "tune", "common", "long", "scale"]
+    )
     p.add_argument("output", type=Path)
     p.add_argument("--width", type=int, choices=WIDTHS)
     p.add_argument("--modes", nargs="+", choices=MODES)
