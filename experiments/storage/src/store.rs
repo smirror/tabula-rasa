@@ -42,13 +42,23 @@ fn redb(path: &Path) -> Result<Arc<Database>> {
     Ok(Arc::new(db))
 }
 
+fn sqlite(path: &Path, mode: &str) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    if mode == "sqlite-full" {
+        db.pragma_update(None, "fullfsync", true)?;
+        let actual: i64 = db.query_row("PRAGMA fullfsync", [], |r| r.get(0))?;
+        ensure!(actual == 1, "SQLite fullfsync not enabled");
+    }
+    Ok(db)
+}
+
 pub fn workers(dir: &Path, mode: &str, w: usize) -> Result<Vec<Store>> {
     let shared = dir.join("shared");
     Ok(match mode {
-        "sqlite" => {
+        "sqlite" | "sqlite-full" => {
             let mut stores = Vec::new();
             for _ in 0..w {
-                let db = Connection::open(&shared)?;
+                let db = sqlite(&shared, mode)?;
                 db.busy_timeout(Duration::from_secs(15))?;
                 let journal: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
                 ensure!(journal == "wal");
@@ -137,8 +147,8 @@ pub fn load(dir: &Path, mode: &str, who: usize) -> Result<Rows> {
     let shared = dir.join("shared");
     let mut rows = Rows::new();
     match mode {
-        "sqlite" => {
-            let db = Connection::open(shared)?;
+        "sqlite" | "sqlite-full" => {
+            let db = sqlite(&shared, mode)?;
             let mut select = db.prepare("SELECT k,v FROM kv")?;
             for row in select.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
                 let (k, v) = row?;

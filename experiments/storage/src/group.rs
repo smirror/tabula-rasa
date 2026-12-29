@@ -185,7 +185,7 @@ mod tests {
                 writers.map(|w| w.join().unwrap())
             });
             let winner = results.iter().position(|r| matches!(r, Ok(true))).unwrap() / 2;
-            for (step, pair) in results.chunks_exact(2).enumerate() {
+            for (step, pair) in results.as_chunks::<2>().0.iter().enumerate() {
                 if step == winner {
                     assert!(matches!(
                         pair,

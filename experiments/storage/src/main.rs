@@ -1,13 +1,21 @@
 mod ancestry;
+#[cfg(feature = "selection")]
+mod backend;
 mod codec;
 #[cfg(feature = "selection")]
 mod group;
 mod history;
+#[cfg(feature = "selection")]
+mod hybrid;
 mod log;
 #[cfg(feature = "sync-meter")]
 mod meter;
 #[cfg(feature = "selection")]
 mod native;
+#[cfg(all(feature = "selection", p20_archive))]
+mod p20;
+#[cfg(all(feature = "selection", feature = "sync-meter"))]
+mod selection;
 #[cfg(feature = "sync-meter")]
 mod sync_probe;
 mod trace;
@@ -34,7 +42,10 @@ use std::{
 };
 use store::{COMPARISON, MODES, Store};
 
-const SCRATCH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/p9");
+const SCRATCH: &str = match option_env!("SELECTION_SCRATCH") {
+    Some(path) => path,
+    None => concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/p9"),
+};
 
 fn scratch() -> Result<tempfile::TempDir> {
     let parent = Path::new(SCRATCH);
@@ -232,6 +243,12 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "sync-meter")]
         [flag] if flag == "--sync-probe" => sync_probe::run(),
+        #[cfg(all(feature = "selection", feature = "sync-meter"))]
+        [flag, spec] if flag == "--selection" => selection::run(spec),
+        #[cfg(feature = "selection")]
+        [flag] if flag == "--hybrid" => hybrid::run(),
+        #[cfg(feature = "selection")]
+        [flag, spec] if flag == "--hybrid-child" => hybrid::child(spec),
         [flag] if flag == "--transport" => transport::run(),
         [flag, spec] if flag == "--transport-cell" => transport::cell(spec),
         [flag] if flag == "--tree" => trace::tree::run(),

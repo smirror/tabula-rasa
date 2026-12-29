@@ -2,6 +2,11 @@ use prost::Message;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=wire.proto");
+    println!("cargo:rustc-check-cfg=cfg(p20_archive)");
+    println!("cargo:rerun-if-env-changed=SELECTION_P20");
+    if std::env::var("SELECTION_P20").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=p20_archive");
+    }
     println!("cargo:rerun-if-changed=src/sync_meter.c");
     if cfg!(feature = "sync-meter") {
         use std::{env, process::Command};

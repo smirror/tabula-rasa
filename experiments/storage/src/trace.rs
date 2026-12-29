@@ -13,11 +13,12 @@ use tabula_rasa::{Change, File, Repo, Tip};
 
 pub mod tree;
 
-struct Trace {
-    seed: Record,
-    branches: Vec<Record>,
-    changes: Vec<Vec<Record>>,
-    files: usize,
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Trace {
+    pub seed: Record,
+    pub branches: Vec<Record>,
+    pub changes: Vec<Vec<Record>>,
+    pub files: usize,
 }
 
 fn path(i: usize) -> String {
@@ -44,6 +45,11 @@ fn transaction(
 
 impl Trace {
     fn generate(files: usize, workers: usize, steps: usize) -> Result<Self> {
+        Self::generate_k(files, workers, steps, 2)
+    }
+
+    pub(crate) fn generate_k(files: usize, workers: usize, steps: usize, k: usize) -> Result<Self> {
+        ensure!(workers * k <= files && files > 0);
         let tmp = scratch()?;
         let path_db = tmp.path().join("source");
         let repo = Repo::init(&path_db)?;
@@ -93,13 +99,13 @@ impl Trace {
             for i in 0..steps {
                 let value =
                     |p: &str| File::plain(format!("{p}:worker-{who:02}:{i:06}\n").into_bytes());
-                let edits =
-                    [path(2 * who), path(2 * who + 1)].map(|p| Change::Put(p.clone(), value(&p)));
+                let edits = (k * who..k * (who + 1))
+                    .map(path)
+                    .map(|p| Change::Put(p.clone(), value(&p)))
+                    .collect();
                 let request = format!("{task}-{i}");
                 let next =
-                    repo.record_fast(&task, &tip, edits.into(), &request, "measure", |p| {
-                        Ok(value(p))
-                    })?;
+                    repo.record_fast(&task, &tip, edits, &request, "measure", |p| Ok(value(p)))?;
                 let objects = delta()?;
                 ensure!(objects.contains_key(&format!("commit/{}", next.head)));
                 series.push(transaction(&task, &request, Some(&tip), &next, objects)?);
