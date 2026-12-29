@@ -7,7 +7,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    env, fs,
+    env,
+    ffi::CString,
+    fs,
     io::{self, Read, Seek, Write},
     os::unix::process::ExitStatusExt,
     path::Path,
@@ -43,6 +45,7 @@ impl Case {
 #[derive(Serialize, Deserialize)]
 enum Action {
     Write(Case),
+    Retry { last: usize },
     Verify { last: usize, uncertain: bool },
 }
 
@@ -112,10 +115,11 @@ fn write(mode: &str, case: Case) -> Result<()> {
             meter::arm_fault(case.fault());
             let result = writers[0].write(&records[2]);
             let hits = meter::fault_hits();
+            let short_writes = meter::short_writes();
             meter::arm_fault(0);
             let event = match result {
-                Ok(new) => json!({"ack":2,"new":new,"hits":hits}),
-                Err(e) => json!({"error":format!("{e:#}"),"hits":hits}),
+                Ok(new) => json!({"ack":2,"new":new,"hits":hits,"short_writes":short_writes}),
+                Err(e) => json!({"error":format!("{e:#}"),"hits":hits,"short_writes":short_writes}),
             };
             emit(event)?;
             // Do not let close/checkpoint hide an incomplete write.
@@ -169,7 +173,7 @@ fn verify_chain(rows: &Rows, ids: &[usize]) -> Result<()> {
     Ok(())
 }
 
-fn verify(mode: &str, last: usize, uncertain: bool) -> Result<()> {
+fn verify(mode: &str, last: usize, audit: Option<bool>) -> Result<()> {
     ensure!(matches!(last, 2 | 3));
     let records = series()?;
     let cwd = env::current_dir()?;
@@ -182,38 +186,51 @@ fn verify(mode: &str, last: usize, uncertain: bool) -> Result<()> {
     };
     apply(&mut expected, &records[0]);
     apply(&mut expected, &records[1]);
-    let actual = backend::load(dir, mode)?;
-    let absent = uncertain && actual == expected;
+    let seed = expected.clone();
     apply(&mut expected, &records[last]);
-    ensure!(
-        absent || actual == expected,
-        "restart mismatch: {} rows; expected {} with final request",
-        actual.len(),
-        expected.len()
-    );
     let ids = [0, 1, last];
-    verify_chain(&actual, &ids[..if absent { 2 } else { 3 }])?;
-    emit(json!({"recovered_rows":actual.len(),"last_present":!absent,"chain_verified":true}))?;
+    if let Some(uncertain) = audit {
+        let actual = backend::load(dir, mode)?;
+        let absent = uncertain && actual == seed;
+        ensure!(
+            absent || actual == expected,
+            "restart mismatch: {} rows; expected {} with final request",
+            actual.len(),
+            expected.len()
+        );
+        verify_chain(&actual, &ids[..if absent { 2 } else { 3 }])?;
+        emit(json!({"recovered_rows":actual.len(),"last_present":!absent,"chain_verified":true}))?;
 
-    let mut writer = backend::workers(dir, mode, 1, 4, 100)?.remove(0);
-    for (id, should_apply) in [(0, false), (1, false), (last, absent), (last, false)] {
-        let new = writer.write(&records[id])?;
-        emit(json!({"retry":id,"new":new}))?;
-        ensure!(new == should_apply, "unexpected retry result");
+        let mut writer = backend::workers(dir, mode, 1, 4, 100)?.remove(0);
+        for (id, should_apply) in [(0, false), (1, false), (last, absent), (last, false)] {
+            let new = writer.write(&records[id])?;
+            emit(json!({"retry":id,"new":new}))?;
+            ensure!(new == should_apply, "unexpected retry result");
+        }
+        let reused = Arc::new(prepare(0, 0, 2, None, |_| Ok(vec![42]))?.0);
+        for (request, reason) in [
+            (&records[5 - last], "stale tip"),
+            (&reused, "request ID reused"),
+        ] {
+            let error = writer
+                .write(request)
+                .err()
+                .context("invalid request accepted")?;
+            ensure!(error.to_string() == reason, "expected {reason}: {error:#}");
+            emit(json!({"rejected":reason}))?;
+        }
+        drop(writer);
+    } else {
+        // No load or preliminary replay: opening a store can repair or sync it.
+        meter::reset();
+        let mut writer = backend::workers(dir, mode, 1, 4, 100)?.remove(0);
+        let result = writer.write(&records[last]);
+        let sync = meter::snapshot();
+        emit(json!({"retry":last,"new":result.as_ref().ok(),
+            "sync_window":"before_writer_open_through_retry_before_drop", "sync":sync}))?;
+        result?;
+        drop(writer);
     }
-    let reused = Arc::new(prepare(0, 0, 2, None, |_| Ok(vec![42]))?.0);
-    for (request, reason) in [
-        (&records[5 - last], "stale tip"),
-        (&reused, "request ID reused"),
-    ] {
-        let error = writer
-            .write(request)
-            .err()
-            .context("invalid request accepted")?;
-        ensure!(error.to_string() == reason, "expected {reason}: {error:#}");
-        emit(json!({"rejected":reason}))?;
-    }
-    drop(writer);
     let final_rows = backend::load(dir, mode)?;
     ensure!(final_rows == expected, "post-retry mismatch");
     verify_chain(&final_rows, &ids)?;
@@ -242,7 +259,8 @@ fn child(arg: &str) -> Result<()> {
             );
             write(mode, case)
         }
-        Action::Verify { last, uncertain } => verify(mode, last, uncertain),
+        Action::Retry { last } => verify(mode, last, None),
+        Action::Verify { last, uncertain } => verify(mode, last, Some(uncertain)),
     }
 }
 
@@ -367,8 +385,11 @@ fn trial(dir: &Path, mode: &str, case: Case, report: &mut Value) -> Result<()> {
                 let response = &events[3];
                 let hits = response["hits"].as_u64().context("missing hit count")?;
                 let ack = response["ack"] == 2;
-                uncovered = hits == 0;
-                invalid_response = if uncovered {
+                let short_writes = response["short_writes"]
+                    .as_u64()
+                    .context("missing short write count")?;
+                uncovered = hits == 0 || (case == Case::ShortWrite && short_writes == 0);
+                invalid_response = if hits == 0 {
                     !ack || response["new"] != true
                 } else {
                     case == Case::KillSync || ack || !response["error"].is_string()
@@ -379,22 +400,53 @@ fn trial(dir: &Path, mode: &str, case: Case, report: &mut Value) -> Result<()> {
     };
     report["uncovered"] = json!(uncovered);
     report["invalid_response"] = json!(invalid_response);
-    ensure!(
-        !launch(
-            dir,
-            mode,
-            Action::Verify { last, uncertain },
-            &mut report["audit"]
-        )?,
-        "audit stopped"
+    // The writer is reaped. Clone every entry (including WAL/sidecars) before
+    // either reader opens the database. Never fall back to auditing in place.
+    let copy = crate::scratch()?;
+    let audit_dir = copy.path().canonicalize()?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let src = CString::new(entry.path().as_os_str().as_encoded_bytes())?;
+        let dst = CString::new(
+            audit_dir
+                .join(entry.file_name())
+                .as_os_str()
+                .as_encoded_bytes(),
+        )?;
+        // SAFETY: both paths are live NUL-terminated strings in private scratch dirs.
+        if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error()).context("clone recovery audit store");
+        }
+    }
+    report["audit_source"] = json!("closed_store_clone_before_first_open");
+    let retry = launch(dir, mode, Action::Retry { last }, &mut report["first_open"]);
+    let audit = launch(
+        &audit_dir,
+        mode,
+        Action::Verify { last, uncertain },
+        &mut report["audit"],
     );
-    let verified = report["audit"]["events"]
-        .as_array()
-        .and_then(|events| events.last())
-        .and_then(|v| v["verified_rows"].as_u64());
+    copy.close()?;
+    ensure!(!audit_dir.try_exists()?, "audit directory not removed");
+    ensure!(!retry?, "first-open retry stopped");
+    ensure!(!audit?, "audit stopped");
+    for check in ["first_open", "audit"] {
+        let verified = report[check]["events"]
+            .as_array()
+            .and_then(|events| events.last())
+            .and_then(|v| v["verified_rows"].as_u64());
+        ensure!(
+            verified.is_some_and(|n| n > 0),
+            "missing final {check} evidence"
+        );
+    }
+    let first = &report["first_open"]["events"][0];
+    let present = report["audit"]["events"][0]["last_present"]
+        .as_bool()
+        .context("missing audit state")?;
     ensure!(
-        verified.is_some_and(|n| n > 0),
-        "missing final audit evidence"
+        first["retry"] == last && first["new"] == !present && first["sync"].is_object(),
+        "first-open retry disagrees with audit or lacks sync evidence"
     );
     ensure!(
         !invalid_response,

@@ -246,6 +246,14 @@ fn main() -> Result<()> {
         #[cfg(feature = "sync-meter")]
         [flag] if flag == "--sync-probe" => sync_probe::run(),
         #[cfg(all(feature = "selection", feature = "sync-meter"))]
+        [flag] if flag == "--selection-info" => {
+            println!(
+                "{}",
+                json!({"p20_archive": cfg!(p20_archive), "modes": backend::MODES, "sync_meter": true})
+            );
+            Ok(())
+        }
+        #[cfg(all(feature = "selection", feature = "sync-meter"))]
         [flag, spec] if flag == "--selection" => selection::run(spec),
         #[cfg(all(feature = "selection", feature = "sync-meter"))]
         [flag, spec] if flag == "--recovery" => recovery::run(spec),

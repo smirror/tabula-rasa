@@ -193,10 +193,10 @@ impl Spec {
                 .collect::<Vec<_>>()
         };
         let before = stats(&writers);
-        let (time, samples, windows, meters, disk, cpu, peak) = thread::scope(
+        let (time, samples, writer_elapsed, windows, meters, disk, cpu, peak) = thread::scope(
             |scope| -> Result<_> {
                 let mut jobs = vec![];
-                for (who, (writer, series)) in writers.iter_mut().zip(&changes).enumerate() {
+                for (writer, series) in writers.iter_mut().zip(&changes) {
                     jobs.push(scope.spawn(move || -> Result<_> {
                         let mut samples = Vec::with_capacity(series.len());
                         barrier.wait();
@@ -208,8 +208,7 @@ impl Spec {
                             ensure!(writer.write(r)?, "unexpected replay");
                             last = Instant::now();
                             samples.push((last - now).as_nanos() as u64);
-                            if who == 0 && series.len() >= 4096 && samples.len().is_multiple_of(256)
-                            {
+                            if series.len() >= 4096 && samples.len().is_multiple_of(256) {
                                 windows.push((last, samples.len(), writer.stats(), usage()?.0));
                             }
                         }
@@ -226,10 +225,12 @@ impl Spec {
                 let mut samples = vec![];
                 let mut last = start;
                 let mut windows = vec![];
-                for job in jobs {
+                let mut writer_elapsed = vec![];
+                for (who, job) in jobs.into_iter().enumerate() {
                     let (end, times, observations) = job.join().expect("writer panic")?;
+                    writer_elapsed.push((end - start).as_nanos());
                     for (stamp, step, stats, bytes) in observations {
-                        windows.push(json!({"writer0_step":step,"ns":(stamp-start).as_nanos(),"stats":stats,"device_bytes":bytes-disk0}));
+                        windows.push(json!({"writer":who,"step":step,"ns":(stamp-start).as_nanos(),"stats":stats,"device_bytes":bytes-disk0}));
                     }
                     last = last.max(end);
                     samples.push(times);
@@ -239,6 +240,7 @@ impl Spec {
                 Ok((
                     (last - start).as_nanos(),
                     samples,
+                    writer_elapsed,
                     windows,
                     meters,
                     disk - disk0,
@@ -254,7 +256,7 @@ impl Spec {
         sorted.sort_unstable();
         let percentile = |p: usize| sorted[(sorted.len() * p).div_ceil(100) - 1];
         Ok(
-            json!({"samples_ns":samples,"windows":windows,"elapsed_ns":time,"records":sorted.len(),"per_s":1e9*sorted.len() as f64/time as f64,
+            json!({"samples_ns":samples,"writer_elapsed_ns":writer_elapsed,"windows":windows,"elapsed_ns":time,"records":sorted.len(),"per_s":1e9*sorted.len() as f64/time as f64,
             "p50_ns":percentile(50),"p95_ns":percentile(95),"p99_ns":percentile(99),"max_ns":percentile(100),
             "setup_us":setup_us,"meter":meters,"before":before,"after":after,"logical_bytes":logical,"device_bytes":disk,
             "cpu_us":cpu,"peak_rss_bytes":peak,"bytes":bytes,"allocated_bytes":allocated}),

@@ -5,6 +5,8 @@ unsafe extern "C" {
     fn selection_fault(kind: u32);
     #[cfg(feature = "selection")]
     fn selection_hits() -> u64;
+    #[cfg(feature = "selection")]
+    fn selection_short_writes() -> u64;
     fn selection_start();
     fn selection_stop(out: *mut u64);
 }
@@ -21,8 +23,14 @@ pub fn fault_hits() -> u64 {
     unsafe { selection_hits() }
 }
 
+#[cfg(feature = "selection")]
+pub fn short_writes() -> u64 {
+    // SAFETY: reads a process-local atomic counter.
+    unsafe { selection_short_writes() }
+}
+
 pub fn reset() {
-    // SAFETY: process-wide atomic counters only. One run per process at a time.
+    // SAFETY: process-wide counters. One run per process at a time.
     unsafe { selection_start() }
 }
 

@@ -1,4 +1,4 @@
-"""Build the archived P20 comparison; redirect stdout to keep the JSON build record."""
+"""Build the archived P20 comparison and emit the adjacent .build.json record."""
 
 import argparse
 import difflib
@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 import tomllib
@@ -48,7 +49,7 @@ def stage(root):
     shutil.copytree(
         STORAGE, storage, ignore=shutil.ignore_patterns("target", "__pycache__")
     )
-    return storage
+    return storage, hashlib.sha256(data).hexdigest()
 
 
 def root_deps(lock):
@@ -86,16 +87,86 @@ def prepare_lock(root, storage):
     )
 
 
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def source_digest(root):
+    # Include the patched archive and checkout overlay, even for uncommitted inputs.
+    files = {
+        str(path.relative_to(root)): digest(path)
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+    return hashlib.sha256(json.dumps(files).encode()).hexdigest()
+
+
+def meter_dependency(binary):
+    listing = subprocess.check_output(
+        ["/usr/bin/otool", "-L", binary], text=True, timeout=30
+    )
+    names = (
+        line.lstrip().rpartition(" (compatibility version ")[0]
+        for line in listing.splitlines()[1:]
+    )
+    (meter,) = [
+        name
+        for name in names
+        if name.endswith(("/libselection_meter.dylib", ".meter.dylib"))
+    ]
+    return meter
+
+
+def copy_new(src, dst, cleanup):
+    with src.open("rb") as reader, dst.open("xb") as writer:
+        cleanup.callback(dst.unlink, missing_ok=True)
+        shutil.copyfileobj(reader, writer)
+        os.fchmod(writer.fileno(), os.fstat(reader.fileno()).st_mode & 0o777)
+
+
+def install(output, meter, cleanup):
+    binary = TARGET / "release/p9-storage"
+    copy_new(binary, output, cleanup)
+    old = Path(meter_dependency(output))
+    if (
+        old.name != "libselection_meter.dylib"
+        or not old.is_absolute()
+        or not old.resolve().is_relative_to((TARGET / "release/build").resolve())
+    ):
+        raise ValueError(f"unexpected meter location: {old}")
+    copy_new(old, meter, cleanup)
+    new = f"@executable_path/{meter.name}"
+    for command in (
+        ["/usr/bin/install_name_tool", "-change", old, new, output],
+        ["/usr/bin/codesign", "--force", "--sign", "-", output],
+    ):
+        subprocess.run(command, check=True, stdout=subprocess.PIPE, timeout=30)
+    if meter_dependency(output) != new:
+        raise ValueError("meter relocation failed")
+    info = subprocess.check_output([output, "--selection-info"], timeout=30)
+    if json.loads(info).get("p20_archive") is not True:
+        raise ValueError("not a P20 archive build")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new P20 executable path")
     output = parser.parse_args().output.absolute()
-    if os.path.lexists(output) or not output.parent.is_dir():
-        parser.error("output must be a new file in an existing directory")
+    meter = Path(f"{output}.meter.dylib")
+    record = Path(f"{output}.build.json")
+    if not output.parent.is_dir() or any(
+        os.path.lexists(path) for path in (output, meter, record)
+    ):
+        parser.error("output and sidecars must be new files in an existing directory")
+    source_commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=30
+    ).strip()
     with tempfile.TemporaryDirectory(prefix="p20-", dir=TARGET.parent) as tmp:
         root = Path(tmp)
-        storage = stage(root)
+        storage, archive_sha256 = stage(root)
         diff = prepare_lock(root, storage)
+        source_sha256 = source_digest(root)
         lock = (storage / "Cargo.lock").read_bytes()
         env = dict(
             os.environ,
@@ -123,23 +194,28 @@ def main():
         )
         if (storage / "Cargo.lock").read_bytes() != lock:
             raise ValueError("lock changed during build")
-        binary = TARGET / "release/p9-storage"
-        with binary.open("rb") as src, output.open("xb") as dst:
-            shutil.copyfileobj(src, dst)
-            os.fchmod(dst.fileno(), binary.stat().st_mode & 0o777)
-        with output.open("rb") as exe:
-            digest = hashlib.file_digest(exe, "sha256").hexdigest()
-        print(
-            json.dumps(
-                {
-                    "root": PIN,
-                    "output": str(output),
-                    "sha256": digest,
-                    "lock_sha256": hashlib.sha256(lock).hexdigest(),
-                    "lock_diff": diff,
-                }
-            )
+    with ExitStack() as cleanup:
+        install(output, meter, cleanup)
+        result = json.dumps(
+            {
+                "root": PIN,
+                "archive_sha256": archive_sha256,
+                "source_commit": source_commit,
+                "source_sha256": source_sha256,
+                "output": str(output),
+                "sha256": digest(output),
+                "meter_path": str(meter),
+                "meter_sha256": digest(meter),
+                "lock": lock.decode(),
+                "lock_sha256": hashlib.sha256(lock).hexdigest(),
+                "lock_diff": diff,
+            }
         )
+        with record.open("x") as f:
+            cleanup.callback(record.unlink, missing_ok=True)
+            f.write(result + "\n")
+        cleanup.pop_all()
+    print(result)
 
 
 if __name__ == "__main__":

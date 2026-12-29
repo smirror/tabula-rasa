@@ -12,6 +12,11 @@ import tempfile
 import time
 from pathlib import Path
 
+if __package__:
+    from . import p20_build
+else:
+    import p20_build
+
 ROOT = Path(__file__).resolve().parents[2]
 TMP = ROOT / "target/p9"
 MODES = [
@@ -28,6 +33,9 @@ MODES = [
 ]
 GROUPS = ("fjall-group", "log-group")
 WIDTHS = (1, 4, 8, 16, 32)
+ACTION_TIMEOUT = 3600  # Allow a full W32 stress cell, but bound stalled writers.
+LOCK = Path(__file__).with_name("Cargo.lock")
+P20_ROOT = p20_build.PIN
 
 
 def digest(path):
@@ -35,15 +43,85 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def output(command, cwd=ROOT, timeout=30):
+    return subprocess.run(
+        command, cwd=cwd, capture_output=True, text=True, check=True, timeout=timeout
+    ).stdout
+
+
+def object_row(text):
+    row = json.loads(text)
+    if not isinstance(row, dict):
+        raise TypeError("expected a JSON object")
+    return row
+
+
+def archived_lock():
+    # p20_build stages the checkout storage lock with the pinned root dependencies.
+    pinned = output(["git", "--no-replace-objects", "show", f"{P20_ROOT}:Cargo.lock"])
+    marker = 'name = "tabula-rasa"\n'
+    before, package = LOCK.read_text().split(marker)
+    _, after = package.split("\n]", 1)
+    archived, _ = pinned.split(marker)[1].split("\n]", 1)
+    lock = before + marker + archived + "\n]" + after
+    return hashlib.sha256(lock.encode()).hexdigest()
+
+
+def provenance(args):
+    info = object_row(output([args.bin, "--selection-info"]))
+    if not isinstance(info.get("p20_archive"), bool):
+        raise TypeError("missing or invalid p20_archive capability")
+    if "p20" in args.modes and not info["p20_archive"]:
+        raise ValueError("p20 requires an archived binary")
+    binary = digest(args.bin)
+    dependency = p20_build.meter_dependency(args.bin)
+    if info["p20_archive"]:
+        build = object_row(Path(str(args.bin) + ".build.json").read_text())
+        meter = Path(build["meter_path"])
+        if (
+            dependency != f"@executable_path/{meter.name}"
+            or meter.parent.resolve() != args.bin.parent
+        ):
+            raise ValueError("P20 linked meter mismatch")
+        lock = (
+            hashlib.sha256(build["lock"].encode()).hexdigest()
+            if isinstance(build.get("lock"), str)
+            else archived_lock()
+        )
+        if (
+            build["root"] != P20_ROOT
+            or build["sha256"] != binary
+            or build["lock_sha256"] != lock
+        ):
+            raise ValueError("P20 build provenance mismatch")
+    else:
+        meter = Path(dependency)
+        if not meter.is_absolute() or meter.name != "libselection_meter.dylib":
+            raise ValueError("unresolved selection meter path")
+        lock = digest(LOCK)
+    meter_hash = digest(meter)
+    row = {
+        "selection_info": info,
+        "bin_sha256": binary,
+        "meter_path": str(meter),
+        "meter_sha256": meter_hash,
+        "lock": lock,
+        "lock_sha256": lock,
+    }
+    if info["p20_archive"]:
+        if build["meter_sha256"] != meter_hash:
+            raise ValueError("P20 meter hash mismatch")
+        row["root"] = build["root"]
+        row["build"] = build
+    return row
+
+
 def execute(exe, spec, action, cwd):
-    p = subprocess.run(
-        [exe, "--selection", json.dumps(dict(spec, action=action))],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return json.loads(p.stdout)
+    command = [exe, "--selection", json.dumps(dict(spec, action=action))]
+    row = object_row(output(command, cwd, ACTION_TIMEOUT))
+    if not isinstance(row.get("sha256"), str) or not row["sha256"]:
+        raise ValueError("missing input hash")
+    return row
 
 
 def trials(args):
@@ -60,12 +138,16 @@ def trials(args):
     else:
         shapes = [(40000, 2, w, 448) for w in WIDTHS]
     configs = json.loads(args.settings.read_text()) if args.settings else {}
+    modes = args.modes
+    if args.phase == "tune":
+        modes = list(dict.fromkeys(modes))
+        modes += [mode.removesuffix("-group") for mode in modes]
     for n, k, w, steps in shapes:
         if args.width and w != args.width:
             continue
         cases = []
-        for mode in args.modes:
-            if args.phase == "tune":
+        for mode in modes:
+            if args.phase == "tune" and mode in GROUPS:
                 settings = [(1, 0)] + list(
                     itertools.product((4, 16, 32), (0, 100, 300))
                 )
@@ -94,8 +176,17 @@ def scratch():
     return tempfile.TemporaryDirectory(prefix="storage-tmp-", dir=TMP)
 
 
-def run(args, save):
+def check_space():
+    if shutil.disk_usage(TMP).free < 20 * 1024**3:
+        raise OSError("low scratch space")
+
+
+def run(args, save, context):
     for cases in trials(args):
+        context.clear()
+        context.update(action="preflight", spec=cases[0])
+        check_space()
+        context.update(action="prepare")
         with scratch() as fixture:
             meta = execute(args.bin, cases[0], "prepare", fixture)
             save(dict(event="fixture", spec=cases[0], **meta))
@@ -108,8 +199,9 @@ def run(args, save):
                     else cases[1:] + cases[:1]
                 )
                 for spec in order:
-                    if shutil.disk_usage(TMP).free < 20 * 1024**3:
-                        raise RuntimeError("low scratch space")
+                    context.clear()
+                    context.update(action="preflight", spec=spec, round=rnd)
+                    check_space()
                     t = time.monotonic()
                     save(
                         {
@@ -119,16 +211,25 @@ def run(args, save):
                             "load": os.getloadavg(),
                         }
                     )
+                    context.update(action="measure")
                     with scratch() as cell:
                         os.link(Path(fixture) / "input", Path(cell) / "input")
                         record = execute(args.bin, spec, "measure", cell)
+                        context.update(action="audit", measure=record)
                         audit = execute(args.bin, spec, "audit", cell)
+                        context.update(action="verify", audit=audit)
                         if not (
-                            audit["verified"]
+                            audit["verified"] is True
                             and record["sha256"] == audit["sha256"] == meta["sha256"]
                             and record["records"] == spec["w"] * spec["steps"]
-                            and [len(s) for s in record["samples_ns"]]
-                            == [spec["steps"]] * spec["w"]
+                            and isinstance(record["samples_ns"], list)
+                            and len(record["samples_ns"]) == spec["w"]
+                            and all(
+                                isinstance(s, list)
+                                and len(s) == spec["steps"]
+                                and all(type(ns) is int and ns >= 0 for ns in s)
+                                for s in record["samples_ns"]
+                            )
                         ):
                             raise ValueError("cell verification failed")
                         save(
@@ -140,6 +241,50 @@ def run(args, save):
                                 **(record | audit),
                             )
                         )
+
+
+def collect(args, save):
+    context = {"action": "provenance"}
+    try:
+        args.bin = args.bin.resolve(strict=True)
+        identity = provenance(args)
+        save(
+            {
+                "event": "run",
+                "os": platform.platform(),
+                "phase": args.phase,
+                **identity,
+                "commit": output(["git", "rev-parse", "HEAD"]).strip(),
+                "timeout_s": ACTION_TIMEOUT,
+                "started": time.time(),
+            }
+        )
+        context.update(action="preflight")
+        TMP.mkdir(parents=True, exist_ok=True)
+        run(args, save, context)
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        KeyError,
+        TypeError,
+        IndexError,
+    ) as e:
+        failure = dict(
+            event="failure", **context, error=type(e).__name__, message=str(e)[-1000:]
+        )
+        if isinstance(e, subprocess.TimeoutExpired):
+            failure["timeout_s"] = e.timeout
+        if isinstance(e, subprocess.CalledProcessError):
+            failure["code"] = e.returncode
+        if isinstance(e, (subprocess.TimeoutExpired, subprocess.CalledProcessError)):
+            stderr = e.stderr or ""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode(errors="replace")
+            failure["stderr"] = stderr[-3000:]
+        save(failure)
+        raise SystemExit(failure["message"]) from e
+    save({"event": "end", "finished": time.time()})
 
 
 def main():
@@ -156,7 +301,6 @@ def main():
         "--settings", type=Path, help="selected group settings: mode -> [limit,wait_us]"
     )
     args = p.parse_args()
-    args.bin = args.bin.resolve(strict=True)
     args.modes = args.modes or (GROUPS if args.phase == "tune" else MODES)
     args.layout = {"both": [False, True], "shared": [False], "independent": [True]}[
         args.layout or ("shared" if args.phase in ("tune", "long") else "both")
@@ -167,31 +311,12 @@ def main():
         p.error("tuning requires shared group writers")
     if not list(trials(args)):
         p.error("no matching cells")
-    TMP.mkdir(parents=True, exist_ok=True)
     with args.output.open("x") as f:
 
         def save(row):
             print(json.dumps(row, separators=(",", ":")), file=f, flush=True)
 
-        save(
-            {
-                "event": "run",
-                "os": platform.platform(),
-                "phase": args.phase,
-                "bin_sha256": digest(args.bin),
-                "commit": subprocess.check_output(
-                    ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
-                ).strip(),
-                "lock": digest(Path(__file__).with_name("Cargo.lock")),
-                "started": time.time(),
-            }
-        )
-        try:
-            run(args, save)
-        except subprocess.CalledProcessError as e:
-            save({"event": "failure", "code": e.returncode, "stderr": e.stderr[-3000:]})
-            raise SystemExit(e.stderr[-1000:]) from e
-        save({"event": "end", "finished": time.time()})
+        collect(args, save)
 
 
 if __name__ == "__main__":
