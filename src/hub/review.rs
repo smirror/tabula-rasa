@@ -201,6 +201,13 @@ impl Repo {
             decisions.insert(path, owner);
         }
         claimed.extend(decisions.iter().map(|(p, r)| (*p, *r)));
+        // A legacy store may have no authenticated admission records. Do
+        // not manufacture them from client metadata or a later resubmission.
+        let recorded: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_deliveries')",
+            [],
+            |row| row.get(0),
+        )?;
         for sub in &c.submissions {
             // A server-attributed answer or a direct non-moving edit can
             // justify correction, but neither can override peer ownership.
@@ -209,38 +216,74 @@ impl Repo {
                 .iter()
                 .filter_map(|(path, owner)| (*owner == &sub.request).then_some(*path))
                 .collect();
-            // Count every possible contributor, including a branch which
-            // introduced this value *before* its last edit. Only the right to
-            // correct is limited to an unambiguous final step.
+            // Trace only an unbroken, server-attributed offline series.
+            // In particular, a matching author label, a second push or the
+            // right to submit an existing head does not confer edit rights.
+            let sender = format!("hub/{}", self.managed_owner(sub)?);
+            let mut pending = BTreeMap::new();
             for &path in &inputs {
-                if entry(&sub.source, &source.snapshot, path)? == final_entry(path)?
-                    && let Some(other) = claimed.insert(path, &sub.request)
+                let value = entry(&sub.source, &source.snapshot, path)?;
+                if value != final_entry(path)? {
+                    continue;
+                }
+                // Count even duplicates and inherited values as potential
+                // contributors, not as permission to correct that path.
+                if let Some(other) = claimed.insert(path, &sub.request)
                     && other != &sub.request
                 {
                     ambiguous.insert(path);
                 }
+                if !decisions.contains_key(path)
+                    && value != entry(&c.expected.head, &published, path)?
+                    && (value.is_none()
+                        || self.file_identity(&sub.source, path)?.file_id
+                            == self.file_identity(&c.head, path)?.file_id)
+                {
+                    pending.insert(path, value);
+                }
             }
-            if let [parent] = source.parents.as_slice()
-                && source.renames.as_deref() == Some(&[])
-                && source.origin == crate::Origin::Ordinary
-            {
-                let base = self.commit(parent)?.snapshot;
-                for &path in &inputs {
-                    let value = entry(&sub.source, &source.snapshot, path)?;
-                    let old = entry(parent, &base, path)?;
-                    if value != old
-                        && old == entry(&c.expected.head, &published, path)?
-                        && value == final_entry(path)?
-                        && (old.is_none()
+            let mut version = sub.source.clone();
+            let mut step = source;
+            while recorded && !pending.is_empty() && version != c.expected.head {
+                let [parent] = step.parents.as_slice() else {
+                    break;
+                };
+                let owned: bool = self
+                    .db
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM hub_deliveries WHERE version=? AND sender=?)",
+                    )?
+                    .query_row(params![version, sender], |row| row.get(0))?;
+                if !owned || step.origin != crate::Origin::Ordinary {
+                    break;
+                }
+                let Some(moves) = &step.renames else { break };
+                for (from, to) in moves {
+                    pending.remove(from);
+                    pending.remove(to);
+                }
+                let previous = self.commit(parent)?;
+                let mut stop = Vec::new();
+                for (&path, value) in &pending {
+                    let old = entry(parent, &previous.snapshot, path)?;
+                    if old == entry(&c.expected.head, &published, path)? {
+                        if old.is_none()
                             || self.file_identity(parent, path)?.file_id
-                                == self.file_identity(&c.expected.head, path)?.file_id)
-                        && (value.is_none()
-                            || self.file_identity(&sub.source, path)?.file_id
-                                == self.file_identity(&c.head, path)?.file_id)
-                    {
-                        scope.insert(path);
+                                == self.file_identity(&c.expected.head, path)?.file_id
+                        {
+                            scope.insert(path);
+                        }
+                        stop.push(path);
+                    } else if old.is_some() != value.is_some() {
+                        // Don't walk through deletion/recreation boundaries.
+                        stop.push(path);
                     }
                 }
+                for path in stop {
+                    pending.remove(path);
+                }
+                version = parent.clone();
+                step = previous;
             }
             scopes.push((&sub.request, scope));
         }

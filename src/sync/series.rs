@@ -352,6 +352,16 @@ impl Repo {
     ) -> Result<()> {
         let tx = self.write()?;
         self.check_epoch(epoch)?;
+        // Only the managed transport binds a sender to a principal. Record
+        // first admission atomically with the series, never an author string
+        // or a later retransmission of someone else's immutable version.
+        let managed = self.hub_guard.get().is_some();
+        if managed {
+            self.db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS hub_deliveries(
+                version TEXT PRIMARY KEY, sender TEXT NOT NULL) WITHOUT ROWID;",
+            )?;
+        }
         let mut children = BTreeMap::<&str, Vec<&Id>>::new();
         for (id, step) in &series.steps {
             let [parent] = &step.commit.parents[..] else {
@@ -373,6 +383,14 @@ impl Repo {
                     self.patch(&snapshot, &patch)? == step.commit.snapshot,
                     "incorrect inherited paths at {id}"
                 );
+                if managed {
+                    self.db
+                        .prepare_cached(
+                            "INSERT OR IGNORE INTO hub_deliveries
+                        SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)",
+                        )?
+                        .execute(params![id, sender])?;
+                }
                 ensure!(
                     self.put_json(COMMIT, &step.commit)? == *id,
                     "incorrect commit {id}"
