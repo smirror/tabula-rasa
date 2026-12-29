@@ -133,6 +133,12 @@ impl Repo {
           INSERT INTO identity VALUES(lower(hex(randomblob(16))));
           CREATE TABLE objects(id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, data BLOB NOT NULL);
           CREATE INDEX by_kind ON objects(id) WHERE kind='rewrite';
+          -- Only new stores can attest to first admission. Managed series
+          -- reserve the authenticated sender before inserting the commit;
+          -- all other commits permanently retain unknown attribution.
+          CREATE TABLE hub_deliveries(version TEXT PRIMARY KEY, sender TEXT) WITHOUT ROWID;
+          CREATE TRIGGER mark_unattributed AFTER INSERT ON objects WHEN NEW.kind='commit'
+            BEGIN INSERT INTO hub_deliveries VALUES(NEW.id,NULL) ON CONFLICT DO NOTHING; END;
           CREATE TABLE refs(name TEXT PRIMARY KEY, head TEXT NOT NULL, generation INTEGER NOT NULL);
           CREATE TABLE operations(actor TEXT, request TEXT, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor,request)) WITHOUT ROWID;
           PRAGMA user_version=2;")?;
@@ -212,6 +218,16 @@ impl Repo {
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::load(Self::connect(path.as_ref())?)
+    }
+    // Never bootstrap this from a possibly partial legacy replica: a
+    // missing commit may already have been delivered by another sender.
+    pub(crate) fn tracks_delivery(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='mark_unattributed')
+             AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_deliveries')",
+            [],
+            |row| row.get(0),
+        )?)
     }
     pub fn take_stats(&self) -> Stats {
         let mut stats = self.stats.take();

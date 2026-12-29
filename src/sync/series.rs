@@ -355,13 +355,7 @@ impl Repo {
         // Only the managed transport binds a sender to a principal. Record
         // first admission atomically with the series, never an author string
         // or a later retransmission of someone else's immutable version.
-        let managed = self.hub_guard.get().is_some();
-        if managed {
-            self.db.execute_batch(
-                "CREATE TABLE IF NOT EXISTS hub_deliveries(
-                version TEXT PRIMARY KEY, sender TEXT NOT NULL) WITHOUT ROWID;",
-            )?;
-        }
+        let managed = self.hub_guard.get().is_some() && self.tracks_delivery()?;
         let mut children = BTreeMap::<&str, Vec<&Id>>::new();
         for (id, step) in &series.steps {
             let [parent] = &step.commit.parents[..] else {

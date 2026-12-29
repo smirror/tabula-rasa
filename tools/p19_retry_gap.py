@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from p16_service import keys
+from p19_managed_gap import restore_proof
 from p19_resume import Probe, partial_copy
 
 # (version read, radix prefix); a commit read has no prefix or version field.
@@ -22,6 +23,9 @@ CASES = {
     "join-node": [("join", "docs/")],
     "multiple": [("base", None), ("tip", "docs/ma"), ("source", "docs/tw")],
     "complete": [],
+    "verified": [("verified", None)],
+    "candidate": [("candidate", None)],
+    "evidence-pair": [("verified", None), ("candidate", None)],
 }
 
 
@@ -85,6 +89,9 @@ def exercise(lab, case, expect_refused):
     superseded = h("op", "check", candidate)["proof"]
     proof = h("op", "check", candidate)["proof"]
     assert proof != superseded
+    if case == "evidence-pair":
+        unchecked = h("op", "select", "hub/b/job")["candidate"]
+        assert unchecked != candidate
     tip, advance = submit("a", "advance", "docs/main", b"new")
     prior = h("op", "settle", "hub/a/advance", "first")["adopted"]
     assert prior == {"head": tip, "generation": seed["generation"] + 1}
@@ -98,6 +105,21 @@ def exercise(lab, case, expect_refused):
     heads = {"base": base, "tip": tip, "source": two, "join": joined}
     holes = []
     for side, prefix in CASES[case]:
+        if side in ("verified", "candidate"):
+            holes.append(
+                (
+                    side,
+                    {
+                        "operation": "retry",
+                        "boundary": proof,
+                        "kind": side,
+                        "object": proof if side == "verified" else candidate,
+                        "version": None,
+                        "prefix": None,
+                    },
+                )
+            )
+            continue
         version = heads[side]
         obj = version
         if prefix is not None:
@@ -118,8 +140,14 @@ def exercise(lab, case, expect_refused):
             )
         )
     if holes:
-        partial_copy(lab, {need["object"] for _, need in holes})
+        missing = {need["object"] for _, need in holes}
+        if case == "evidence-pair":
+            missing.add(unchecked)
+        partial_copy(lab, missing)
     lab.start()
+    if case == "evidence-pair":
+        h("op", "check", unchecked, fail=True)
+        assert lab.gap is None, "stale unchecked candidate disclosed"
 
     def unchanged():
         assert h("op", "tip") == prior
@@ -148,7 +176,13 @@ def exercise(lab, case, expect_refused):
                 operator,
             )
         unchanged()
-        if side == "join":
+        if side in ("verified", "candidate"):
+            h("op", "publish", proof, "stale", fail=True)
+            assert lab.gap is None
+            lab.stop()
+            restore_proof(lab, expected["object"], side)
+            lab.start()
+        elif side == "join":
             lab.stop()
             repair = lab.cli("hub", "sync", "../op2/repo", joined, "restore-join")
             assert repair["complete"] and repair["transferred"] == 1

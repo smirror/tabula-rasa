@@ -201,7 +201,7 @@ def exercise(lab, case):
     }
 
 
-def partial_copy(lab, missing):
+def partial_copy(lab, missing, *, legacy_delivery=False):
     # Populate a *new*, isolated test replica from an offline synthetic DB.
     # The source stays intact; never copy completeness certificates to it.
     assert lab.server is None
@@ -222,6 +222,9 @@ def partial_copy(lab, missing):
             )
         )
         for kind, name, sql in ddl:
+            # Model a pre-attribution v2 database without modifying the source.
+            if legacy_delivery and name in ("hub_deliveries", "mark_unattributed"):
+                continue
             dest.execute(sql)
             if kind != "table" or name == "certified":
                 continue

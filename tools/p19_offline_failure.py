@@ -9,7 +9,7 @@ from pathlib import Path
 
 from p16_service import keys
 from p17_flow import answer
-from p19_resume import Probe
+from p19_resume import Probe, partial_copy
 
 
 def exercise(lab, case):
@@ -44,7 +44,15 @@ def exercise(lab, case):
     lab.start()
     parent = first if foreign or case == "split" else start
     assert lab.rpc("a", "push", parent, head, "series")["complete"]
-    if case == "replayed":
+    if case in ("replayed", "legacy", "restored"):
+        if case != "replayed":
+            lab.stop()
+            partial_copy(lab, {head, first}, legacy_delivery=case == "legacy")
+            assert (
+                lab.scalar("hub", "SELECT count(*) FROM series_requests WHERE done=1")
+                == 1
+            )
+            lab.start()
         # Relay the identical commits under C's valid submit grant. This
         # must not overwrite A's authenticated delivery attribution.
         replay = lab.cli(
@@ -68,7 +76,7 @@ def exercise(lab, case):
         copy = h("op", "select", "hub/c/copy")["candidate"]
         h("op", "check", copy, fail=True)
         assert lab.gap is None
-        assert h("c", "inspect", "copy")["scope"] == []
+        assert h("c", "inspect", "copy")["scope"] == [], (case, "relay scope")
         h("c", "correct", "copy", copy, answer("check", b"wrong"), fail=True)
         assert lab.gap is None
     receipt = h("a", "submit", head, "job")
@@ -92,7 +100,7 @@ def exercise(lab, case):
     assert failure["state"] == "failed"
     scopes = {f["candidate"]: f["scope"] for f in failure["failures"]}
     sole = scopes[candidate]
-    assert sole == ([] if foreign else ["check"]), (
+    assert sole == ([] if foreign or case == "legacy" else ["check"]), (
         case,
         "scope",
         len(scopes[candidate]),
@@ -107,6 +115,12 @@ def exercise(lab, case):
     ]:
         h(who, "correct", "job", key, answer(path, b"bad"), fail=True)
         assert lab.gap is None
+    if case == "legacy":
+        h("a", "correct", "job", candidate, answer("check", b"bad"), fail=True)
+        assert lab.gap is None and h("op", "tip") == base
+        assert h("a", "status", "job")["adopted"] is None
+        assert h("c", "status", "copy")["adopted"] is None
+        return {"case": case, "sole_scope": sole, "relay_scope": [], "adopted": False}
     if foreign:
         h("a", "correct", "job", candidate, answer("check", b"bad"), fail=True)
         assert lab.gap is None
@@ -130,10 +144,10 @@ def exercise(lab, case):
         assert h("a", "status", "job") == receipt
         final = h("op", "settle", "hub/a/job", "last")["adopted"]
     assert h("a", "status", "job") == {**receipt, "adopted": final}
-    if case in ("replayed", "ambiguous"):
+    if case in ("replayed", "restored", "ambiguous"):
         # The other receipt is not implicitly published with A. Its own
         # verified adoption must retain the correction, not resurrect empty.
-        name = "hub/c/copy" if case == "replayed" else "hub/b/job"
+        name = "hub/b/job" if case == "ambiguous" else "hub/c/copy"
         assert h(name.split("/")[1], "status", name.split("/")[2])["adopted"] is None
         pending = h(name.split("/")[1], "inspect", name.split("/")[2])
         if pending["state"] == "conflict":
@@ -189,7 +203,16 @@ def main():
     args = p.parse_args()
     assert __debug__
     rows = []
-    for case in ["two", "longer", "split", "ambiguous", "replayed", "foreign"]:
+    for case in [
+        "two",
+        "longer",
+        "split",
+        "ambiguous",
+        "replayed",
+        "foreign",
+        "restored",
+        "legacy",
+    ]:
         load = os.getloadavg()[0]
         free = shutil.disk_usage(".").free
         assert load < (os.cpu_count() or 1) and free > 10 * 2**30, (

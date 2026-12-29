@@ -203,11 +203,7 @@ impl Repo {
         claimed.extend(decisions.iter().map(|(p, r)| (*p, *r)));
         // A legacy store may have no authenticated admission records. Do
         // not manufacture them from client metadata or a later resubmission.
-        let recorded: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_deliveries')",
-            [],
-            |row| row.get(0),
-        )?;
+        let recorded = self.tracks_delivery()?;
         for sub in &c.submissions {
             // A server-attributed answer or a direct non-moving edit can
             // justify correction, but neither can override peer ownership.

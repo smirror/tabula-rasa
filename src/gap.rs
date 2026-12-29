@@ -115,7 +115,17 @@ impl Need {
             && (matches!(
                 self.kind.as_str(),
                 "commit" | "node" | "blob" | "rewrite-intent"
-            ) || (self.operation == "reuse-answer" && self.kind == "decision"))
+            ) || (self.operation == "reuse-answer" && self.kind == "decision")
+                || (self.version.is_none()
+                    && self.prefix.is_none()
+                    && match (self.operation.as_str(), self.kind.as_str()) {
+                        ("check", "candidate") | ("retry" | "publish", "verified") => {
+                            self.object == self.boundary
+                        }
+                        // The requested proof names the missing candidate.
+                        ("retry" | "publish", "candidate") => true,
+                        _ => false,
+                    }))
             && self.prefix.as_ref().is_none_or(|p| {
                 p.len() <= 240 && p.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
             })
