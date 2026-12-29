@@ -22,7 +22,12 @@ enum Cmd {
     Network(remote_cli::Network),
     #[command(flatten)]
     Resolution(resolve_cli::ResolutionCmd),
-    Init,
+    /// Create a new store. By default it can later serve as a managed hub.
+    Init {
+        /// Worker-only store without the hub delivery ledger. Cannot become a hub.
+        #[arg(long)]
+        terminal: bool,
+    },
     /// Edit an expected task tip; both HEAD and GENERATION come from tip.
     Rewrite {
         task: String,
@@ -317,14 +322,19 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(feature = "hub-trials")]
     tabula_rasa::hub::trials::install()?;
-    if matches!(cli.cmd, Cmd::Init) {
-        return print(Repo::init(cli.db)?.tip("work")?);
+    if let Cmd::Init { terminal } = cli.cmd {
+        let repo = if terminal {
+            Repo::init_terminal(cli.db)?
+        } else {
+            Repo::init(cli.db)?
+        };
+        return print(repo.tip("work")?);
     }
     let repo = Repo::open(&cli.db)?;
     #[cfg(feature = "hub-trials")]
     let _trace = tabula_rasa::hub::trials::Trace::begin(&repo, "cli");
     match cli.cmd {
-        Cmd::Init => unreachable!(),
+        Cmd::Init { .. } => unreachable!(),
         Cmd::Resolution(cmd) => cmd.run(&repo),
         Cmd::Rewrite {
             task,

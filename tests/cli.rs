@@ -5,6 +5,15 @@ use std::{fs, process::Command};
 
 #[test]
 fn offline_edit_review_and_publication() -> Result<()> {
+    offline_workflow(&["init"])
+}
+
+#[test]
+fn terminal_offline_edit_review_and_publication() -> Result<()> {
+    offline_workflow(&["init", "--terminal"])
+}
+
+fn offline_workflow(init: &[&str]) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let cli = |db: &str, args: &[&str]| -> Value {
@@ -27,7 +36,7 @@ fn offline_edit_review_and_publication() -> Result<()> {
     };
     let a = |args: &[&str]| cli("a.db", args);
     let b = |args: &[&str]| cli("b.db", args);
-    a(&["init"]);
+    a(init);
     let main = b(&["init"]);
     fs::create_dir(root.join("input"))?;
     fs::write(root.join("input/x"), b"one")?;
