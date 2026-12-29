@@ -26,6 +26,52 @@ fn compare(repo: &Repo, a: &str, b: &str) -> Result<()> {
 }
 
 #[test]
+fn listener_cache_revalidates_bytes_even_with_matching_epoch() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("history");
+    let repo = Repo::init(&path)?;
+    let root = repo.tip("main")?.head;
+    let edge = add(&repo, "intermediate", &[&root], Some(vec![]))?;
+    let head = add(&repo, "leaf", &[&edge], Some(vec![]))?;
+    let slot = HistorySlot::default();
+    let warm = || {
+        slot.with_verified(&repo, || {
+            assert!(repo.physical_contains(&head, &root, false)?);
+            Ok(())
+        })
+    };
+    for fault in [
+        "DELETE FROM objects WHERE id=?",
+        "UPDATE objects SET data=x'00' WHERE id=?",
+        "UPDATE objects SET kind='blob' WHERE id=?",
+    ] {
+        warm()?;
+        let fresh = Repo::open(&path)?;
+        slot.with_verified(&fresh, || {
+            assert!(fresh.ancestry.borrow().entries.contains_key(&edge));
+            compare(&fresh, &root, &head)
+        })?;
+        // Synthesize an incomplete replacement DB with the same actor/epoch.
+        let tmp_copy = tempfile::tempdir()?;
+        let replica = tmp_copy.path().join("copy");
+        repo.db
+            .execute("VACUUM INTO ?", [replica.to_str().unwrap()])?;
+        let copy = Repo::open(&replica)?;
+        copy.db.execute(fault, [&edge])?;
+        copy.db
+            .execute("UPDATE integrity_epoch SET value=?", [repo.epoch()?])?;
+        slot.with_verified(&copy, || {
+            assert!(copy.ancestry.borrow().entries.is_empty());
+            for full in [false, true] {
+                assert!(copy.physical_contains(&head, &root, full).is_err());
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn ordinary_rows_match_walks_across_words_merges_and_legacy_moves() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let repo = Repo::init(tmp.path().join("dag"))?;

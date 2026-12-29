@@ -319,10 +319,14 @@ impl Repo {
                 }
             })?;
         ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
+        self.account_read(kind, bytes.len());
+        Ok(bytes)
+    }
+    pub(crate) fn account_read(&self, kind: &str, length: usize) {
         let mut stats = self.stats.get();
         #[cfg(feature = "hub-trials")]
         self.prepare.read(kind);
-        stats.object_bytes_read += bytes.len() as u64;
+        stats.object_bytes_read += length as u64;
         if kind == COMMIT {
             stats.commit_reads += 1;
         }
@@ -330,10 +334,9 @@ impl Repo {
             stats.node_reads += 1;
         }
         if kind == BLOB {
-            stats.blob_bytes_read += bytes.len() as u64;
+            stats.blob_bytes_read += length as u64;
         }
         self.stats.set(stats);
-        Ok(bytes)
     }
     pub(crate) fn put_json(&self, kind: &str, value: &impl Serialize) -> Result<Id> {
         self.put(kind, &serde_json::to_vec(value)?)

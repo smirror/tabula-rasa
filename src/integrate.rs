@@ -12,6 +12,8 @@ use std::{
 };
 
 mod ordinary;
+mod reuse;
+pub(crate) use reuse::HistorySlot;
 #[cfg(test)]
 mod traversal_tests;
 
@@ -93,12 +95,14 @@ pub(crate) fn unique_base(a: &HashMap<Id, Vec<Id>>, b: &HashMap<Id, Vec<Id>>) ->
 
 const HISTORY_CAPACITY: usize = 4096;
 
-/// Connection-local commit reads and physical reachability only. Neither
+/// Verified commit reads and physical reachability only. Neither
 /// certifies snapshots, grants, or completeness for publication.
 #[derive(Default)]
 pub(crate) struct Ancestry {
     epoch: i64,
     ordinary: ordinary::Index,
+    originals: HashMap<Id, Vec<u8>>,
+    original_bytes: usize,
     entries: HashMap<Id, std::sync::Arc<Commit>>,
 }
 
@@ -107,6 +111,8 @@ impl Ancestry {
         // Indexed move positions refer to commits in this same cache.
         self.ordinary = ordinary::Index::default();
         self.entries.clear();
+        self.originals.clear();
+        self.original_bytes = 0;
     }
 }
 
@@ -118,12 +124,14 @@ impl Repo {
             self.prepare.count(|c| c.ancestry_hits += 1);
             return Ok(c.clone());
         }
-        let c = std::sync::Arc::new(self.commit(id)?);
+        let bytes = self.get(crate::store::COMMIT, id)?;
+        let c = std::sync::Arc::new(serde_json::from_slice::<Commit>(&bytes)?);
         if cache.entries.len() >= HISTORY_CAPACITY {
             #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.capacity_clears += 1);
             cache.clear();
         }
+        cache.remember(id, bytes);
         cache.entries.insert(id.into(), c.clone());
         Ok(c)
     }

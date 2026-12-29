@@ -226,7 +226,9 @@ def partial_copy(lab, missing, *, legacy_delivery=False):
             if legacy_delivery and name in ("hub_deliveries", "mark_unattributed"):
                 continue
             dest.execute(sql)
-            if kind != "table" or name == "certified":
+            # A derived same-path birth proof, like a closure certificate,
+            # applies to this physical store only, not a partial copy.
+            if kind != "table" or name in ("certified", "decision_file_v1"):
                 continue
             assert name.replace("_", "").isalnum()
             rows = src.execute(f'SELECT * FROM "{name}"')

@@ -504,7 +504,17 @@ impl Repo {
         Ok(json!({"adopted":tip,"proof":check.proof,"replay":false}))
     }
 
+    #[cfg(test)]
     pub(crate) fn hub(&self, s: &Session, call: Value) -> Result<Value> {
+        self.hub_with_history(s, call, &Default::default())
+    }
+
+    pub(crate) fn hub_with_history(
+        &self,
+        s: &Session,
+        call: Value,
+        history: &crate::integrate::HistorySlot,
+    ) -> Result<Value> {
         ensure!(self.hub_guard.get() == Some(s.revision), "unbound session");
         s.current(self)?;
         let action = serde_json::from_value::<Call>(call)?;
@@ -599,7 +609,7 @@ impl Repo {
                 s.require("read")?;
                 #[cfg(feature = "hub-trials")]
                 drop(grants);
-                let mut batch = self.managed_batch(s, limit)?;
+                let mut batch = history.with_verified(self, || self.managed_batch(s, limit))?;
                 self.register_batch(s, &batch)?;
                 batch.details.clear();
                 Ok(json!(batch))
