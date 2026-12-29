@@ -1,5 +1,31 @@
 # 候補を読み取れないときの証拠失効と、確定応答の再送
 
+## `d2801d0` → `c5b439c`：旧形式の失効記録から常駐サービスで再検証する
+
+**試行番号のない失効記録は、次の検証を永久に拒否する理由にはならない。** 旧版が未検証の候補の欠損を記録すると、`hub_attempts` に `incomplete=1, attempt=NULL, proof=NULL` が残る。`d2801d0` ではローカルだけがこの範囲を確定していた。常駐サービスでは試行番号が進んでも、証拠保存時の `require_intact_attempt` が新しい試行まで拒否した。
+
+`c5b439c` の `src/integrate.rs::start_check` は接続種別を問わず、試行 `N` を開始する即時トランザクションで、同じ候補の上記3条件を満たす行だけに `N-1` を記録する。`incomplete` は解除せず、既知の試行や他の候補には触れない。新規成功の管理登録には引き続き保存時と登録時の試行・失効判定が必要。同一試行で確定した失効は解除できない。形式移行は行わない。
+
+### 再現・修正後の照合
+
+`L=target/p19/legacy-tls-v1`。`L/build.json` に版と実行ファイルのハッシュを保存した。`tools/p19_local_marker.py` は旧版 `target/p19/correction-proof/normal` で合成ストアを作成し、停止中に候補だけを欠いた複製を作る。旧サービスで欠損を検出・同じ候補を再選択し、番号も証拠もない失効行を確認してから実行ファイルを切り替える。試験側がその行を書き直すことはない。
+
+| 証跡 | 観測 |
+|---|---|
+| `L/reproduce-{check,settle}.out`、`L/red-marker.out` | `d2801d0` の通常版（`target/p19/same-attempt-v1/normal`、`--managed check` または `--managed settle` に `--before`）は同一ホスト実TLSで初回も再起動後も拒否。試行1・2とも失効番号はNULL、採用なし。修正前の単体試験もNULLのまま失敗した。いずれも合格数には含めない。 |
+| `L/unit-marker.out`、`L/marker.out` | 管理接続が試行2を開始した直後、別接続から失効範囲が NULL→1、0→0、1→1 であること、試行1の証拠で採用できないことを確認。旧形式からのローカルCLI新規検証・採用・復元も成功。 |
+| `L/{normal,trials}-{check,settle}.out` | 通常版・計測版の実TLS各2経路。無権限・未知IDの拒否と、同じパスを変更した別候補の検証成功は対象の失効行を変えない。対象は初回の新規検証で `(attempt,incomplete)=(1,0)`。`check` だけでは採用せず、再起動後に `publish` とその再送を実施。`settle` は採用後に再起動して再送した。どちらも一度だけ採用し、別候補の受付票・証拠を保持。別DBに取得した旧版と採用版を毎回監査・復元し本文を照合した。 |
+| `L/races.out`、`L/{before-cli,cli,before-tls,tls,trials-tls,fence}.out` | 下記の同一試行競合2条件、通常CLI各10条件、実TLS各8条件、並行書込・ローカル再検証の結果は `same-attempt-v1` と一致。欠損・破損を観測した試行2は復元後も `(2,1)`、旧証拠での検証省略・採用なし。新規試行3でのみ採用し各2版を復元。 |
+
+`L/verified.json` は修正版35工程と起点比較2工程。fmt・Ruff・Clippy（警告禁止）、全機能・全ターゲットのdebug/release各139成功・0失敗・1 ignored、単体・通常CLI・実TLS、P12〜P19の既存14スイートを照合。`L/settle-2.out` と `L/trials-settle-replay.out` は各4応答喪失、8/8再送成功、対照44拒否、16版復元。`L/p19_restore.out` は11版53項目3票。
+
+### 代表性能と除外記録
+
+- `target/p19/legacy-tls-main/checked.json`：再合成3574→565.5 µs（対比中央値0.162、12/12短縮）、失効7620→0 B、書込比0.098、合計比0.467、独立p50/p95比最大1.027/1.028。競合照会から検証済み採用137.95→84.47 ms（比0.615、12/12短縮）、確認込み0.679、回答後0.511、ローカル1.008。48件の開始負荷最大6.908未満。
+- `target/p19/legacy-tls-waves2/checked.json`：W16混在p95は1364.55→983.15 ms（比0.726、7/7短縮）、1100 ms内の中央値14→16、計98→112/112件、両側とも最終112/112採用・保留0、全試行切離し復元。独立p50/p95比1.001/1.002、CLI重なり最小19.784 ms。先行 `legacy-tls-waves/16-0-fast.err` は重なり −2562 µs で打切り。欠けた対を補充せず、別出力で全7対をやり直した。
+- 記録は再測定ではない。`L/record-reuse.json`：`c5b439c` から再ビルドした `p9_record` と対照の両方が `d2801d0` 測定時と同一バイナリ（SHA-256一致）。`target/p19/same-attempt-rec-record/report.json` の原本ハッシュ、資源37件、W1/16各9対を再照合。W16初回p50/p95比1.107/1.034、継続1.063/1.044、処理量比0.949で既定範囲内。
+- `L/guard.jsonl`・`L/summary.json`：274標本中、実行可271件（準備含む、1分負荷最大13.833未満、空き最小135268794368 B）。14以上の3件でdebug・通常版再送・修正候補試験を停止。中断分は除き、条件回復後の `debug-2.out`、`settle-2.out`、`p19_correction_gap-2.out` を使用した。整形前の差分検出も合格には含めない。主計測は直列。試験プロセス、一時領域、DB・鍵の残存なし。別実機・WAN・長期試験の限界は末尾のとおり。
+
 ## `48cdd3d` → `d2801d0`：同一試行の並行失効に対する登録・保存フェンス
 
 `src/closed.rs` で `VERIFIED` を保存した後、`src/hub.rs::verify_managed` が管理証拠を登録するまでの間に別要求の `managed_read` が候補読取失敗を観測すると、同じ試行番号のまま `hub_attempts.incomplete=1` が確定する。従来は登録側が `check_attempt`（試行番号一致）だけを確認していたため、先行要求が同じ試行を `incomplete=0` に戻せた。
@@ -142,9 +168,12 @@ for b in "$R/normal" "$R/trials"; do
   python3 -B tools/p19_opaque_gap.py "$b"
   python3 -B tools/p19_settle_replay.py "$b"
   python3 -B tools/p19_local_marker.py "$OLD" "$b"
+  python3 -B tools/p19_local_marker.py "$OLD" "$b" --managed check
+  python3 -B tools/p19_local_marker.py "$OLD" "$b" --managed settle
   python3 -B tools/p19_correction_gap.py "$b"
 done
 python3 -B tools/p19_opaque_gap.py "$R/trials" --case check-race --case check-local
+python3 -B tools/p19_opaque_gap.py "$R/trials" --same-attempt-races
 python3 -B tools/p19_remeasure.py new-record "$R/normal" "$R/trials" --phase record
 python3 -B tools/p19_remeasure.py new-main "$R/normal" "$R/trials" --phase retry --phase latency --phase mixed --isolated-submit
 ```
