@@ -40,6 +40,8 @@ fn listener_cache_revalidates_bytes_even_with_matching_epoch() -> Result<()> {
             Ok(())
         })
     };
+    repo.require_complete(&head)?;
+    assert!(repo.certified(repo.epoch()?, &head, COMMIT, "")?);
     for fault in [
         "DELETE FROM objects WHERE id=?",
         "UPDATE objects SET data=x'00' WHERE id=?",
@@ -57,6 +59,8 @@ fn listener_cache_revalidates_bytes_even_with_matching_epoch() -> Result<()> {
         repo.db
             .execute("VACUUM INTO ?", [replica.to_str().unwrap()])?;
         let copy = Repo::open(&replica)?;
+        // Partial copies cannot import local proofs (tools/p19_resume.py).
+        copy.db.execute("DELETE FROM certified", [])?;
         copy.db.execute(fault, [&edge])?;
         copy.db
             .execute("UPDATE integrity_epoch SET value=?", [repo.epoch()?])?;
@@ -68,8 +72,6 @@ fn listener_cache_revalidates_bytes_even_with_matching_epoch() -> Result<()> {
             Ok(())
         })?;
     }
-    repo.require_complete(&head)?;
-    assert!(repo.certified(repo.epoch()?, &head, COMMIT, "")?);
     warm()?;
     let fresh = Repo::open(&path)?;
     slot.with_verified(&fresh, || {

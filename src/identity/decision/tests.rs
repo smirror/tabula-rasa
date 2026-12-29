@@ -49,6 +49,32 @@ fn restart_and_extension_stop_at_a_proven_parent() -> Result<()> {
 }
 
 #[test]
+fn replacement_by_rowid_cannot_preserve_cached_identity() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let r = Repo::init(tmp.path().join("repo"))?;
+    let first = record(&r, "work", "create", put("a", 0))?;
+    let head = record(&r, "work", "edit", put("a", 1))?.head;
+    let old = r.commit(&first.head)?.snapshot;
+    r.require_complete(&head)?;
+    compare(&r, &head, "a")?;
+    let before = r.epoch()?;
+    r.db.execute_batch("PRAGMA recursive_triggers=OFF;")?;
+    assert_eq!(
+        r.db.execute(
+            "INSERT OR REPLACE INTO objects(rowid,id,kind,data)
+         SELECT rowid,'new-id','blob',x'00' FROM objects WHERE id=?",
+            [&old],
+        )?,
+        1
+    );
+    assert!(r.epoch()? > before);
+    assert!(r.decision_file_id(&head, "a").is_err());
+    assert!(r.file_identity(&head, "a").is_err());
+    assert!(r.require_complete(&head).is_err());
+    Ok(())
+}
+
+#[test]
 fn ancestor_loss_restore_and_corruption_invalidate_even_the_same_head() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let r = Repo::init(tmp.path().join("repo"))?;

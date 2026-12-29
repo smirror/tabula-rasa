@@ -120,7 +120,7 @@ impl Detail {
             crate::store::NODE => c.node_reads += 1,
             crate::store::BLOB => c.blob_reads += 1,
             crate::history::REWRITE => c.rewrite_reads += 1,
-            "decision" => c.decision_reads += 1,
+            "decision" | "hub-decision-v1" => c.decision_reads += 1,
             "candidate" => c.candidate_reads += 1,
             _ => c.other_reads += 1,
         });
