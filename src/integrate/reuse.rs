@@ -44,7 +44,9 @@ impl Ancestry {
         // combine checks again before the first use and on return. A miss,
         // changed epoch or incomplete index falls back to ordered walks.
         Ok(repo.epoch()? == self.epoch
-            && self.ordinary.covered(repo, self.epoch, self.entries.len())?
+            && self
+                .ordinary
+                .covered(repo, self.epoch, self.entries.len())?
             && repo.epoch()? == self.epoch)
     }
 }
