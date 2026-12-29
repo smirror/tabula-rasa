@@ -143,7 +143,7 @@ fn compare(r: &Repo, s: &Session, limit: usize, steps: &[Step]) -> Result<Batch>
     let _session = Session::open(&oracle, &"c".repeat(64))?;
     oracle
         .db
-        .execute_batch("DROP TABLE IF EXISTS decision_file_v1; UPDATE object_bound SET n=65537;")?;
+        .execute_batch("DROP TABLE IF EXISTS decision_file_v2; UPDATE object_bound SET n=65537;")?;
     let expected = full(&oracle, steps);
     let wire = r.hub(s, json!({"op":"prepare","limit":limit}));
     // Prepare redacts ticket details and never serializes the answer stages.
@@ -153,7 +153,10 @@ fn compare(r: &Repo, s: &Session, limit: usize, steps: &[Step]) -> Result<Batch>
         Err(error) => {
             let failure = wire.unwrap_err();
             for result in [&failure, &actual.unwrap_err()] {
-                assert_eq!(result.is::<Need>(), error.is::<Need>());
+                assert_eq!(
+                    json!(result.downcast_ref::<Need>()),
+                    json!(error.downcast_ref::<Need>())
+                );
                 assert_eq!(format!("{result:#}"), format!("{error:#}"));
             }
             return Err(failure);
@@ -217,6 +220,48 @@ fn dependency_arrival_revocation_and_publication_match_full_selection() -> Resul
 }
 
 #[test]
+fn missing_merge_side_node_matches_full_walk_location() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("repo");
+    let admin = Repo::init(&path)?;
+    let base = put(&admin, "work", "check", "base")?;
+    admin.branch("other", &base)?;
+    let left = put(&admin, "work", "check", "left")?;
+    let right = put(&admin, "other", "check", "right")?;
+    admin.set_policy(&policy())?;
+    call(
+        &path,
+        "b",
+        json!({"op":"submit","request":"left","head":left}),
+    )?;
+    call(
+        &path,
+        "a",
+        json!({"op":"submit","request":"right","head":right}),
+    )?;
+    let r = Repo::open(&path)?;
+    let s = Session::open(&r, &"c".repeat(64))?;
+    // The first receipt fast-forwards; the second compares base, left and right.
+    let steps = [Compare("hub/b/left"), Compare("hub/a/right")];
+    for version in [&left, &right] {
+        let root = admin.node(&admin.commit(version)?.snapshot)?;
+        let id = &root.children[&b'c'];
+        let data = admin.get(NODE, id)?;
+        admin.db.execute("DELETE FROM objects WHERE id=?", [id])?;
+        let error = compare(&r, &s, 2, &steps).unwrap_err();
+        assert_eq!(
+            json!(error.downcast_ref::<Need>().unwrap()),
+            json!({
+                "operation": "compare", "boundary": version, "kind": "node",
+                "object": id, "version": version, "prefix": "c"
+            })
+        );
+        assert_eq!(admin.put(NODE, &data)?, *id);
+    }
+    Ok(())
+}
+
+#[test]
 fn warm_decision_restart_damage_and_answer_invalidation_match_full_walks() -> Result<()> {
     const RIGHT: &str = "hub/a/right";
     const TAIL: &str = "hub/b/tail";
@@ -264,7 +309,7 @@ fn warm_decision_restart_damage_and_answer_invalidation_match_full_walks() -> Re
     let warm = compare(&r, &s, 2, &resolved)?;
     assert_eq!(warm.reused, [RIGHT]);
     let cached: bool = r.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM decision_file_v1 WHERE version=? AND path='check' AND epoch=?)",
+        "SELECT EXISTS(SELECT 1 FROM decision_file_v2 WHERE version=? AND path='check' AND epoch=?)",
         params![left, r.epoch()?],
         |row| row.get(0),
     )?;

@@ -343,10 +343,14 @@ impl Repo {
             #[cfg(feature = "hub-trials")]
             let comparison = self.prepare.phase("comparison");
             let indexes = if full {
+                #[cfg(test)]
+                let index = Self::full_comparison_index;
+                #[cfg(not(test))]
+                let index = Self::index;
                 [
-                    self.index(&common.base)?,
-                    self.index(left_tip)?,
-                    self.index(source)?,
+                    index(self, &common.base)?,
+                    index(self, left_tip)?,
+                    index(self, source)?,
                 ]
             } else {
                 self.comparison_indexes([&common.base, left_tip, source], epoch)?

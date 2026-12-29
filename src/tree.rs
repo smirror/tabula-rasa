@@ -303,12 +303,22 @@ impl Repo {
         )?;
         Ok(out)
     }
+    #[cfg(test)]
+    pub(crate) fn full_comparison_index(&self, commit: &str) -> Result<Index> {
+        self.index_with(commit, |id, prefix| {
+            self.node(id)
+                .map_err(|e| crate::gap::Missing::locate(e, Some(commit), prefix))
+        })
+    }
     /// Full metadata enumeration, not used in scoped recording.
     pub fn index(&self, commit: &str) -> Result<Index> {
+        self.index_with(commit, |id, _| self.node(id))
+    }
+    fn index_with(&self, commit: &str, load: impl Fn(&str, &str) -> Result<Node>) -> Result<Index> {
         let mut out = Index::new();
         let mut stack = vec![(String::new(), self.commit(commit)?.snapshot)];
         while let Some((prefix, id)) = stack.pop() {
-            let n = self.node(&id)?;
+            let n = load(&id, &prefix)?;
             n.validate_at(&prefix)?;
             if let Some(file) = n.file {
                 self.count(|s| s.paths_enumerated += 1);

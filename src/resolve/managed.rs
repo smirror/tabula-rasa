@@ -583,5 +583,18 @@ fn independent_path_and_move_into_a_directory_are_separate_decisions() -> Result
         next["paths"]["x"]["identities"]["left"],
         paths["x"]["identities"]["left"]
     );
+    // Misplace the previous proof's payload in the new row. The old
+    // answer must still be ineligible, even for identical file contents.
+    assert_eq!(admin.db.execute(
+        "UPDATE decision_file_v2 SET (file_id,birth,bytes) =
+        (SELECT file_id,birth,bytes FROM decision_file_v2 WHERE version=?1 AND path='x')
+        WHERE version=?2 AND path='x' AND epoch=(SELECT epoch FROM decision_file_v2 WHERE version=?1 AND path='x')",
+        [&left.head, &recreated.head],
+    )?, 1);
+    let mut after_damage = prepare()?;
+    assert!(after_damage.reused.is_empty());
+    let still_pending = after_damage.details.remove(request).unwrap();
+    assert_eq!(still_pending.id, fresh.id);
+    assert_eq!(hub.decision_info(request, &still_pending.id)?, next);
     Ok(())
 }

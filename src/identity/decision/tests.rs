@@ -49,6 +49,68 @@ fn restart_and_extension_stop_at_a_proven_parent() -> Result<()> {
 }
 
 #[test]
+fn misplaced_proof_cannot_revive_an_earlier_incarnation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("repo");
+    let r = Repo::init(&db)?;
+    let old = record(&r, "work", "first", put("a", 1))?.head;
+    let original = compare(&r, &old, "a")?;
+    record(&r, "work", "delete", Change::Delete("a".into()))?;
+    let new = record(&r, "work", "second", put("a", 1))?.head;
+    let current = compare(&r, &new, "a")?;
+    assert_ne!(original, current);
+    assert_eq!(r.db.execute(
+        "UPDATE decision_file_v2 SET (file_id,birth,bytes,binding) =
+        (SELECT file_id,birth,bytes,binding FROM decision_file_v2 WHERE version=?1 AND path='a')
+        WHERE version=?2 AND path='a' AND epoch=(SELECT epoch FROM decision_file_v2 WHERE version=?1 AND path='a')",
+        [&old, &new],
+    )?, 1);
+    drop(r);
+    let r = Repo::open(&db)?;
+    r.take_stats();
+    assert_eq!(r.decision_file_id(&new, "a")?, current);
+    assert!(r.take_stats().commit_reads > 0);
+    let next = record(&r, "work", "elsewhere", put("b", 2))?.head;
+    assert_eq!(compare(&r, &next, "a")?, current);
+    Ok(())
+}
+
+#[test]
+fn old_unbound_proofs_are_not_upgraded_on_reopen() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("repo");
+    let r = Repo::init(&path)?;
+    let old = record(&r, "work", "first", put("a", 1))?.head;
+    let former = r.file_identity(&old, "a")?.file_id;
+    record(&r, "work", "remove", Change::Delete("a".into()))?;
+    let new = record(&r, "work", "second", put("a", 1))?.head;
+    let current = r.file_identity(&new, "a")?.file_id;
+    assert_ne!(current, former);
+    r.db.execute_batch(
+        "CREATE TABLE decision_file_v1(
+            version TEXT NOT NULL, path TEXT NOT NULL, epoch INTEGER NOT NULL,
+            file_id TEXT NOT NULL, birth TEXT NOT NULL, bytes INTEGER NOT NULL,
+            PRIMARY KEY(version,path)) WITHOUT ROWID;",
+    )?;
+    r.db.execute(
+        "INSERT INTO decision_file_v1 VALUES(?,'a',?,?,?,1024)",
+        rusqlite::params![new, r.epoch()?, former, old],
+    )?;
+    drop(r);
+    let r = Repo::open(&path)?;
+    r.take_stats();
+    assert_eq!(r.decision_file_id(&new, "a")?, current);
+    assert!(r.take_stats().commit_reads > 0);
+    r.take_stats();
+    assert_eq!(r.decision_file_id(&new, "a")?, current);
+    assert_eq!(r.take_stats().commit_reads, 0);
+    let retained: String =
+        r.db.query_row("SELECT file_id FROM decision_file_v1", [], |row| row.get(0))?;
+    assert_eq!(retained, former);
+    Ok(())
+}
+
+#[test]
 fn replacement_by_rowid_cannot_preserve_cached_identity() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let r = Repo::init(tmp.path().join("repo"))?;

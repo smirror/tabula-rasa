@@ -15,6 +15,17 @@ struct Proof {
     bytes: usize,
 }
 
+impl Proof {
+    // Detect a damaged or displaced derived row, including a valid proof
+    // from an earlier incarnation at the same path. Not authentication of
+    // a database supplied by an untrusted party.
+    fn binding(&self, version: &str, path: &str, epoch: i64) -> Result<Id> {
+        let bytes =
+            serde_json::to_vec(&(version, path, epoch, &self.file_id, &self.birth, self.bytes))?;
+        Ok(digest("decision-file-proof-v2", &bytes))
+    }
+}
+
 impl Repo {
     pub(crate) fn decision_file_id(&self, head: &str, path: &str) -> Result<Id> {
         #[cfg(feature = "hub-trials")]
@@ -44,20 +55,21 @@ impl Repo {
         let writer = self.write()?;
         self.check_epoch(epoch)?;
         writer.execute_batch(
-            "CREATE TABLE IF NOT EXISTS decision_file_v1(
+            "CREATE TABLE IF NOT EXISTS decision_file_v2(
                 version TEXT NOT NULL, path TEXT NOT NULL, epoch INTEGER NOT NULL,
                 file_id TEXT NOT NULL, birth TEXT NOT NULL, bytes INTEGER NOT NULL,
-                PRIMARY KEY(version,path)) WITHOUT ROWID;",
+                binding TEXT NOT NULL, PRIMARY KEY(version,path)) WITHOUT ROWID;",
         )?;
         writer
-            .prepare_cached("INSERT OR REPLACE INTO decision_file_v1 VALUES(?,?,?,?,?,?)")?
+            .prepare_cached("INSERT OR REPLACE INTO decision_file_v2 VALUES(?,?,?,?,?,?,?)")?
             .execute(params![
                 head,
                 path,
                 epoch,
                 proof.file_id,
                 proof.birth,
-                u32::try_from(proof.bytes)?
+                u32::try_from(proof.bytes)?,
+                proof.binding(head, path, epoch)?
             ])?;
         writer.commit()?;
         Ok(())
@@ -80,12 +92,12 @@ impl Repo {
             .db
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-             WHERE type='table' AND name='decision_file_v1')",
+             WHERE type='table' AND name='decision_file_v2')",
             )?
             .query_row([], |row| row.get(0))?;
         let mut lookup = if installed {
             Some(self.db.prepare_cached(
-                "SELECT file_id,birth,bytes FROM decision_file_v1
+                "SELECT file_id,birth,bytes,binding FROM decision_file_v2
                  WHERE version=? AND path=? AND epoch=?",
             )?)
         } else {
@@ -108,20 +120,22 @@ impl Repo {
             }
             let cached = if let Some(q) = &mut lookup {
                 q.query_row(params![id, path, epoch], |row| {
-                    Ok(Proof {
+                    let proof = Proof {
                         file_id: row.get(0)?,
                         birth: row.get(1)?,
                         bytes: row.get::<_, u32>(2)? as usize,
-                    })
+                    };
+                    Ok((proof, row.get::<_, String>(3)?))
                 })
                 .optional()?
             } else {
                 None
             };
-            let leaf = if let Some(proof) = cached {
+            let leaf = if let Some((proof, binding)) = cached {
                 let birth = serde_json::to_vec(&(&proof.birth, path))?;
                 if !(1..=MAX_METADATA).contains(&proof.bytes)
                     || digest("file-id-v1", &birth) != proof.file_id
+                    || proof.binding(&id, path, epoch)? != binding
                 {
                     return Ok(None);
                 }
