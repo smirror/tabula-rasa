@@ -6,6 +6,11 @@ publish = false
 
 [workspace]
 
+[features]
+# Instrument only this benchmark on Apple silicon, never the Tabula Rasa CLI.
+sync-meter = []
+selection = ["dep:rocksdb", "dep:lmdb"]
+
 [build-dependencies]
 buffa-build = "=0.10.0"
 prost = "0.14"
@@ -15,6 +20,9 @@ protox = "0.10"
 buffa = "=0.10.0"
 anyhow = "1"
 fjall = "3.1.13"
+libc = "0.2"
+lmdb = { version = "=0.8.0", optional = true }
+rocksdb = { version = "=0.25.0", default-features = false, features = ["bindgen-runtime"], optional = true }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 redb = "5.0.1"
 rusqlite = { version = "0.41", features = ["bundled"] }

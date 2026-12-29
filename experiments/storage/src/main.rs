@@ -1,8 +1,17 @@
 mod ancestry;
 mod codec;
+#[cfg(feature = "selection")]
+mod group;
 mod history;
 mod log;
+#[cfg(feature = "sync-meter")]
+mod meter;
+#[cfg(feature = "selection")]
+mod native;
+#[cfg(feature = "sync-meter")]
+mod sync_probe;
 mod trace;
+mod transport;
 #[allow(unused_imports)] // Generated re-exports include every view type.
 mod wire {
     buffa::include_proto!("wire");
@@ -221,6 +230,10 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(feature = "sync-meter")]
+        [flag] if flag == "--sync-probe" => sync_probe::run(),
+        [flag] if flag == "--transport" => transport::run(),
+        [flag, spec] if flag == "--transport-cell" => transport::cell(spec),
         [flag] if flag == "--tree" => trace::tree::run(),
         [flag] if flag == "--ancestry" => ancestry::run(),
         [flag] if flag == "--history" => history::run(),
@@ -228,7 +241,7 @@ fn main() -> Result<()> {
         [flag] if flag == "--buffa" => matrix(&COMPARISON, &[1, 16], &[2, 10]),
         [flag] if flag == "--matrix" => matrix(&MODES, &[1, 4, 16], &[1, 2, 10]),
         _ => anyhow::bail!(
-            "usage: p9-storage --smoke | --matrix | --buffa | --trace | --history | --ancestry | --tree"
+            "usage: p9-storage --smoke | --matrix | --buffa | --trace | --history | --ancestry | --tree | --sync-probe | --transport"
         ),
     }
 }

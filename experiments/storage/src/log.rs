@@ -79,6 +79,37 @@ impl Log {
         if !record.is_new(|key| Ok(self.index.get(key).cloned()))? {
             return Ok(false);
         }
+        self.append_frame(record)?;
+        self.sync()?;
+        self.index
+            .extend([record.tip.clone(), record.receipt.clone()]);
+        Ok(true)
+    }
+
+    #[cfg(feature = "selection")]
+    pub fn write_batch(&mut self, records: &[std::sync::Arc<Record>]) -> Result<Vec<Result<bool>>> {
+        ensure!(!self.failed, "reopen after log I/O failure");
+        // Only this worker can see pending state. A failed write or sync
+        // fences the handle; never publish a receipt before the final sync.
+        let mut pending = Rows::new();
+        let mut results = Vec::with_capacity(records.len());
+        for record in records {
+            let status =
+                record.is_new(|k| Ok(pending.get(k).or_else(|| self.index.get(k)).cloned()));
+            if matches!(status, Ok(true)) {
+                self.append_frame(record)?;
+                pending.extend([record.tip.clone(), record.receipt.clone()]);
+            }
+            results.push(status);
+        }
+        if !pending.is_empty() {
+            self.sync()?;
+            self.index.extend(pending);
+        }
+        Ok(results)
+    }
+
+    fn append_frame(&mut self, record: &Record) -> Result<()> {
         let start = std::time::Instant::now();
         let body = codec::encode(&self.mode, record)?;
         self.encode_time += start.elapsed();
@@ -90,12 +121,14 @@ impl Log {
         frame.extend(body);
         self.failed = true;
         self.file.write_all(&frame)?;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<()> {
         let start = std::time::Instant::now();
         self.file.sync_all()?;
         self.sync_time += start.elapsed();
         self.failed = false;
-        self.index
-            .extend([record.tip.clone(), record.receipt.clone()]);
-        Ok(true)
+        Ok(())
     }
 }
