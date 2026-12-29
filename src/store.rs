@@ -114,10 +114,21 @@ impl Prepared {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.data
     }
-    pub(crate) fn store(&self, repo: &Repo) -> Result<()> {
-        repo.insert(self.kind, &self.id, &self.data)
+    pub(crate) fn store_all(repo: &Repo, objects: impl Iterator<Item = Self>) -> Result<()> {
+        // One statement handle per prepared patch, not per blob or trie node.
+        // Keep the same insert order, duplicate verification and triggers.
+        let mut statement = repo.db.prepare_cached(INSERT_OBJECT)?;
+        for object in objects {
+            repo.insert_with(&mut statement, object.kind, &object.id, &object.data)?;
+        }
+        Ok(())
     }
 }
+
+// Skip duplicates before INSERT: even an ignored row would run the
+// BEFORE INSERT replacement guard and invalidate other readers.
+const INSERT_OBJECT: &str =
+    "INSERT INTO objects SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)";
 
 impl Repo {
     pub fn init(path: impl AsRef<Path>) -> Result<Self> {
@@ -258,12 +269,17 @@ impl Repo {
         Ok(id)
     }
     fn insert(&self, kind: &str, id: &str, body: &[u8]) -> Result<()> {
-        let count = self
-            .db
-            // Skip duplicates before INSERT: even an ignored row would run
-            // the BEFORE INSERT replacement guard and invalidate other readers.
-            .prepare_cached("INSERT INTO objects SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)")?
-            .execute(params![id, kind, body])?;
+        let mut statement = self.db.prepare_cached(INSERT_OBJECT)?;
+        self.insert_with(&mut statement, kind, id, body)
+    }
+    fn insert_with(
+        &self,
+        statement: &mut rusqlite::Statement<'_>,
+        kind: &str,
+        id: &str,
+        body: &[u8],
+    ) -> Result<()> {
+        let count = statement.execute(params![id, kind, body])?;
         if count == 0 {
             // A duplicate is safe only if the old bytes still match their address.
             ensure!(self.get(kind, id)? == body, "object mismatch");

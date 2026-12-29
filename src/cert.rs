@@ -83,11 +83,12 @@ impl Repo {
         )?)
     }
     pub(crate) fn epoch(&self) -> Result<i64> {
-        Ok(self.db.query_row(
-            "SELECT value FROM integrity_epoch WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )?)
+        // Reuse the statement, never the epoch value: both the prepared
+        // snapshot and the writer must read their own database view.
+        Ok(self
+            .db
+            .prepare_cached("SELECT value FROM integrity_epoch WHERE singleton=1")?
+            .query_row([], |r| r.get(0))?)
     }
     pub(crate) fn check_epoch(&self, epoch: i64) -> Result<()> {
         ensure!(

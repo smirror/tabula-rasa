@@ -183,12 +183,13 @@ impl Repo {
             // Append-only inserts are safe; reject destructive changes since
             // the read snapshot before trusting its proofs or skipping nodes.
             self.check_epoch(epoch)?;
-            for (_, _, blob) in blobs {
-                blob.store(self)?;
-            }
-            for node in pending.nodes {
-                node.store(self)?;
-            }
+            Prepared::store_all(
+                self,
+                blobs
+                    .into_iter()
+                    .map(|(_, _, blob)| blob)
+                    .chain(pending.nodes),
+            )?;
             Ok(snapshot)
         })
     }
