@@ -145,11 +145,11 @@ impl Repo {
         &self,
         id: &str,
         attempt: i64,
+        c: &crate::Candidate,
         v: &Verification,
     ) -> Result<()> {
         let rev = self.hub_guard.get().context("expected managed session")?;
         let epoch = self.epoch()?;
-        let c = self.candidate(id)?;
         let published = self.commit(&c.expected.head)?.snapshot;
         // A check can read past the final tree while attributing a failure.
         // Preserve the actual input even for an intermediate answer stage.

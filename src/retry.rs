@@ -33,14 +33,34 @@ impl Footprint {
 }
 
 impl Repo {
+    /// CLI retry, including the normal scheduler fallback. The second read
+    /// can observe a loss even when the shortcut saw an intact candidate.
+    pub fn retry_or_batch(&self, proof: &str) -> Result<(Batch, bool)> {
+        if let Some(batch) = self.retry_batch(proof)? {
+            return Ok((batch, true));
+        }
+        #[cfg(feature = "hub-trials")]
+        crate::hub::trials::gate("retry-fallback");
+        let (old, _) = self.proof_evidence(None, "retry", proof)?;
+        anyhow::ensure!(!old.submissions.is_empty(), "expected a batch proof");
+        Ok((self.batch(&old.target, old.submissions.len())?, false))
+    }
+
     /// Only reuse the *calculation* behind a previously verified batch. None
     /// means run the normal scheduler. Missing data and storage errors are not
     /// evidence of independence. A new proof and the usual publication CAS are
     /// mandatory even after a hit.
     pub fn retry_batch(&self, proof: &str) -> Result<Option<Batch>> {
+        self.retry_with(proof, None)
+    }
+
+    pub(crate) fn retry_with(
+        &self,
+        proof: &str,
+        session: Option<&crate::hub::Session>,
+    ) -> Result<Option<Batch>> {
         let epoch = self.epoch()?;
-        let prior = self.verification(proof)?;
-        let old = self.proof_candidate(&prior)?;
+        let (old, prior) = self.proof_evidence(session, "retry", proof)?;
         let expected = self.tip(&old.target)?;
         let base = &old.expected.head;
         if old.submissions.is_empty()

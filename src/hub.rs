@@ -372,6 +372,32 @@ impl Repo {
         Ok((c, proof))
     }
 
+    // Preflight released its lock. Never use a bare local read for the
+    // second observation, or let an overtaken check retire a newer attempt.
+    pub(crate) fn check_candidate(&self, s: &Session, id: &str, attempt: i64) -> Result<Candidate> {
+        #[cfg(feature = "hub-trials")]
+        trials::gate("check-reread");
+        self.managed_read(s, "check", id, || {
+            self.check_attempt(id, attempt)?;
+            self.managed_candidate(s, id)
+        })
+    }
+
+    pub(crate) fn proof_evidence(
+        &self,
+        session: Option<&Session>,
+        op: &str,
+        id: &str,
+    ) -> Result<(Candidate, Verification)> {
+        if let Some(s) = session {
+            #[cfg(feature = "hub-trials")]
+            trials::gate("proof-reread");
+            return self.managed_read(s, op, id, || self.managed_proof(s, id, op));
+        }
+        let v = self.verification(id)?;
+        Ok((self.proof_candidate(&v)?, v))
+    }
+
     fn verify_managed(
         &self,
         s: &Session,
@@ -388,7 +414,7 @@ impl Repo {
                 .is_ok()
         });
         let check = self
-            .verify_rule(candidate, &s.policy.rule, reusable)
+            .verify_rule_with(candidate, &s.policy.rule, reusable, Some(s))
             .map_err(|e| crate::gap::Need::for_operation(e, "check", &c.head))?;
         #[cfg(feature = "hub-trials")]
         trials::gate("before-register-proof");
@@ -425,7 +451,7 @@ impl Repo {
         })?;
         // The immediate transaction also checks the immutable policy revision.
         let tip = self
-            .adopt(proof, key)
+            .adopt_impl(proof, key, Some(s), false, || {})
             .map_err(|e| crate::gap::Need::for_operation(e, "publish", &candidate.head))?;
         #[cfg(feature = "hub-trials")]
         trials::gate("after-publish");
@@ -576,10 +602,12 @@ impl Repo {
                 let (old, prior) = self.managed_read(s, "retry", &proof, || {
                     self.managed_proof(s, &proof, "retry")
                 })?;
-                let retry = self.retry_batch(&proof).and_then(|batch| match batch {
-                    Some(b) => Ok(b),
-                    None => self.managed_batch(s, old.submissions.len()),
-                });
+                let retry = self
+                    .retry_with(&proof, Some(s))
+                    .and_then(|batch| match batch {
+                        Some(b) => Ok(b),
+                        None => self.managed_batch(s, old.submissions.len()),
+                    });
                 // An incomplete walk can stop before retry_batch's normal
                 // attempt fence. Recheck before disclosing a dependency to
                 // the authorized operator (not necessarily the first verifier).

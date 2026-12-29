@@ -135,8 +135,18 @@ impl Repo {
 
     // Only the optional cache may be unavailable. The current candidate and
     // every one of its inputs must already have been read successfully.
-    fn reuse_source(&self, prior: &str, next: &Verification) -> Option<Verification> {
-        let old = self.verification(prior).ok()?;
+    fn reuse_source(
+        &self,
+        prior: &str,
+        next: &Verification,
+        session: Option<&crate::hub::Session>,
+    ) -> Option<Verification> {
+        let (candidate, old) = if session.is_some() {
+            let (c, v) = self.proof_evidence(session, "reuse", prior).ok()?;
+            (Some(c), v)
+        } else {
+            (None, self.verification(prior).ok()?)
+        };
         if old.candidate == next.candidate
             || old.command != next.command
             || old.inputs != next.inputs
@@ -144,7 +154,7 @@ impl Repo {
         {
             return None;
         }
-        let candidate = self.proof_candidate(&old).ok()?;
+        let candidate = candidate.or_else(|| self.proof_candidate(&old).ok())?;
         (self.commit(&candidate.head).ok()?.snapshot == old.snapshot).then_some(old)
     }
 
@@ -193,8 +203,18 @@ impl Repo {
     /// A prior proof is a hint, never a substitute for reading this snapshot.
     /// Only the first attempt on another candidate can skip pure evaluation.
     pub fn verify_rule(&self, id: &str, rule: &Rule, prior: Option<&str>) -> Result<Checked> {
+        self.verify_rule_with(id, rule, prior, None)
+    }
+
+    pub(crate) fn verify_rule_with(
+        &self,
+        id: &str,
+        rule: &Rule,
+        prior: Option<&str>,
+        session: Option<&crate::hub::Session>,
+    ) -> Result<Checked> {
         let epoch = self.epoch()?;
-        let (attempt, candidate) = self.begin_verification(id)?;
+        let (attempt, candidate) = self.begin_verification(id, session)?;
         #[cfg(feature = "hub-trials")]
         if self.hub_guard.get().is_some() {
             crate::hub::trials::gate("during-check");
@@ -224,7 +244,7 @@ impl Repo {
         // A previous attempt here may have failed or crashed. Always evaluate
         // retries, even if another candidate has exactly matching evidence.
         if attempt == 1
-            && let Some(old) = prior.and_then(|p| self.reuse_source(p, &check))
+            && let Some(old) = prior.and_then(|p| self.reuse_source(p, &check, session))
         {
             let tx = self.write()?;
             if self.check_attempt(&old.candidate, old.attempt).is_ok()
@@ -239,7 +259,7 @@ impl Repo {
             if !candidate.submissions.is_empty() {
                 self.note_failure(id, attempt, &check.inputs, &check.absent)?;
                 if self.hub_guard.get().is_some() {
-                    self.remember_rejection(id, attempt, &check)?;
+                    self.remember_rejection(id, attempt, &candidate, &check)?;
                 }
             }
             return Err(error.context("verification failed"));

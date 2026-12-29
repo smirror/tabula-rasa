@@ -125,6 +125,41 @@ fn only_current_service_success_can_publish_and_same_request_is_atomic() -> Resu
 }
 
 #[test]
+fn overtaken_managed_rereads_cannot_retire_a_newer_success() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hub");
+    let r = Repo::init(&path)?;
+    let head = input(&r)?;
+    r.set_policy(&policy())?;
+    let rpc = |leaf, body| call(&path, leaf, body);
+    rpc('a', json!({"op":"submit","head":head,"request":"job"}))?;
+    let batch = rpc('c', json!({"op":"prepare","limit":1}))?;
+    let id = batch["candidate"].as_str().unwrap();
+    let check = json!({"op":"check","candidate":id});
+    let old = rpc('c', check.clone())?;
+    let op = Session::open(&r, &"c".repeat(64))?;
+    let pending = r.start_check(id)?;
+    let fresh = rpc('c', check)?;
+    let saved = r.candidate(id)?;
+    r.db.execute("DELETE FROM objects WHERE id=?", [id])?;
+    assert!(r.check_candidate(&op, id, pending).is_err());
+    for action in ["retry", "reuse"] {
+        let err = r
+            .proof_evidence(Some(&op), action, old["proof"].as_str().unwrap())
+            .unwrap_err();
+        assert!(!err.is::<crate::gap::Need>());
+    }
+    assert_eq!(r.save_candidate(&saved)?, id);
+    r.require_intact_attempt(id, pending + 1)?;
+    let tip = rpc(
+        'd',
+        json!({"op":"publish","proof":fresh["proof"],"request":"new"}),
+    )?;
+    assert_eq!(tip["head"], head);
+    Ok(())
+}
+
+#[test]
 fn managed_start_scopes_only_an_unbound_legacy_gap() -> Result<()> {
     for (marker, expected) in [(None, 1), (Some(0), 0), (Some(1), 1)] {
         let dir = tempfile::tempdir()?;

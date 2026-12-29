@@ -292,9 +292,17 @@ impl Repo {
     }
     // Both verification engines cross the same durable boundary. Even a
     // failed first read must supersede any success for this candidate.
-    pub(crate) fn begin_verification(&self, id: &str) -> Result<(i64, Candidate)> {
+    pub(crate) fn begin_verification(
+        &self,
+        id: &str,
+        session: Option<&crate::hub::Session>,
+    ) -> Result<(i64, Candidate)> {
         let attempt = self.start_check(id)?;
-        Ok((attempt, self.candidate(id)?))
+        let candidate = match session {
+            Some(s) => self.check_candidate(s, id, attempt)?,
+            None => self.candidate(id)?,
+        };
+        Ok((attempt, candidate))
     }
     pub(crate) fn start_check(&self, id: &str) -> Result<i64> {
         // Persist invalidation *before* invoking the command. No writer lock
@@ -360,7 +368,7 @@ impl Repo {
         command: &[String],
     ) -> Result<Id> {
         let program = command.first().context("missing command")?;
-        let (attempt, candidate) = self.begin_verification(id)?;
+        let (attempt, candidate) = self.begin_verification(id, None)?;
         let snapshot = self.commit(&candidate.head)?.snapshot;
         if paths.is_empty() && absent.is_empty() {
             let root = self.node(&snapshot)?;
@@ -436,7 +444,7 @@ impl Repo {
     }
     /// Only a local successful verification can move its exact target.
     pub fn adopt(&self, proof: &str, request: &str) -> Result<Tip> {
-        self.adopt_impl(proof, request, false, || {})
+        self.adopt_impl(proof, request, None, false, || {})
     }
     /// Benchmark the same admission path, separating validation from the
     /// conditional write. A full run bypasses all completeness certificates.
@@ -450,7 +458,7 @@ impl Repo {
         self.take_stats();
         let mut start = std::time::Instant::now();
         let mut check = None;
-        let tip = self.adopt_impl(proof, request, full, || {
+        let tip = self.adopt_impl(proof, request, None, full, || {
             check = Some(PhaseStats {
                 us: start.elapsed().as_micros(),
                 stats: self.take_stats(),
@@ -472,20 +480,23 @@ impl Repo {
             &self.actor
         }
     }
-    fn adopt_impl(
+    pub(crate) fn adopt_impl(
         &self,
         proof: &str,
         request: &str,
+        session: Option<&crate::hub::Session>,
         full: bool,
         checked: impl FnOnce(),
     ) -> Result<Tip> {
-        let verification = self.verification(proof)?;
         let payload = format!("adopt:{proof}");
         let actor = self.publication_actor();
         if let Some(t) = self.replay(actor, request, &payload)? {
+            if session.is_none() {
+                self.verification(proof)?;
+            }
             return Ok(t);
         }
-        let c = self.proof_candidate(&verification)?;
+        let (c, verification) = self.proof_evidence(session, "publish", proof)?;
         // Work can be partial. A published main may not depend on a missing object.
         let epoch = if c.target == "main" || !c.submissions.is_empty() {
             Some(if full {

@@ -421,16 +421,7 @@ fn main() -> Result<()> {
         Cmd::Batch { target, limit } => print(repo.batch(&target, limit)?),
         Cmd::ReadyBatch { target, limit } => print(repo.ready_batch(&target, limit)?),
         Cmd::RetryBatch { proof } => {
-            let reused = repo.retry_batch(&proof)?;
-            let hit = reused.is_some();
-            let batch = match reused {
-                Some(batch) => batch,
-                None => {
-                    let old = repo.candidate(&repo.verification(&proof)?.candidate)?;
-                    anyhow::ensure!(!old.submissions.is_empty(), "expected a batch proof");
-                    repo.batch(&old.target, old.submissions.len())?
-                }
-            };
+            let (batch, hit) = repo.retry_or_batch(&proof)?;
             print(serde_json::json!({"recomposed_from_prior":hit,"batch":batch}))
         }
         Cmd::VerifyRule { id, rule, prior } => {
