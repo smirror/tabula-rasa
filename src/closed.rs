@@ -227,7 +227,11 @@ impl Repo {
             && let Some(old) = prior.and_then(|p| self.reuse_source(p, &check))
         {
             let tx = self.write()?;
-            if self.check_attempt(&old.candidate, old.attempt).is_ok() {
+            if self.check_attempt(&old.candidate, old.attempt).is_ok()
+                && self
+                    .require_intact_attempt(&old.candidate, old.attempt)
+                    .is_ok()
+            {
                 return save(tx, true);
             }
         }

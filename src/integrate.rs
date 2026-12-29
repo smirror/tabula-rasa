@@ -299,6 +299,16 @@ impl Repo {
             "INSERT INTO check_attempts VALUES(?,1) ON CONFLICT(candidate) DO UPDATE SET attempt=attempt+1 RETURNING attempt",
             [id],|r|r.get(0),
         )?;
+        // A legacy gap before the first managed check had no attempt number.
+        // Starting a new local attempt atomically fences every preceding one;
+        // do not extend that unknown marker to a future successful check.
+        if self.hub_guard.get().is_none() && tx.table_exists(None, "hub_attempts")? {
+            tx.execute(
+                "UPDATE hub_attempts SET attempt=?-1 WHERE candidate=? AND incomplete=1
+                 AND proof IS NULL AND attempt IS NULL",
+                (attempt, id),
+            )?;
+        }
         tx.commit()?;
         Ok(attempt)
     }
@@ -481,6 +491,7 @@ impl Repo {
             return Ok(t);
         }
         self.check_attempt(&verification.candidate, verification.attempt)?;
+        self.require_intact_attempt(&verification.candidate, verification.attempt)?;
         ensure!(
             self.commit(&c.head)?.snapshot == verification.snapshot,
             "different inputs"

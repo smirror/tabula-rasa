@@ -237,12 +237,27 @@ impl Repo {
     // Recheck the attempt under the policy lock before disclosing a gap. A
     // deterministic re-selection can restore the same candidate ID; it must
     // not silently turn an incomplete verification back into publish authority.
-    fn managed_gap<T>(&self, s: &Session, op: &str, id: &str, error: anyhow::Error) -> Result<T> {
-        if !error.is::<crate::gap::Missing>() {
-            return Err(error);
-        }
-        s.require("read")?;
+    fn managed_read<T>(
+        &self,
+        s: &Session,
+        op: &str,
+        id: &str,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        // The first observation and invalidation must be one operation:
+        // otherwise concurrent selection could restore the object in between.
+        // Release before any evaluation, history walk or publication.
         let tx = self.write()?;
+        let error = match read() {
+            Ok(value) => return Ok(value),
+            Err(e) if e.is::<crate::gap::Missing>() => e,
+            Err(e) => return Err(e),
+        };
+        #[cfg(feature = "hub-trials")]
+        trials::gate("observed-gap");
+        // The caller has already checked verify/adopt. Observing a missing
+        // input retires successful evidence even without permission to learn
+        // what is missing. Do not gate invalidation on disclosure rights.
         tx.execute_batch(HUB_ATTEMPTS)?;
         let (candidate, missing_proof) = if op == "check" {
             (id.to_owned(), false)
@@ -290,13 +305,41 @@ impl Repo {
             }
             Err(e) => return Err(e),
         };
+        // On legacy or still-unchecked registrations there may be no bound
+        // proof. Capture the current attempt, never a future local success.
+        let observed: i64 = if tx.table_exists(None, "check_attempts")? {
+            tx.query_row(
+                "SELECT COALESCE((SELECT attempt FROM check_attempts WHERE candidate=?),0)",
+                [&candidate],
+                |r| r.get(0),
+            )?
+        } else {
+            0
+        };
         tx.execute(
-            "INSERT INTO hub_attempts(candidate,incomplete) VALUES(?,1)
-             ON CONFLICT(candidate) DO UPDATE SET incomplete=1 WHERE incomplete=0",
-            [&candidate],
+            "INSERT INTO hub_attempts(candidate,attempt,incomplete) VALUES(?,?,1)
+             ON CONFLICT(candidate) DO UPDATE SET incomplete=1,
+             attempt=CASE WHEN proof IS NULL THEN excluded.attempt ELSE attempt END",
+            params![candidate, observed],
         )?;
         tx.commit()?;
+        s.require("read")?;
         Err(crate::gap::Need::for_operation(gap, op, id))
+    }
+
+    // Also fence publication and verification reuse inside their final write
+    // transactions. Rebuilding the object does not restore its authority.
+    pub(crate) fn require_intact_attempt(&self, candidate: &str, attempt: i64) -> Result<()> {
+        if self.db.table_exists(None, "hub_attempts")? {
+            let incomplete: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hub_attempts WHERE candidate=? AND incomplete=1
+                 AND (attempt IS NULL OR attempt>=?))",
+                params![candidate, attempt],
+                |r| r.get(0),
+            )?;
+            ensure!(!incomplete, "incomplete verification; check again");
+        }
+        Ok(())
     }
 
     fn managed_proof(&self, s: &Session, id: &str, op: &str) -> Result<(Candidate, Verification)> {
@@ -318,13 +361,8 @@ impl Repo {
         let c = self.managed_candidate(s, &proof.candidate)?;
         // A restored input may still help retry calculate a new batch. It
         // cannot publish or skip evaluation on a different candidate.
-        if op != "retry" && self.db.table_exists(None, "hub_attempts")? {
-            let incomplete: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM hub_attempts WHERE candidate=? AND incomplete=1)",
-                [&proof.candidate],
-                |r| r.get(0),
-            )?;
-            ensure!(!incomplete, "incomplete verification; check again");
+        if op != "retry" {
+            self.require_intact_attempt(&proof.candidate, proof.attempt)?;
         }
         Ok((c, proof))
     }
@@ -336,9 +374,9 @@ impl Repo {
         prior: Option<&str>,
     ) -> Result<crate::Checked> {
         s.require("verify")?;
-        let c = self
-            .managed_candidate(s, candidate)
-            .or_else(|e| self.managed_gap(s, "check", candidate, e))?;
+        let c = self.managed_read(s, "check", candidate, || {
+            self.managed_candidate(s, candidate)
+        })?;
         ensure!(self.tip("main")? == c.expected, "stale candidate");
         let reusable = prior.filter(|id| self.managed_proof(s, id, "reuse").is_ok());
         let check = self
@@ -368,9 +406,9 @@ impl Repo {
         if let Some(tip) = self.replay(self.publication_actor(), key, &format!("adopt:{proof}"))? {
             return Ok(tip);
         }
-        let (candidate, _) = self
-            .managed_proof(s, proof, "publish")
-            .or_else(|e| self.managed_gap(s, "publish", proof, e))?;
+        let (candidate, _) = self.managed_read(s, "publish", proof, || {
+            self.managed_proof(s, proof, "publish")
+        })?;
         // The immediate transaction also checks the immutable policy revision.
         let tip = self
             .adopt(proof, key)
@@ -400,14 +438,18 @@ impl Repo {
             let proof = payload
                 .strip_prefix("adopt:")
                 .context("unexpected operation")?;
-            let c = self.candidate(&self.verification(proof)?.candidate)?;
-            ensure!(
-                c.submissions.len() == 1 && c.submissions[0].request == receipt,
-                "different receipt"
-            );
+            // settle/ keys are exclusive to select_one. finish_batch writes
+            // exactly this receipt's adopted (head, generation) alongside the
+            // operation result. Compare those durable records, not a proof or
+            // candidate which may no longer be available after a lost reply.
             let tip = self
                 .replay(self.publication_actor(), &key, &payload)?
                 .context("missing publication")?;
+            let item = self.status("main", receipt)?.context("unknown receipt")?;
+            ensure!(
+                item.submission.request == receipt && item.adopted.as_ref() == Some(&tip),
+                "different receipt"
+            );
             return Ok(json!({"adopted":tip,"proof":proof,"replay":true}));
         }
         let batch = self.select_one(s, receipt)?;
@@ -517,9 +559,9 @@ impl Repo {
             Call::Retry { proof } => {
                 s.require("verify")?;
                 s.require("read")?;
-                let (old, prior) = self
-                    .managed_proof(s, &proof, "retry")
-                    .or_else(|e| self.managed_gap(s, "retry", &proof, e))?;
+                let (old, prior) = self.managed_read(s, "retry", &proof, || {
+                    self.managed_proof(s, &proof, "retry")
+                })?;
                 let retry = self.retry_batch(&proof).and_then(|batch| match batch {
                     Some(b) => Ok(b),
                     None => self.managed_batch(s, old.submissions.len()),
