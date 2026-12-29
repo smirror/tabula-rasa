@@ -151,6 +151,15 @@ impl Repo {
         let epoch = self.epoch()?;
         let c = self.candidate(id)?;
         let published = self.commit(&c.expected.head)?.snapshot;
+        // A check can read past the final tree while attributing a failure.
+        // Preserve the actual input even for an intermediate answer stage.
+        let entry = |version: &str, root: &str, path: &str| {
+            self.lookup_with(root, path, false, |id, prefix| {
+                self.node(id)
+                    .map_err(|e| crate::gap::Missing::locate(e, Some(version), prefix))
+            })
+        };
+        let final_entry = |path: &str| entry(&c.head, &v.snapshot, path);
         let mut scopes = Vec::new();
         let mut claimed = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
@@ -179,8 +188,8 @@ impl Repo {
                     continue;
                 }
                 let root = self.commit(&stage.head)?.snapshot;
-                let value = self.entry_at(&root, path)?;
-                if value != self.entry_at(&v.snapshot, path)?
+                let value = entry(&stage.head, &root, path)?;
+                if value != final_entry(path)?
                     || (value.is_some()
                         && self.file_identity(&stage.head, path)?.file_id
                             != self.file_identity(&c.head, path)?.file_id)
@@ -204,7 +213,7 @@ impl Repo {
             // introduced this value *before* its last edit. Only the right to
             // correct is limited to an unambiguous final step.
             for &path in &inputs {
-                if self.entry_at(&source.snapshot, path)? == self.entry_at(&v.snapshot, path)?
+                if entry(&sub.source, &source.snapshot, path)? == final_entry(path)?
                     && let Some(other) = claimed.insert(path, &sub.request)
                     && other != &sub.request
                 {
@@ -217,11 +226,11 @@ impl Repo {
             {
                 let base = self.commit(parent)?.snapshot;
                 for &path in &inputs {
-                    let value = self.entry_at(&source.snapshot, path)?;
-                    let old = self.entry_at(&base, path)?;
+                    let value = entry(&sub.source, &source.snapshot, path)?;
+                    let old = entry(parent, &base, path)?;
                     if value != old
-                        && old == self.entry_at(&published, path)?
-                        && value == self.entry_at(&v.snapshot, path)?
+                        && old == entry(&c.expected.head, &published, path)?
+                        && value == final_entry(path)?
                         && (old.is_none()
                             || self.file_identity(parent, path)?.file_id
                                 == self.file_identity(&c.expected.head, path)?.file_id)
