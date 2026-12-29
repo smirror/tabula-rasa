@@ -12,6 +12,12 @@ use std::{
     process::Command,
 };
 
+mod ordinary;
+mod reuse;
+pub(crate) use reuse::HistorySlot;
+#[cfg(test)]
+mod traversal_tests;
+
 const CANDIDATE: &str = "candidate";
 pub(crate) const VERIFIED: &str = "verified";
 
@@ -93,22 +99,43 @@ pub(crate) fn unique_base(a: &HashMap<Id, Vec<Id>>, b: &HashMap<Id, Vec<Id>>) ->
     common.pop_first().cloned()
 }
 
-/// A bounded, connection-local read cache, never a completeness proof.
+const HISTORY_CAPACITY: usize = 4096;
+
+/// Verified commit reads and physical reachability only. Neither
+/// certifies snapshots, grants, or completeness for publication.
 #[derive(Default)]
 pub(crate) struct Ancestry {
     epoch: i64,
+    ordinary: ordinary::Index,
+    original_bytes: usize,
     entries: HashMap<Id, std::sync::Arc<Commit>>,
 }
+
+impl Ancestry {
+    fn clear(&mut self) {
+        // Indexed move positions refer to commits in this same cache.
+        self.ordinary = ordinary::Index::default();
+        self.entries.clear();
+        self.original_bytes = 0;
+    }
+}
+
 impl Repo {
     fn history_commit(&self, id: &str) -> Result<std::sync::Arc<Commit>> {
         let mut cache = self.ancestry.borrow_mut();
         if let Some(c) = cache.entries.get(id) {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.ancestry_hits += 1);
             return Ok(c.clone());
         }
-        let c = std::sync::Arc::new(self.commit(id)?);
-        if cache.entries.len() >= 4096 {
-            cache.entries.clear();
+        let bytes = self.get(crate::store::COMMIT, id)?;
+        let c = std::sync::Arc::new(serde_json::from_slice::<Commit>(&bytes)?);
+        if cache.entries.len() >= HISTORY_CAPACITY {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.capacity_clears += 1);
+            cache.clear();
         }
+        cache.original_bytes += bytes.len();
         cache.entries.insert(id.into(), c.clone());
         Ok(c)
     }
@@ -120,6 +147,12 @@ impl Repo {
         head: &str,
         producers: Option<&Producers<'_>>,
     ) -> Result<HashMap<Id, Vec<Id>>> {
+        #[cfg(feature = "hub-trials")]
+        let _phase = self.prepare.phase(if producers.is_some() {
+            "logical"
+        } else {
+            "physical"
+        });
         // Keep the side of the original walk for physical parents, logical
         // rewrite inputs and missing producer evidence alike.
         self.walk_ancestors(head, producers)
@@ -154,6 +187,8 @@ impl Repo {
             stack.extend(parents.iter().cloned());
             seen.insert(id, parents);
         }
+        #[cfg(feature = "hub-trials")]
+        self.prepare.count(|c| c.visited += seen.len());
         Ok(seen)
     }
     // Only commits exclusive to this side contribute edges. A merge carries
@@ -180,9 +215,21 @@ impl Repo {
         }
         Ok(moves)
     }
-    fn merge_base(&self, left: &str, right: &str) -> Result<Result<MergeBase, BaseIssue>> {
+    fn merge_base(
+        &self,
+        left: &str,
+        right: &str,
+        full: bool,
+    ) -> Result<Result<MergeBase, BaseIssue>> {
+        #[cfg(feature = "hub-trials")]
+        let _phase = self.prepare.phase("base");
         let events = self.relations()?;
         let producers = Producers::new(&events)?;
+        // Always read and validate the current relations, including unrelated
+        // events. Insertions need not advance the destructive-change epoch.
+        if !full && let Some(result) = self.ancestry.borrow().ordinary_base(left, right, &events)? {
+            return Ok(result);
+        }
         let a = self.ancestors(left, Some(&producers))?;
         let b = self.ancestors(right, Some(&producers))?;
         // Missing objects have already stopped the walk with a typed error.
@@ -194,22 +241,37 @@ impl Repo {
                 BaseIssue::Disjoint
             }));
         };
-        // Two independent replacements of the same old version can have
-        // identical physical parents. Use only events on these two histories.
-        let mut amended = [false; 2];
-        for (_, event) in events {
-            if matches!(event.edit, Edit::Amend { .. }) && event.expected.head == base {
-                amended[0] |= a.contains_key(&event.result.head);
-                amended[1] |= b.contains_key(&event.result.head);
-            }
-        }
+        let parallel_amend = parallel_amend(&events, &base, |id| {
+            [a.contains_key(id), b.contains_key(id)]
+        });
         Ok(Ok(MergeBase {
             base,
             left_moves: self.moves_since(&a, &b)?,
             right_moves: self.moves_since(&b, &a)?,
-            parallel_amend: amended == [true; 2],
+            parallel_amend,
         }))
     }
+}
+
+fn parallel_amend(
+    events: &[(Id, crate::Rewrite)],
+    base: &str,
+    contains: impl Fn(&str) -> [bool; 2],
+) -> bool {
+    // Two independent replacements of the same old version can have
+    // identical physical parents. Use only events on these two histories.
+    let mut amended = [false; 2];
+    for (_, event) in events {
+        if matches!(event.edit, Edit::Amend { .. }) && event.expected.head == base {
+            let [left, right] = contains(&event.result.head);
+            amended[0] |= left;
+            amended[1] |= right;
+        }
+    }
+    amended == [true; 2]
+}
+
+impl Repo {
     /// Prepare an integration without moving either ref. Inputs are immutable IDs.
     pub fn propose(&self, target: &str, source: &str) -> Result<Id> {
         self.proposal(target, source, false)
@@ -244,38 +306,58 @@ impl Repo {
         source: &str,
         full: bool,
     ) -> Result<Combination> {
+        #[cfg(feature = "hub-trials")]
+        let _phase = self.prepare.phase("combine");
         let epoch = self.epoch()?;
         {
             let mut cache = self.ancestry.borrow_mut();
             if full || cache.epoch != epoch {
-                cache.entries.clear();
+                #[cfg(feature = "hub-trials")]
+                if !cache.entries.is_empty() && cache.epoch != epoch {
+                    self.prepare.count(|c| c.epoch_clears += 1);
+                }
+                cache.clear();
                 cache.epoch = epoch;
             }
         }
         // Logical ancestry is not permission to discard a physical parent.
         // Only a real fast-forward needs no comparison of the two histories.
-        let result = if self.ancestors(source, None)?.contains_key(left_tip) {
+        let result = if self.physical_contains(source, left_tip, full)? {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.fast_forward += 1);
             Combination::Ready(left_tip.into(), source.into())
-        } else if self.ancestors(left_tip, None)?.contains_key(source) {
+        } else if self.physical_contains(left_tip, source, full)? {
+            #[cfg(feature = "hub-trials")]
+            self.prepare.count(|c| c.already_included += 1);
             Combination::Ready(source.into(), left_tip.into())
         } else {
-            let common = match self.merge_base(left_tip, source)? {
+            let common = match self.merge_base(left_tip, source, full)? {
                 Ok(common) => common,
                 Err(issue) => {
+                    #[cfg(feature = "hub-trials")]
+                    self.prepare.count(|c| c.no_base += 1);
                     self.check_epoch(epoch)?;
                     return Ok(Combination::NoBase(issue));
                 }
             };
+            #[cfg(feature = "hub-trials")]
+            let comparison = self.prepare.phase("comparison");
             let indexes = if full {
+                #[cfg(test)]
+                let index = Self::full_comparison_index;
+                #[cfg(not(test))]
+                let index = Self::index;
                 [
-                    self.index(&common.base)?,
-                    self.index(left_tip)?,
-                    self.index(source)?,
+                    index(self, &common.base)?,
+                    index(self, left_tip)?,
+                    index(self, source)?,
                 ]
             } else {
                 self.comparison_indexes([&common.base, left_tip, source], epoch)?
             };
             let (mut plan, automatic) = self.compare(common, indexes, [left_tip, source])?;
+            #[cfg(feature = "hub-trials")]
+            drop(comparison);
             if plan.paths.is_empty() {
                 let tx = self.write()?;
                 self.check_epoch(epoch)?;

@@ -45,15 +45,25 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
     // REPLACE may suppress the implicit DELETE trigger. Before insertion the
     // old object is still present, even if its own certificate was never
     // persisted. Check the object table, not the partial certificate set.
-    // Bump the epoch once when upgrading stores with the old trigger.
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='guard_replacement')",[],|r|r.get::<_,bool>(0))? {
-        db.execute_batch("SAVEPOINT install_guard;
+    // An explicit rowid can also replace an object with a different ID.
+    // Upgrade the old ID-only guard and invalidate its certificates once.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+            AND name='guard_replacement' AND instr(sql,'NEW.rowid')>0)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute_batch(
+            "SAVEPOINT install_guard;
             DROP TRIGGER IF EXISTS invalidate_replace;
-            CREATE TRIGGER IF NOT EXISTS guard_replacement BEFORE INSERT ON objects
+            DROP TRIGGER IF EXISTS guard_replacement;
+            CREATE TRIGGER guard_replacement BEFORE INSERT ON objects
               WHEN EXISTS(SELECT 1 FROM objects WHERE id=NEW.id)
+                OR EXISTS(SELECT 1 FROM objects WHERE rowid=NEW.rowid)
               BEGIN UPDATE integrity_epoch SET value=value+1; END;
             UPDATE integrity_epoch SET value=value+1;
-            RELEASE install_guard;")?;
+            RELEASE install_guard;",
+        )?;
     }
     // A store-wide upper bound, never a count of the current closure. Count
     // once at migration under the same write lock as trigger installation.

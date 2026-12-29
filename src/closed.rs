@@ -162,7 +162,12 @@ impl Repo {
         (self.commit(&candidate.head).ok()?.snapshot == old.snapshot).then_some(old)
     }
 
-    fn observe_rule(&self, head: &str, rule: &Rule) -> Result<(Id, Vec<String>, Evidence)> {
+    fn observe_rule(
+        &self,
+        head: &str,
+        rule: &Rule,
+        file_id: impl Fn(&str) -> Result<Id>,
+    ) -> Result<(Id, Vec<String>, Evidence)> {
         let snapshot = self.commit(head)?.snapshot;
         let mut paths: BTreeSet<_> = rule.required.iter().cloned().collect();
         if let Some(pair) = &rule.forbid_pair {
@@ -186,8 +191,7 @@ impl Repo {
                     // get checks both kind and digest even on a reuse hit.
                     self.get(BLOB, &file.data)
                         .map_err(|e| crate::gap::Missing::locate(e, Some(head), path))?;
-                    let identity = self.file_identity(head, path)?;
-                    Some((file, identity.file_id))
+                    Some((file, file_id(path)?))
                 }
                 None => None,
             };
@@ -197,7 +201,8 @@ impl Repo {
     }
 
     pub(crate) fn decision_inputs(&self, head: &str, rule: &Rule) -> Result<Id> {
-        let (_, _, evidence) = self.observe_rule(head, rule)?;
+        let (_, _, evidence) =
+            self.observe_rule(head, rule, |path| self.decision_file_id(head, path))?;
         Ok(digest(
             "decision-inputs",
             &serde_json::to_vec(&(ENGINE, rule, evidence))?,
@@ -223,7 +228,9 @@ impl Repo {
         if self.hub_guard.get().is_some() {
             crate::hub::trials::gate("during-check");
         }
-        let (snapshot, inputs, evidence) = self.observe_rule(&candidate.head, rule)?;
+        let (snapshot, inputs, evidence) = self.observe_rule(&candidate.head, rule, |path| {
+            Ok(self.file_identity(&candidate.head, path)?.file_id)
+        })?;
         let check = Verification {
             candidate: id.into(),
             attempt,

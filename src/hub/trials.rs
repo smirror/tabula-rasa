@@ -1,6 +1,7 @@
 //! Instrumented trial binaries only. Never select a gate from a wire request.
 #[path = "../../examples/common/meters.rs"]
 mod meters;
+pub(crate) mod prepare;
 use crate::Repo;
 use meters::{cpu_ns, vfs};
 use std::{
@@ -27,19 +28,31 @@ impl<'a> Trace<'a> {
         std::env::var_os("TABULA_TRIAL_STATS")?;
         repo.take_stats();
         vfs::take();
+        let detail =
+            operation == "prepare" && std::env::var("TABULA_PREPARE_DETAIL").as_deref() == Ok("1");
+        let start = Instant::now();
+        if detail {
+            repo.prepare.start(start);
+        }
         Some(Self {
             repo,
             operation,
-            start: Instant::now(),
+            start,
             cpu: cpu_ns(),
         })
     }
 }
 impl Drop for Trace<'_> {
     fn drop(&mut self) {
-        let wall = self.start.elapsed().as_nanos();
+        let end = Instant::now();
+        let wall = (end - self.start).as_nanos();
         let cpu = cpu_ns().zip(self.cpu).map(|(a, b)| a - b);
-        let row = serde_json::json!({"op":self.operation,"wall_ns":wall,"cpu_ns":cpu,"vfs":vfs::take(),"stats":self.repo.take_stats()});
+        let mut row = serde_json::json!({"op":self.operation,"wall_ns":wall,"cpu_ns":cpu,"vfs":vfs::take(),"stats":self.repo.take_stats()});
+        if self.operation == "prepare"
+            && let Some(detail) = self.repo.prepare.finish(end)
+        {
+            row["prepare_detail"] = detail;
+        }
         let _ = writeln!(std::io::stderr().lock(), "{row}");
     }
 }

@@ -2,7 +2,7 @@
 use super::{
     CONTROL, Credentials, HUB_REPLY, HubReply, Meter, Peer, Remote, TIMEOUT, leaf, put, send, take,
 };
-use crate::{Repo, hub::Session, store::digest};
+use crate::{Repo, hub::Session, integrate::HistorySlot, store::digest};
 use anyhow::{Result, ensure};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::Value;
@@ -30,6 +30,7 @@ impl Repo {
         // Require fresh client-certificate verification on every handshake.
         config.send_tls13_tickets = 0;
         let config = Arc::new(config);
+        let history = Arc::new(HistorySlot::default());
         let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
         loop {
             let (stream, addr) = match listener.accept() {
@@ -48,16 +49,22 @@ impl Repo {
             }
             let db = db.to_owned();
             let config = config.clone();
+            let history = history.clone();
             workers.push(thread::Builder::new().spawn(move || {
                 // Fail closed on a bad handshake, frame or disconnect. Never
                 // print requests, credentials or repository diagnostics.
-                let _ = handle(&db, stream, config);
+                let _ = handle(&db, stream, config, &history);
             })?);
         }
     }
 }
 
-fn handle(db: &Path, stream: TcpStream, config: Arc<ServerConfig>) -> Result<()> {
+fn handle(
+    db: &Path,
+    stream: TcpStream,
+    config: Arc<ServerConfig>,
+    history: &HistorySlot,
+) -> Result<()> {
     let mut sock = Meter::new(stream)?;
     sock.deadline = Some(Instant::now() + TIMEOUT);
     let mut conn = ServerConnection::new(config)?;
@@ -72,7 +79,7 @@ fn handle(db: &Path, stream: TcpStream, config: Arc<ServerConfig>) -> Result<()>
     session.current(&repo)?;
     if let Remote::Hub { call } = action {
         // Never retry a partial write or expose an internal error as text.
-        match reply(&repo, &session, call) {
+        match reply(&repo, &session, call, history) {
             Ok(bytes) => send(&mut io, &bytes),
             Err(_) => put(&mut io, &HubReply::Refused),
         }
@@ -93,8 +100,8 @@ fn handle(db: &Path, stream: TcpStream, config: Arc<ServerConfig>) -> Result<()>
     }
 }
 
-fn reply(repo: &Repo, session: &Session, call: Value) -> Result<Vec<u8>> {
-    let response = match repo.hub(session, call) {
+fn reply(repo: &Repo, session: &Session, call: Value, history: &HistorySlot) -> Result<Vec<u8>> {
+    let response = match repo.hub_with_history(session, call, history) {
         Ok(result) => HubReply::Success(result),
         // Only the operation which has checked ownership and grants can
         // construct a Need. Everything else still goes through Refused.

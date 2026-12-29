@@ -155,6 +155,8 @@ fn intent(task: &str, expected: &Tip, edit: &Edit) -> Result<Id> {
 
 impl Repo {
     pub(crate) fn relations(&self) -> Result<Vec<(Id, Rewrite)>> {
+        #[cfg(feature = "hub-trials")]
+        let _phase = self.prepare.phase("rewrites");
         let mut q = self
             .db
             // The literal predicate also selects the partial index on new stores.
