@@ -12,7 +12,7 @@
 - [P14 ファイルIDと来歴](docs/p14.md)・[P15 独立端末の並列記録](docs/p15.md)・[P12〜15 統合検証](docs/p12-15-results.md)
 - [P15.5 保存モデル比較](docs/p155-results.md)・[P16 先端更新後の再合成](docs/p16-reuse.md)・[常駐する共有先](docs/p16-service.md)
 - [P17 遠隔の回答と修正](docs/p17-results.md)・[P18 権限と復旧](docs/p18-results.md)・[P19 全件決着と回帰](docs/p19-results.md)・[P15.5〜P19 最終照合](docs/p155-p19-final.md)
-- 不足した版・索引・本文・書換え証拠を特定して再開する：[提出・比較・公開](docs/p19-resume.md)・[部分取得・ファイルID](docs/p19-read-resume.md)・[複数欠損](docs/p19-multi-gap.md)・[回答時と再利用時の補完](docs/p19-answer-gap.md)・[失敗した回答の修正と再合成の再開](docs/p19-recheck.md)・[オフライン記録の修正と管理証拠の復旧](docs/p19-offline-proof.md)・[修正前後の候補欠損](docs/p19-correction-gap.md)
+- 不足した版・索引・本文・書換え証拠を特定して再開する：[提出・比較・公開](docs/p19-resume.md)・[部分取得・ファイルID](docs/p19-read-resume.md)・[複数欠損](docs/p19-multi-gap.md)・[回答時と再利用時の補完](docs/p19-answer-gap.md)・[失敗した回答の修正と再合成の再開](docs/p19-recheck.md)・[オフライン記録の修正と管理証拠の復旧](docs/p19-offline-proof.md)・[修正前後の候補欠損](docs/p19-correction-gap.md)・[証拠失効・確定応答の再送と記録回帰](docs/p19-replay-proof.md)
 - `cargo test`：選択記録、失敗時の全体状態、部分取得を含むテスト
 - `cargo run --release --example baseline`：全件 map を複製する参照モデルの時間（永続化・I/O なし）
 
