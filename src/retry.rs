@@ -40,7 +40,7 @@ impl Repo {
     pub fn retry_batch(&self, proof: &str) -> Result<Option<Batch>> {
         let epoch = self.epoch()?;
         let prior = self.verification(proof)?;
-        let old = self.candidate(&prior.candidate)?;
+        let old = self.proof_candidate(&prior)?;
         let expected = self.tip(&old.target)?;
         let base = &old.expected.head;
         if old.submissions.is_empty()

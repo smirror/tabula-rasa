@@ -114,6 +114,51 @@ fn policy_environment_engine_and_command_are_not_interchangeable() -> Result<()>
 }
 
 #[test]
+fn unreadable_candidate_retires_only_the_observed_attempt() -> Result<()> {
+    for mode in ["rule", "command", "adopt", "reuse", "retry"] {
+        for corrupt in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let r = Repo::init(tmp.path().join("db"))?;
+            let rule = Rule::nonempty("x");
+            let a = put(&r, "x", "data")?;
+            let old = r.verify_rule(&a, &rule, None)?.proof;
+            let b = put(&r, "other", "a")?;
+            let data = r.get("candidate", &a)?;
+            r.db.execute(
+                if corrupt {
+                    "UPDATE objects SET data=x'00' WHERE id=?"
+                } else {
+                    "DELETE FROM objects WHERE id=?"
+                },
+                [&a],
+            )?;
+            match mode {
+                "rule" => assert!(r.verify_rule(&a, &rule, None).is_err()),
+                "command" => assert!(
+                    r.verify(&a, &["x".into()], &["/usr/bin/true".into()])
+                        .is_err()
+                ),
+                "adopt" => assert!(r.adopt(&old, "publish").is_err()),
+                "retry" => assert!(r.retry_batch(&old).is_err()),
+                _ => assert!(!r.verify_rule(&b, &rule, Some(&old))?.reused),
+            }
+            r.check_attempt(&a, 2)?;
+            r.db.execute(
+                "INSERT OR REPLACE INTO objects VALUES(?,'candidate',?)",
+                (&a, data),
+            )?;
+            assert!(r.adopt(&old, "publish").is_err());
+            let c = put(&r, "other", "b")?;
+            assert!(!r.verify_rule(&c, &rule, Some(&old))?.reused);
+            let new = r.verify_rule(&a, &rule, None)?.proof;
+            r.check_attempt(&a, 3)?;
+            r.adopt(&new, "publish")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unavailable_prior_is_a_miss_but_unavailable_current_input_fails() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let r = Repo::init(tmp.path().join("db"))?;

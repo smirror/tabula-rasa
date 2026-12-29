@@ -144,7 +144,7 @@ impl Repo {
         {
             return None;
         }
-        let candidate = self.candidate(&old.candidate).ok()?;
+        let candidate = self.proof_candidate(&old).ok()?;
         (self.commit(&candidate.head).ok()?.snapshot == old.snapshot).then_some(old)
     }
 
@@ -194,8 +194,7 @@ impl Repo {
     /// Only the first attempt on another candidate can skip pure evaluation.
     pub fn verify_rule(&self, id: &str, rule: &Rule, prior: Option<&str>) -> Result<Checked> {
         let epoch = self.epoch()?;
-        let candidate = self.candidate(id)?;
-        let attempt = self.start_check(id)?;
+        let (attempt, candidate) = self.begin_verification(id)?;
         #[cfg(feature = "hub-trials")]
         if self.hub_guard.get().is_some() {
             crate::hub::trials::gate("during-check");

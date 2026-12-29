@@ -84,6 +84,16 @@ fn parts(key: &str) -> Result<(&str, &str)> {
     Ok((owner, request))
 }
 
+// Tag only object reads, never registration, authorization or policy errors.
+// anyhow preserves the underlying Missing for the separate disclosure decision.
+#[derive(Debug)]
+struct EvidenceRead;
+impl std::fmt::Display for EvidenceRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unreadable verification evidence")
+    }
+}
+
 // Only the latest successful managed check can identify an absent proof.
 // This binding is never evidence for adoption. Install it lazily on old hubs.
 const HUB_ATTEMPTS: &str = "CREATE TABLE IF NOT EXISTS hub_attempts(
@@ -229,7 +239,7 @@ impl Repo {
     }
     fn managed_candidate(&self, s: &Session, id: &str) -> Result<Candidate> {
         let (answers, _) = self.candidate_answers(id, s.revision)?;
-        let c = self.candidate(id)?;
+        let c = self.candidate(id).context(EvidenceRead)?;
         self.authorize_inputs(s, &c, &answers)?;
         Ok(c)
     }
@@ -250,14 +260,13 @@ impl Repo {
         let tx = self.write()?;
         let error = match read() {
             Ok(value) => return Ok(value),
-            Err(e) if e.is::<crate::gap::Missing>() => e,
+            Err(e) if e.is::<EvidenceRead>() => e,
             Err(e) => return Err(e),
         };
         #[cfg(feature = "hub-trials")]
         trials::gate("observed-gap");
-        // The caller has already checked verify/adopt. Observing a missing
-        // input retires successful evidence even without permission to learn
-        // what is missing. Do not gate invalidation on disclosure rights.
+        // Neither corruption nor lack of read permission exempts the
+        // observed generation from retirement.
         tx.execute_batch(HUB_ATTEMPTS)?;
         let (candidate, missing_proof) = if op == "check" {
             (id.to_owned(), false)
@@ -269,7 +278,7 @@ impl Repo {
                     self.check_attempt(&v.candidate, v.attempt)?;
                     (v.candidate, false)
                 }
-                Err(e) if e.is::<crate::gap::Missing>() => {
+                Err(_) => {
                     let (candidate, attempt): (Id, i64) = tx.query_row(
                         "SELECT candidate,attempt FROM hub_attempts WHERE proof=?",
                         [id],
@@ -278,30 +287,22 @@ impl Repo {
                     self.check_attempt(&candidate, attempt)?;
                     (candidate, true)
                 }
-                Err(e) => return Err(e),
             }
         };
         // Registration attests to ownership and input grants at this immutable
         // revision (authors cannot be operators). Recheck the inputs directly
         // when available; never turn wrong types or corruption into absence.
-        let gap = match self.managed_candidate(s, &candidate) {
+        let mut disclose = error.is::<crate::gap::Missing>();
+        match self.managed_candidate(s, &candidate) {
             Ok(c) => {
                 ensure!(missing_proof, "candidate already restored");
-                ensure!(
-                    op == "retry" || c.expected == self.tip("main")?,
-                    "stale candidate"
-                );
-                error
+                disclose &= op == "retry" || c.expected == self.tip("main")?;
             }
-            Err(e) if e.is::<crate::gap::Missing>() => {
-                let generation = self.registered_generation(&candidate)?;
-                if op != "retry" {
-                    ensure!(
-                        Some(self.tip("main")?.generation) == generation,
-                        "stale candidate"
-                    );
-                }
-                if missing_proof { error } else { e }
+            Err(e) if e.is::<EvidenceRead>() => {
+                disclose &= e.is::<crate::gap::Missing>()
+                    && (op == "retry"
+                        || Some(self.tip("main")?.generation)
+                            == self.registered_generation(&candidate)?);
             }
             Err(e) => return Err(e),
         };
@@ -319,12 +320,14 @@ impl Repo {
         tx.execute(
             "INSERT INTO hub_attempts(candidate,attempt,incomplete) VALUES(?,?,1)
              ON CONFLICT(candidate) DO UPDATE SET incomplete=1,
-             attempt=CASE WHEN proof IS NULL THEN excluded.attempt ELSE attempt END",
+             proof=CASE WHEN attempt=excluded.attempt THEN proof END,
+             attempt=excluded.attempt",
             params![candidate, observed],
         )?;
         tx.commit()?;
+        ensure!(disclose, "unavailable evidence");
         s.require("read")?;
-        Err(crate::gap::Need::for_operation(gap, op, id))
+        Err(crate::gap::Need::for_operation(error, op, id))
     }
 
     // Also fence publication and verification reuse inside their final write
@@ -352,11 +355,13 @@ impl Repo {
             )
             .optional()?
             .context("no active managed proof")?;
+        ensure!(s.allows(&verifier, "verify"), "inactive verifier");
         ensure!(
-            s.allows(&verifier, "verify") && self.proof_matches_rule(id, &s.policy.rule)?,
+            self.proof_matches_rule(id, &s.policy.rule)
+                .context(EvidenceRead)?,
             "inactive verification"
         );
-        let proof = self.verification(id)?;
+        let proof = self.verification(id).context(EvidenceRead)?;
         self.check_attempt(&proof.candidate, proof.attempt)?;
         let c = self.managed_candidate(s, &proof.candidate)?;
         // A restored input may still help retry calculate a new batch. It
@@ -378,7 +383,10 @@ impl Repo {
             self.managed_candidate(s, candidate)
         })?;
         ensure!(self.tip("main")? == c.expected, "stale candidate");
-        let reusable = prior.filter(|id| self.managed_proof(s, id, "reuse").is_ok());
+        let reusable = prior.filter(|id| {
+            self.managed_read(s, "reuse", id, || self.managed_proof(s, id, "reuse"))
+                .is_ok()
+        });
         let check = self
             .verify_rule(candidate, &s.policy.rule, reusable)
             .map_err(|e| crate::gap::Need::for_operation(e, "check", &c.head))?;

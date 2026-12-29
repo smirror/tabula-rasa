@@ -290,6 +290,12 @@ impl Repo {
     pub fn verification(&self, id: &str) -> Result<Verification> {
         Ok(serde_json::from_slice(&self.get(VERIFIED, id)?)?)
     }
+    // Both verification engines cross the same durable boundary. Even a
+    // failed first read must supersede any success for this candidate.
+    pub(crate) fn begin_verification(&self, id: &str) -> Result<(i64, Candidate)> {
+        let attempt = self.start_check(id)?;
+        Ok((attempt, self.candidate(id)?))
+    }
     pub(crate) fn start_check(&self, id: &str) -> Result<i64> {
         // Persist invalidation *before* invoking the command. No writer lock
         // spans execution. A later check may supersede a slow earlier one.
@@ -311,6 +317,20 @@ impl Repo {
         }
         tx.commit()?;
         Ok(attempt)
+    }
+    // A local proof consumer can be the first observer, even if no new
+    // verification was requested. Retire only the attempt it actually read.
+    pub(crate) fn proof_candidate(&self, proof: &Verification) -> Result<Candidate> {
+        let tx = self.write()?;
+        let result = self.candidate(&proof.candidate);
+        if result.is_err() && tx.table_exists(None, "check_attempts")? {
+            tx.execute(
+                "UPDATE check_attempts SET attempt=attempt+1 WHERE candidate=? AND attempt=?",
+                (&proof.candidate, proof.attempt),
+            )?;
+            tx.commit()?;
+        }
+        result
     }
     pub(crate) fn check_attempt(&self, id: &str, expected: i64) -> Result<()> {
         // Older versions did not reliably track failures. Keep their evidence
@@ -339,9 +359,8 @@ impl Repo {
         absent: &[String],
         command: &[String],
     ) -> Result<Id> {
-        let candidate = self.candidate(id)?;
         let program = command.first().context("missing command")?;
-        let attempt = self.start_check(id)?;
+        let (attempt, candidate) = self.begin_verification(id)?;
         let snapshot = self.commit(&candidate.head)?.snapshot;
         if paths.is_empty() && absent.is_empty() {
             let root = self.node(&snapshot)?;
@@ -460,12 +479,12 @@ impl Repo {
         checked: impl FnOnce(),
     ) -> Result<Tip> {
         let verification = self.verification(proof)?;
-        let c = self.candidate(&verification.candidate)?;
         let payload = format!("adopt:{proof}");
         let actor = self.publication_actor();
         if let Some(t) = self.replay(actor, request, &payload)? {
             return Ok(t);
         }
+        let c = self.proof_candidate(&verification)?;
         // Work can be partial. A published main may not depend on a missing object.
         let epoch = if c.target == "main" || !c.submissions.is_empty() {
             Some(if full {

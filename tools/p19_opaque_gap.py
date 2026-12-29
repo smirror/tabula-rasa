@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 
 from p18_faults import interrupt
+from p19_candidate_read import damage, repair
 from p19_managed_gap import restore_proof
 from p19_remeasure import guard
 from p19_resume import Probe, partial_copy
@@ -23,10 +24,25 @@ CASES = (
 )
 
 
+READ_CASES = (
+    "check-corrupt",
+    "check-reader-corrupt",
+    "publish-corrupt",
+    "retry-corrupt",
+    "check-reader-missing",
+    "unknown-corrupt",
+    "ungranted-corrupt",
+    "wrong-proof-corrupt",
+)
+
+
 def exercise(lab, case, before, intermediate):
     publishing = case.startswith("publish")
-    must_retire = publishing or case.startswith("check")
+    corrupt = case.endswith("-corrupt")
+    must_retire = publishing or case.startswith(("check", "retry"))
     lab.policy["members"]["c"]["grants"] = ["adopt" if publishing else "verify"]
+    if "reader" in case or case.startswith("retry"):
+        lab.policy["members"]["c"]["grants"].append("read")
     lab.configure()
     seed = lab.seed({"check": b"ok", "x": b"old", "y": b"old"})
     base = seed["head"]
@@ -43,8 +59,11 @@ def exercise(lab, case, before, intermediate):
     assert joined != first
     lab.stop()
     missing = proof if case == "publish-proof" else first
-    if case != "intact":
+    if corrupt:
+        damage(lab, first, True)
+    elif case != "intact":
         partial_copy(lab, {missing})
+    marker = None
     lab.start()
     if case == "check-race":
         with interrupt(lab, "observed-gap", "c", "check", first):
@@ -68,17 +87,38 @@ def exercise(lab, case, before, intermediate):
         current = h("c", "check", first)["proof"]
         assert current != proof
     else:
-        if publishing:
+        if case.startswith("retry"):
+            h("c", "retry", proof, fail=True)
+        elif case == "wrong-proof-corrupt":
+            h("op", "publish", first, "wrong", fail=True)
+        elif publishing:
             h("c", "publish", proof, "private", fail=True)
         else:
             h(
-                "a" if case == "ungranted" else "c",
+                "a" if case.startswith("ungranted") else "c",
                 "check",
-                "f" * 64 if case == "unknown" else first,
+                "f" * 64 if case.startswith("unknown") else first,
                 fail=True,
             )
-        assert lab.gap is None
+        if case == "check-reader-missing":
+            assert lab.gap["object"] == first and lab.gap["kind"] == "candidate"
+        else:
+            assert lab.gap is None
         lab.stop()
+        if case in READ_CASES:
+            with closing(
+                sqlite3.connect(f"file:{lab.root}/hub/repo?mode=ro", uri=True)
+            ) as db:
+                marker = db.execute(
+                    "SELECT attempt,incomplete FROM hub_attempts WHERE candidate=?",
+                    (first,),
+                ).fetchone()
+            assert marker == (1, int(must_retire and (not before or not corrupt))), (
+                case,
+                marker,
+            )
+        if corrupt:
+            repair(lab, first, True)
         if case in ("check-original", "publish-proof"):
             restore_proof(lab, missing, "verified" if missing == proof else "candidate")
         lab.start()
@@ -109,6 +149,8 @@ def exercise(lab, case, before, intermediate):
     # First eligible attempt on a different candidate with identical rule inputs.
     reused = h("op2", "check", joined, "--prior", proof)["reused"]
     expect_old = (not must_retire or before or intermediate) and case != "intact"
+    if case == "check-reader-missing":
+        expect_old = False
     assert reused == expect_old, (case, "reuse")
     if expect_old:
         adopted = h("op", "publish", proof, "done")
@@ -138,7 +180,8 @@ def exercise(lab, case, before, intermediate):
         ).read_bytes() == b"old"
     return {
         "case": case,
-        "opaque": case != "intact",
+        "marker": marker,
+        "opaque": case not in ("intact", "check-reader-missing"),
         "must_retire": must_retire,
         "old_reused": reused,
         "old_published": expect_old,
@@ -157,12 +200,15 @@ def main():
         help="expect the review regressions before locking and attempt scoping",
     )
     p.add_argument(
-        "--case", choices=(*CASES, "check-local", "check-race"), action="append"
+        "--case",
+        choices=(*CASES, *READ_CASES, "check-local", "check-race"),
+        action="append",
     )
+    p.add_argument("--candidate-reads", action="store_true")
     args = p.parse_args()
     assert __debug__
     rows = []
-    for case in args.case or CASES:
+    for case in args.case or (READ_CASES if args.candidate_reads else CASES):
         guard()
         start = time.monotonic()
         with Probe.open(args.binary) as lab:
