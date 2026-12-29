@@ -1,5 +1,19 @@
 # 候補を読み取れないときの証拠失効と、確定応答の再送
 
+## `48cdd3d` → `d2801d0`：同一試行の並行失効に対する登録・保存フェンス
+
+`src/closed.rs` で `VERIFIED` を保存した後、`src/hub.rs::verify_managed` が管理証拠を登録するまでの間に別要求の `managed_read` が候補読取失敗を観測すると、同じ試行番号のまま `hub_attempts.incomplete=1` が確定する。従来は登録側が `check_attempt`（試行番号一致）だけを確認していたため、先行要求が同じ試行を `incomplete=0` に戻せた。
+
+- `src/hub.rs::verify_managed` の登録トランザクション内で `require_intact_attempt` を確認し、`hub_attempts` の `ON CONFLICT DO UPDATE` にも `WHERE hub_attempts.incomplete=0 OR (hub_attempts.attempt IS NOT NULL AND hub_attempts.attempt<excluded.attempt)` と更新件数確認を課した。`src/closed.rs::verify_rule` の保存と `src/integrate.rs::verify_inputs` でも書込ロック内で `require_intact_attempt` を確認する。あわせて `tools/p19_remeasure.py` の Ruff 指摘（E713）を修正した。
+- `S=target/p19/same-attempt-v1`（`S/build.json`：core `d2801d0`、`normal` `426bbbd7abbe53`、`trials` `b6e64f96b0dbe4`）。`tools/p19_opaque_gap.py S/trials --same-attempt-races`（`S/races.out`）で、計測版の `before-register-proof`（`VERIFIED` コミット済み・管理登録前）に先行 `check` を止め、候補の欠損（`register-race-missing`）と破損（`register-race-corrupt`）を別接続の非閲覧検証者に実TLSで観測させて `(attempt,incomplete)=(2,1)` を確定し、候補を復元してから先行 `check` を再開した。両条件とも先行要求は拒否されて `(2,1)` と `hub_proofs` 未登録を維持し、試行1・試行2の証拠による検証省略・採用はいずれも拒否、試行3の新規検証のみ `(3,0)` で採用・切離し2版復元に成功した。
+- `S/verified.json` の全32工程（`fmt`、`ruff`、`ruff-format`、`clippy -D warnings`、単体2件、debug/release 各138成功・0失敗・1 ignored、上記競合2条件、通常CLI・実TLS新旧、`fence`、`marker`、`settle`、既存P12〜P19回帰14スイート）が負荷中断なしで全通過。
+- 代表性能も `d2801d0` で直列に新規再測定（`target/p19/same-attempt-{main,waves,rec}`、各 `checked.json` と `S/summary.json`）：
+  - **再合成**（`same-attempt-main/retry/report.json`）：失効7620→0 B、再合成3933.5→581.5 µs（比0.146、12/12短縮）、書込比0.107、合計比0.425、独立p50/p95比最大1.022。
+  - **競合採用**（`same-attempt-main/latency/report.json`）：照会→検証済み採用139.71→84.70 ms（比0.609、12/12短縮）、確認込み比0.675、回答後比0.514、ローカル22.22→22.82 ms（比1.041）。48件の `start_resources` は1分負荷最大11.184、空き最小140213813248 B。
+  - **W16混在**（`same-attempt-waves/mixed-summary.json`）：全体p95は1361.84→993.79 ms（比0.716、7/7短縮）、締切1100 ms内は中央値14→16・計98→112/112件、最終両側112/112採用・保留0、毎秒11.59→16.07件、独立p50/p95比0.951/0.951、CLI重なり最小16.141 ms、全試行切離し復元。
+  - **記録**（`same-attempt-rec-record/report.json`、`same-attempt-rec/record16.json`）：W16の9対で初回p50/p95比1.107/1.034、継続1.063/1.044、処理量比0.949で全て既定閾値内。
+- 資源標本 `S/guard.jsonl` の176件すべてで1分負荷最大12.370未満（上限14）、空き最小139300851712 B（上限10 GiB超）、残存プロセス・一時領域0。
+
 ## `e6b3b50` → `1e0959d`：欠損・破損に共通する規則
 
 **候補を元どおりに直しても、検証の成功は復活しない。** 読取に失敗した試行までを失効させる。新しい検証の成功、採用済み操作への同一応答、閲覧を許された人への不足通知はそれぞれ別の判断である。
