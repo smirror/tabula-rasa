@@ -12,7 +12,7 @@ pub struct Record {
     pub objects: Rows,
     pub tip: Row,
     pub receipt: Row,
-    expected: Option<Vec<u8>>,
+    pub(crate) expected: Option<Vec<u8>>,
 }
 
 impl Record {
@@ -48,10 +48,10 @@ fn put(objects: &mut Rows, kind: &str, body: Vec<u8>) -> String {
 }
 
 // P8's private radix node format; the fixture has only single-byte paths.
-#[derive(Default, Serialize)]
-struct Node {
-    file: Option<File<String>>,
-    children: BTreeMap<u8, String>,
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Node {
+    pub file: Option<File<String>>,
+    pub children: BTreeMap<u8, String>,
 }
 
 pub fn prepare(

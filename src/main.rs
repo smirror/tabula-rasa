@@ -22,7 +22,12 @@ enum Cmd {
     Network(remote_cli::Network),
     #[command(flatten)]
     Resolution(resolve_cli::ResolutionCmd),
-    Init,
+    /// Create a new store. By default it can later serve as a managed hub.
+    Init {
+        /// Worker-only store without the hub delivery ledger. Cannot become a hub.
+        #[arg(long)]
+        terminal: bool,
+    },
     /// Edit an expected task tip; both HEAD and GENERATION come from tip.
     Rewrite {
         task: String,
@@ -105,6 +110,23 @@ enum Cmd {
         target: String,
         #[arg(long, default_value_t = 16)]
         limit: usize,
+    },
+    /// Pick runnable receipts; unchanged, unanswered conflicts may be omitted.
+    ReadyBatch {
+        target: String,
+        #[arg(long, default_value_t = 16)]
+        limit: usize,
+    },
+    /// Retry an interrupted publication; fall back to normal scheduling if needed.
+    RetryBatch {
+        proof: String,
+    },
+    /// Apply a trusted local JSON rule, optionally comparing prior evidence.
+    VerifyRule {
+        id: String,
+        rule: PathBuf,
+        #[arg(long)]
+        prior: Option<String>,
     },
     /// Compute a candidate without moving the target (source is a commit ID).
     Propose {
@@ -298,12 +320,21 @@ fn read_edits(
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if matches!(cli.cmd, Cmd::Init) {
-        return print(Repo::init(cli.db)?.tip("work")?);
+    #[cfg(feature = "hub-trials")]
+    tabula_rasa::hub::trials::install()?;
+    if let Cmd::Init { terminal } = cli.cmd {
+        let repo = if terminal {
+            Repo::init_terminal(cli.db)?
+        } else {
+            Repo::init(cli.db)?
+        };
+        return print(repo.tip("work")?);
     }
-    let repo = Repo::open(cli.db)?;
+    let repo = Repo::open(&cli.db)?;
+    #[cfg(feature = "hub-trials")]
+    let _trace = tabula_rasa::hub::trials::Trace::begin(&repo, "cli");
     match cli.cmd {
-        Cmd::Init => unreachable!(),
+        Cmd::Init { .. } => unreachable!(),
         Cmd::Resolution(cmd) => cmd.run(&repo),
         Cmd::Rewrite {
             task,
@@ -368,7 +399,7 @@ fn main() -> Result<()> {
         Cmd::FetchIdentity { source, id, path } => {
             print(repo.fetch_identity(&Repo::open(source)?, &id, &path)?)
         }
-        Cmd::Network(cmd) => cmd.run(&repo),
+        Cmd::Network(cmd) => cmd.run(&repo, &cli.db),
         Cmd::Audit { id } => repo.audit_full(&id),
         Cmd::ArchiveLocal { id, destination } => print(repo.archive_local(&id, destination)?),
         Cmd::Send { id, bundle } => {
@@ -398,6 +429,15 @@ fn main() -> Result<()> {
         } => print(repo.submit(&target, &source, &request, &after)?),
         Cmd::Status { target, request } => print(repo.status(&target, &request)?),
         Cmd::Batch { target, limit } => print(repo.batch(&target, limit)?),
+        Cmd::ReadyBatch { target, limit } => print(repo.ready_batch(&target, limit)?),
+        Cmd::RetryBatch { proof } => {
+            let (batch, hit) = repo.retry_or_batch(&proof)?;
+            print(serde_json::json!({"recomposed_from_prior":hit,"batch":batch}))
+        }
+        Cmd::VerifyRule { id, rule, prior } => {
+            let rule = serde_json::from_slice(&std::fs::read(rule)?)?;
+            print(repo.verify_rule(&id, &rule, prior.as_deref())?)
+        }
         Cmd::Propose { target, source } => print(repo.propose(&target, &source)?),
         Cmd::Candidate { id } => print(repo.candidate(&id)?),
         Cmd::Verify {

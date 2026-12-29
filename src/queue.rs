@@ -8,6 +8,8 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod ready;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Submission {
     pub request: String,
@@ -23,6 +25,15 @@ pub struct SubmissionStatus {
     pub adopted: Option<Tip>,
 }
 
+/// Server-only provenance from the first applied answer onwards. Later
+/// stages fence off paths changed after the owner made their decision.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct AnswerStage {
+    pub request: String,
+    pub head: Id,
+    pub paths: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct Batch {
     pub candidate: Option<Id>,
@@ -33,7 +44,18 @@ pub struct Batch {
     pub details: BTreeMap<String, Conflict>,
     #[serde(default)]
     pub reused: Vec<String>,
+    #[serde(skip)]
+    pub(crate) answer_stages: Vec<AnswerStage>,
     pub deferred: Vec<String>,
+    /// Pending payloads decoded by the inbox scan, not SQLite page visits.
+    #[serde(skip)]
+    pub rows_decoded: usize,
+    /// Submissions passed to the merge comparison (including ready work).
+    #[serde(skip)]
+    pub rows_compared: usize,
+    /// Unchanged pending conflicts omitted from this report by ready_batch.
+    #[serde(skip)]
+    pub rows_suppressed: usize,
 }
 
 impl Repo {
@@ -112,9 +134,22 @@ impl Repo {
             "INSERT INTO submissions(target,request,payload) VALUES(?,?,?)",
             params![target, request, serde_json::to_string(&entry)?],
         )?;
+        if self.hub_guard.get().is_some() {
+            // Only a genuinely new receipt gets ownership. In particular, a
+            // replay of a legacy local name can never be claimed remotely.
+            self.bind_owner(target, &entry)?;
+        }
         #[cfg(test)]
         stop("before-submit");
+        #[cfg(feature = "hub-trials")]
+        if self.hub_guard.get().is_some() {
+            crate::hub::trials::gate("before-submit");
+        }
         tx.commit()?;
+        #[cfg(feature = "hub-trials")]
+        if self.hub_guard.get().is_some() {
+            crate::hub::trials::gate("after-submit");
+        }
         #[cfg(test)]
         stop("after-submit");
         Ok(SubmissionStatus {
@@ -129,16 +164,60 @@ impl Repo {
     pub fn batch(&self, target: &str, limit: usize) -> Result<Batch> {
         ensure!((1..=256).contains(&limit), "batch size must be 1..256");
         let expected = self.tip(target)?;
+        let mut q = self.db.prepare(
+            "SELECT payload FROM submissions WHERE target=? AND adopted IS NULL ORDER BY rowid",
+        )?;
+        let todo = Self::decode_pending(q.query([target])?)?;
+        self.pick_batch(target, limit, expected, todo, None)
+    }
+
+    pub(crate) fn managed_batch(
+        &self,
+        session: &crate::hub::Session,
+        limit: usize,
+    ) -> Result<Batch> {
+        ensure!((1..=256).contains(&limit), "batch size must be 1..256");
+        let expected = self.tip("main")?;
+        let mut q = self.db.prepare(
+            "SELECT s.payload, h.owner FROM submissions s JOIN hub_owners h ON h.request=s.request AND h.payload=s.payload
+             WHERE s.target='main' AND s.adopted IS NULL ORDER BY s.rowid",
+        )?;
+        let mut rows = q.query([])?;
         let mut todo = Vec::new();
-        {
-            let mut q = self.db.prepare(
-                "SELECT payload FROM submissions WHERE target=? AND adopted IS NULL ORDER BY rowid",
-            )?;
-            for data in q.query_map([target], |r| r.get::<_, String>(0))? {
-                todo.push(serde_json::from_str::<Submission>(&data?)?);
+        while let Some(row) = rows.next()? {
+            if session.allows(&row.get::<_, String>(1)?, "submit") {
+                todo.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
             }
         }
-        let mut report = Batch::default();
+        drop(rows);
+        drop(q);
+        self.pick_batch("main", limit, expected, todo, None)
+    }
+
+    pub(crate) fn batch_item(&self, item: Submission) -> Result<Batch> {
+        self.pick_batch("main", 1, self.tip("main")?, vec![item], None)
+    }
+
+    fn decode_pending(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Submission>> {
+        let mut todo = Vec::new();
+        while let Some(row) = rows.next()? {
+            todo.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok(todo)
+    }
+
+    fn pick_batch(
+        &self,
+        target: &str,
+        limit: usize,
+        expected: Tip,
+        mut todo: Vec<Submission>,
+        mut skips: Option<ready::Skips>,
+    ) -> Result<Batch> {
+        let mut report = Batch {
+            rows_decoded: todo.len(),
+            ..Batch::default()
+        };
         let mut chosen = vec![];
         let mut head = expected.head.clone();
         let mut base = String::new();
@@ -166,33 +245,47 @@ impl Repo {
                     report.deferred.push(item.request);
                     continue;
                 }
-                let (b, next) = match self.combine(target, &head, &item.source, false)? {
+                report.rows_compared += 1;
+                let locate = |e| self.comparison_failure(e, None);
+                let mut answered = Vec::new();
+                let (b, next) = match self
+                    .combine(target, &head, &item.source, false)
+                    .map_err(locate)?
+                {
                     Combination::Ready(b, next) => (b, next),
-                    Combination::Ambiguous => {
-                        report
-                            .conflicts
-                            .insert(item.request, "ambiguous or missing merge base".into());
+                    Combination::NoBase(issue) => {
+                        report.conflicts.insert(item.request, issue.reason().into());
                         continue;
                     }
                     Combination::Blocked(plan, automatic) => {
                         let b = plan.base.clone();
                         let reason = plan.reason(&head, &item.source);
-                        match self.review(
-                            Ticket {
-                                target: target.into(),
-                                expected: expected.clone(),
-                                left: head.clone(),
-                                prefix: chosen.clone(),
-                                item: item.clone(),
-                                plan,
-                            },
-                            &automatic,
-                        )? {
-                            Review::Reused(next) => {
+                        match self
+                            .review(
+                                Ticket {
+                                    target: target.into(),
+                                    expected: expected.clone(),
+                                    left: head.clone(),
+                                    prefix: chosen.clone(),
+                                    item: item.clone(),
+                                    plan,
+                                },
+                                &automatic,
+                            )
+                            .map_err(locate)?
+                        {
+                            Review::Reused(next, paths) => {
+                                answered = paths;
                                 report.reused.push(item.request.clone());
                                 (b, next)
                             }
                             Review::Pending(conflict) => {
+                                if chosen.is_empty()
+                                    && item.after.is_empty()
+                                    && let Some(cache) = &mut skips
+                                {
+                                    cache.remember(&item)?;
+                                }
                                 report.details.insert(item.request.clone(), conflict);
                                 report.conflicts.insert(item.request, reason);
                                 continue;
@@ -200,6 +293,13 @@ impl Repo {
                         }
                     }
                 };
+                if !answered.is_empty() || !report.answer_stages.is_empty() {
+                    report.answer_stages.push(AnswerStage {
+                        request: item.request.clone(),
+                        head: next.clone(),
+                        paths: answered,
+                    });
+                }
                 base = b;
                 head = next;
                 report.included.push(item.request.clone());
@@ -209,6 +309,9 @@ impl Repo {
                 break;
             }
             todo = later;
+        }
+        if let Some(cache) = skips {
+            report.rows_suppressed = cache.save(self, target)?;
         }
         if let Some(last) = chosen.last() {
             // The candidate address binds every receipt and the final snapshot.

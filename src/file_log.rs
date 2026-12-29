@@ -67,11 +67,14 @@ impl Metadata {
     pub(crate) fn entry(
         &mut self,
         repo: &Repo,
+        version: &str,
         c: &Commit,
         path: &str,
     ) -> Result<Option<File<Id>>> {
         repo.lookup_with(&c.snapshot, path, false, |id, prefix| {
-            let node: Node = self.read(repo, NODE, id)?;
+            let node: Node = self
+                .read(repo, NODE, id)
+                .map_err(|e| crate::gap::Missing::locate(e, Some(version), prefix))?;
             node.validate_at(prefix)?;
             Ok(node)
         })
@@ -128,16 +131,16 @@ impl Metadata {
                     }
                 }
             }
-            let after = self.entry(repo, &c, dst)?;
+            let after = self.entry(repo, &cursor.id, &c, dst)?;
             for id in &c.parents {
                 let parent: Commit = self.read(repo, COMMIT, id)?;
-                let before = self.entry(repo, &parent, src)?;
+                let before = self.entry(repo, id, &parent, src)?;
                 if src != dst {
                     ensure!(
                         before.is_some()
                             && before == after
-                            && self.entry(repo, &parent, dst)?.is_none()
-                            && self.entry(repo, &c, src)?.is_none(),
+                            && self.entry(repo, id, &parent, dst)?.is_none()
+                            && self.entry(repo, &cursor.id, &c, src)?.is_none(),
                         "invalid move at {}",
                         cursor.id
                     );

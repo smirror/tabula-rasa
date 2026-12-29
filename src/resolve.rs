@@ -10,6 +10,8 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod managed;
+
 const CONFLICT: &str = "conflict";
 const DECISION: &str = "decision";
 
@@ -49,11 +51,25 @@ pub struct Conflict {
 pub(crate) enum Combination {
     Ready(Id, Id),
     Blocked(Box<MergePlan>, Answer),
-    Ambiguous,
+    NoBase(BaseIssue),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BaseIssue {
+    Disjoint,
+    Multiple,
+}
+impl BaseIssue {
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::Disjoint => "no common merge base: disjoint histories",
+            Self::Multiple => "ambiguous merge base: multiple common ancestors",
+        }
+    }
 }
 
 pub(crate) enum Review {
-    Reused(Id),
+    Reused(Id, Vec<String>),
     Pending(Conflict),
 }
 
@@ -241,6 +257,7 @@ impl Repo {
         &self,
         common: MergeBase,
         indexes: [Index; 3],
+        tips: [&str; 2],
     ) -> Result<(MergePlan, Answer)> {
         let mut blocked = BTreeMap::new();
         let [base, left, right] = &indexes;
@@ -277,12 +294,16 @@ impl Repo {
                 (None, _, _) => ConflictKind::AddAdd,
                 (_, None, _) | (_, _, None) => ConflictKind::DeleteModify,
                 (Some(a), Some(l), Some(r)) => {
+                    let read = |version: &str, id: &str| {
+                        self.get(BLOB, id)
+                            .map_err(|e| crate::gap::Missing::locate(e, Some(version), p))
+                    };
                     if a.executable == l.executable
                         && l.executable == r.executable
                         && let Some(data) = distinct_lines(
-                            &self.get(BLOB, &a.data)?,
-                            &self.get(BLOB, &l.data)?,
-                            &self.get(BLOB, &r.data)?,
+                            &read(&common.base, &a.data)?,
+                            &read(tips[0], &l.data)?,
+                            &read(tips[1], &r.data)?,
                         )
                     {
                         automatic.insert(
@@ -342,7 +363,7 @@ impl Repo {
         right: &str,
         patch: &Patch,
     ) -> Result<Id> {
-        let snapshot = self.patch(&self.commit(left)?.snapshot, patch)?;
+        let snapshot = self.patch_version(left, patch)?;
         self.put_json(
             COMMIT,
             &Commit {
@@ -376,6 +397,9 @@ impl Repo {
     /// Return either a fresh merge using an exact prior answer or a local
     /// ticket with only the disputed data. No decision crosses a store boundary.
     pub(crate) fn review(&self, mut ticket: Ticket, automatic: &Answer) -> Result<Review> {
+        if self.hub_guard.get().is_some() {
+            return self.review_managed(ticket, automatic);
+        }
         let tx = self.write()?;
         ticket.plan.patch.extend(self.store_answer(automatic)?);
         let key = ticket.key()?;
@@ -402,10 +426,14 @@ impl Repo {
                 &ticket.plan.patch,
             )?;
             tx.commit()?;
-            return Ok(Review::Reused(head));
+            return Ok(Review::Reused(head, vec![]));
         }
         let id = self.put_json(CONFLICT, &ticket)?;
         tx.commit()?;
+        self.pending_review(ticket, id)
+    }
+
+    fn pending_review(&self, ticket: Ticket, id: Id) -> Result<Review> {
         let mut paths = BTreeMap::new();
         let right = ticket.item.source;
         for (p, entry) in ticket.plan.paths {
@@ -525,7 +553,7 @@ impl Repo {
         }
         ensure!(covered, "outside failed check");
         let root = self.commit(&candidate.head)?.snapshot;
-        let snapshot = self.patch(&root, &self.store_answer(answer)?)?;
+        let snapshot = self.patch_version(&candidate.head, &self.store_answer(answer)?)?;
         ensure!(snapshot != root, "unchanged correction");
         candidate.head = self.put_json(
             COMMIT,

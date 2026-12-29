@@ -137,7 +137,8 @@ impl<'a> Producers<'a> {
         let &(rid, event) = self
             .by_request
             .get(&(c.author.as_str(), c.operation.as_str()))
-            .context("missing rewrite dependency; receive the complete bundle")?;
+            .ok_or_else(|| crate::gap::Missing::new("rewrite-intent", intent))
+            .context("missing rewrite dependency; supply the event for this output")?;
         ensure!(
             event.intent()? == *intent && event.new.iter().any(|out| out == id),
             "conflicting rewrite dependency: {id}"

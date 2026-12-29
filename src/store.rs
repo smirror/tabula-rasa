@@ -71,6 +71,9 @@ pub struct Stats {
 pub struct Repo {
     pub(crate) db: Connection,
     pub(crate) actor: Id,
+    // A service connection is bound once, before dispatch. Ordinary local
+    // operations have no network session and perform no policy SQL.
+    pub(crate) hub_guard: Cell<Option<i64>>,
     stats: Cell<Stats>,
     last_changes: Cell<u64>,
     pub(crate) closure_limit: usize,
@@ -111,14 +114,35 @@ impl Prepared {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.data
     }
-    pub(crate) fn store(&self, repo: &Repo) -> Result<()> {
-        repo.insert(self.kind, &self.id, &self.data)
+    pub(crate) fn store_all(repo: &Repo, objects: impl Iterator<Item = Self>) -> Result<()> {
+        // One statement handle per prepared patch, not per blob or trie node.
+        // Keep the same insert order, duplicate verification and triggers.
+        let mut statement = repo.db.prepare_cached(INSERT_OBJECT)?;
+        for object in objects {
+            repo.insert_with(&mut statement, object.kind, &object.id, &object.data)?;
+        }
+        Ok(())
     }
 }
 
+// Skip duplicates before INSERT: even an ignored row would run the
+// BEFORE INSERT replacement guard and invalidate other readers.
+const INSERT_OBJECT: &str =
+    "INSERT INTO objects SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)";
+
 impl Repo {
+    /// Create a store capable of receiving managed submissions later.
     pub fn init(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::create(path.as_ref(), true)
+    }
+
+    /// A worker can fetch and record locally, but cannot issue a hub policy.
+    /// Never reconstruct an admission ledger from the commits it contains.
+    pub fn init_terminal(path: impl AsRef<Path>) -> Result<Self> {
+        Self::create(path.as_ref(), false)
+    }
+
+    fn create(path: &Path, track_delivery: bool) -> Result<Self> {
         std::fs::File::create_new(path)?;
         let db = Self::connect(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -133,6 +157,15 @@ impl Repo {
           CREATE TABLE refs(name TEXT PRIMARY KEY, head TEXT NOT NULL, generation INTEGER NOT NULL);
           CREATE TABLE operations(actor TEXT, request TEXT, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor,request)) WITHOUT ROWID;
           PRAGMA user_version=2;")?;
+        if track_delivery {
+            // Reserve the authenticated sender before a managed insert. Every
+            // other admission (including genesis) remains unattributed.
+            db.execute_batch(
+                "CREATE TABLE hub_deliveries(version TEXT PRIMARY KEY, sender TEXT) WITHOUT ROWID;
+                 CREATE TRIGGER mark_unattributed AFTER INSERT ON objects WHEN NEW.kind='commit'
+                   BEGIN INSERT INTO hub_deliveries VALUES(NEW.id,NULL) ON CONFLICT DO NOTHING; END;",
+            )?;
+        }
         let repo = Self::load(db)?;
         let snapshot = repo.put_json(NODE, &crate::tree::Node::default())?;
         let genesis = repo.put_json(
@@ -198,6 +231,7 @@ impl Repo {
              CREATE INDEX IF NOT EXISTS pending_submissions ON submissions(target) WHERE adopted IS NULL;"
         )?;
         Ok(Self {
+            hub_guard: Cell::new(None),
             closure_limit: crate::sync::MAX_OBJECTS,
             last_changes: Cell::new(db.total_changes()),
             db,
@@ -208,6 +242,16 @@ impl Repo {
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::load(Self::connect(path.as_ref())?)
+    }
+    // Never bootstrap this from a possibly partial legacy replica: a
+    // missing commit may already have been delivered by another sender.
+    pub(crate) fn tracks_delivery(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='mark_unattributed')
+             AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_deliveries')",
+            [],
+            |row| row.get(0),
+        )?)
     }
     pub fn take_stats(&self) -> Stats {
         let mut stats = self.stats.take();
@@ -223,6 +267,9 @@ impl Repo {
     pub(crate) fn write(&self) -> Result<Transaction<'_>> {
         let start = std::time::Instant::now();
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        if let Some(revision) = self.hub_guard.get() {
+            crate::hub::check_revision(self, revision)?;
+        }
         let mut stats = self.stats.get();
         stats.lock_wait_us += start.elapsed().as_micros() as u64;
         self.stats.set(stats);
@@ -235,12 +282,17 @@ impl Repo {
         Ok(id)
     }
     fn insert(&self, kind: &str, id: &str, body: &[u8]) -> Result<()> {
-        let count = self
-            .db
-            // Skip duplicates before INSERT: even an ignored row would run
-            // the BEFORE INSERT replacement guard and invalidate other readers.
-            .prepare_cached("INSERT INTO objects SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)")?
-            .execute(params![id, kind, body])?;
+        let mut statement = self.db.prepare_cached(INSERT_OBJECT)?;
+        self.insert_with(&mut statement, kind, id, body)
+    }
+    fn insert_with(
+        &self,
+        statement: &mut rusqlite::Statement<'_>,
+        kind: &str,
+        id: &str,
+        body: &[u8],
+    ) -> Result<()> {
+        let count = statement.execute(params![id, kind, body])?;
         if count == 0 {
             // A duplicate is safe only if the old bytes still match their address.
             ensure!(self.get(kind, id)? == body, "object mismatch");
@@ -263,7 +315,18 @@ impl Repo {
             .prepare_cached("SELECT data FROM objects WHERE id=? AND kind=? AND length(data)<=?")?
             .query_row(params![id, kind, MAX_BYTES as i64], |r| r.get(0))
             .optional()?
-            .with_context(|| format!("missing {kind}: {id}"))?;
+            .ok_or_else(|| -> anyhow::Error {
+                // Do not advertise an oversized or wrongly typed object as
+                // resumable absence. The ordinary success path is unchanged.
+                match self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                ) {
+                    Ok(false) => crate::gap::Missing::new(kind, id).into(),
+                    _ => anyhow::anyhow!("invalid stored {kind}: {id}"),
+                }
+            })?;
         ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
         let mut stats = self.stats.get();
         stats.object_bytes_read += bytes.len() as u64;

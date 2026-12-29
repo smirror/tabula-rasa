@@ -1,0 +1,41 @@
+syntax = "proto3";
+package wire;
+
+// P9 transaction envelope. Values are the unchanged bytes of the P9 rows.
+message Row {
+  string key = 1;
+  bytes value = 2;
+}
+message Frame {
+  Row tip = 1;
+  Row receipt = 2;
+  optional bytes expected = 3;
+  repeated Row objects = 4;
+}
+
+// Read projections only; the experiment retains the original node IDs as keys.
+message TreeNode {
+  optional string blob = 1;
+  bool executable = 2;
+  repeated Edge children = 3;
+}
+message Edge {
+  uint32 label = 1;
+  string id = 2;
+}
+
+// Separate read experiment; not an object identity or interchange format.
+message Changeset {
+  repeated string parents = 1;
+  repeated Edit edits = 2;
+}
+message Edit {
+  string path = 1;
+  uint32 kind = 2;
+  Detail detail = 3;
+}
+message Detail {
+  string before = 1;
+  string after = 2;
+  bool executable = 3;
+}

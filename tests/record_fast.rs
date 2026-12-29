@@ -200,6 +200,46 @@ fn concurrent_change_or_late_receipt_failure_cannot_publish() -> Result<()> {
 }
 
 #[test]
+fn corrupt_second_blob_rolls_back_first_insert_and_receipt() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("db");
+    let r = Repo::init(&db)?;
+    let sql = Connection::open(&db)?;
+    let tip = r.record_fast(
+        "work",
+        &r.tip("work")?,
+        vec![Put("b".into(), file("b"))],
+        "seed",
+        "",
+        |p| Ok(file(p)),
+    )?;
+    assert_eq!(
+        sql.execute("UPDATE objects SET data=x'00' WHERE kind='blob'", [])?,
+        1
+    );
+    r.take_stats();
+    let result = r.record_fast(
+        "work",
+        &tip,
+        vec![Put("a".into(), file("a")), Put("b".into(), file("b"))],
+        "batch",
+        "",
+        |p| Ok(file(p)),
+    );
+    assert!(result.unwrap_err().to_string().contains("corrupt blob"));
+    assert_eq!(r.take_stats().blob_bytes_written, 1);
+    assert_eq!(r.tip("work")?, tip);
+    let (blobs, receipts): (i64, i64) = sql.query_row(
+        "SELECT (SELECT count(*) FROM objects WHERE kind='blob'),
+                (SELECT count(*) FROM operations WHERE request='batch')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((blobs, receipts), (1, 0));
+    Ok(())
+}
+
+#[test]
 fn cli_pins_tip_and_replays_only_the_same_files() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();

@@ -80,6 +80,7 @@ impl Walk {
                 self.local
                     .as_ref()
                     .and_then(|all| all.get(id))
+                    .ok_or_else(|| crate::gap::Missing::new("rewrite-intent", id))
                     .context("missing rewrite intent; fetch identity metadata")?
                     .clone()
             };
@@ -94,13 +95,16 @@ impl Walk {
 
     fn entry(&mut self, r: &Repo, id: &str, path: &str) -> Result<Option<File<Id>>> {
         let c: Commit = self.meta.read(r, COMMIT, id)?;
-        self.meta.entry(r, &c, path)
+        self.meta.entry(r, id, &c, path)
     }
 
     fn inputs(&mut self, r: &Repo, at: &FileCursor) -> Result<(&'static str, Vec<FileCursor>)> {
         let path = &at.path;
         let c: Commit = self.meta.read(r, COMMIT, &at.id)?;
-        let file = self.meta.entry(r, &c, path)?.context("absent file")?;
+        let file = self
+            .meta
+            .entry(r, &at.id, &c, path)?
+            .context("absent file")?;
         let same_path = |id: &str| FileCursor {
             id: id.into(),
             path: path.clone(),
@@ -111,7 +115,9 @@ impl Walk {
                 let [parent] = c.parents.as_slice() else {
                     bail!("invalid rewrite parents")
                 };
-                let (_, expected, edit) = self.intent(r, intent)?;
+                let (_, expected, edit) = self
+                    .intent(r, intent)
+                    .map_err(|e| crate::gap::Missing::locate(e, Some(&at.id), path))?;
                 let (source, partial) = match edit {
                     Edit::Amend { draft, .. } => (draft.unwrap_or(expected.head), false),
                     Edit::Squash { .. } => (expected.head, false),
@@ -136,7 +142,7 @@ impl Walk {
                     "inconsistent rewrite snapshot"
                 );
                 ensure!(
-                    self.meta.entry(r, &input, path)?.as_ref() == Some(&file),
+                    self.meta.entry(r, &source, &input, path)?.as_ref() == Some(&file),
                     "inconsistent rewrite entry"
                 );
                 Ok(("rewrite", vec![same_path(&source)]))
@@ -159,7 +165,7 @@ impl Walk {
                         ensure!(
                             prior.is_none()
                                 && self.entry(r, parent, from)?.as_ref() == Some(&file)
-                                && self.meta.entry(r, &c, from)?.is_none(),
+                                && self.meta.entry(r, &at.id, &c, from)?.is_none(),
                             "invalid move"
                         );
                         Ok((
@@ -209,7 +215,9 @@ impl Walk {
                 Origin::Unknown => bail!("unknown history provenance at {id}"),
                 Origin::Ordinary => c.parents,
                 Origin::Rewrite(intent) => {
-                    let (_, expected, edit) = self.intent(r, intent)?;
+                    let (_, expected, edit) = self
+                        .intent(r, intent)
+                        .map_err(|e| crate::gap::Missing::locate(e, Some(&id), ""))?;
                     let input = match edit {
                         Edit::Amend {
                             draft: Some(draft), ..

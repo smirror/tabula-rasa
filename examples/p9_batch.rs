@@ -124,7 +124,21 @@ fn burst(path: &Path, jobs: &[Job]) -> Result<Vec<Receipt>> {
     })
 }
 
-fn trial(w: usize, mode: &str) -> Result<Value> {
+// Optional observers let newer experiments use this exact fixture and oracle
+// without requiring new APIs when this file is built against an old revision.
+pub trait Strategy {
+    fn sample(&mut self, _phase: &str) {}
+    fn prepare(&mut self, r: &Repo, w: usize) -> Result<tabula_rasa::Batch> {
+        r.batch("main", w)
+    }
+    fn check(&mut self, r: &Repo, c: &str) -> Result<String> {
+        verify(r, c)
+    }
+}
+struct Original;
+impl Strategy for Original {}
+
+pub fn trial(w: usize, mode: &str, strategy: &mut impl Strategy) -> Result<Value> {
     let race = mode == "race";
     let mixed = mode == "mixed";
     let tmp = tempfile::tempdir()?;
@@ -168,11 +182,14 @@ fn trial(w: usize, mode: &str) -> Result<Value> {
     let mut winner = None;
     let drain = Instant::now();
     let (tip, end, pack, proof) = loop {
+        strategy.sample("start");
         let start = Instant::now();
-        let pack = r.batch("main", w)?;
+        let pack = strategy.prepare(&r, w)?;
         let prepared = Instant::now();
-        let proof = verify(&r, pack.candidate.as_deref().context("no candidate")?)?;
+        strategy.sample("prepare");
+        let proof = strategy.check(&r, pack.candidate.as_deref().context("no candidate")?)?;
         let verified = Instant::now();
+        strategy.sample("verify");
         if let Some(other) = &other
             && winner.is_none()
         {
@@ -180,9 +197,11 @@ fn trial(w: usize, mode: &str) -> Result<Value> {
             snapshot.execute_batch("BEGIN; SELECT id FROM objects LIMIT 1;")?;
             winner = Some(r.adopt(other, "winner")?);
         }
+        strategy.sample("interruption");
         let adopting = Instant::now();
         let result = r.adopt(&proof, "batch");
         let end = Instant::now();
+        strategy.sample("adopt");
         attempts.push(json!({"batch_us":(prepared-start).as_micros(),
             "verify_us":(verified-prepared).as_micros(),"adopt_us":(end-adopting).as_micros()}));
         if race && attempts.len() == 1 {
@@ -331,7 +350,7 @@ fn main() -> Result<()> {
     for w in [1, 4, 16] {
         for mode in ["ordinary", "race", "burst", "mixed"] {
             if w > 1 || mode != "mixed" {
-                println!("{}", trial(w, mode)?);
+                println!("{}", trial(w, mode, &mut Original)?);
             }
         }
     }

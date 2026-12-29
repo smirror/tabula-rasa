@@ -1,10 +1,11 @@
 use crate::{
     Commit, Edit, Id, Repo, Tip, View,
     history::Producers,
-    resolve::{Combination, MergeBase, Moves},
+    resolve::{BaseIssue, Combination, MergeBase, Moves},
     work,
 };
 use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -12,7 +13,7 @@ use std::{
 };
 
 const CANDIDATE: &str = "candidate";
-const VERIFIED: &str = "verified";
+pub(crate) const VERIFIED: &str = "verified";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Candidate {
@@ -26,6 +27,11 @@ pub struct Candidate {
 }
 
 const CHECK_ATTEMPTS: &str = "CREATE TABLE IF NOT EXISTS check_attempts(candidate TEXT PRIMARY KEY, attempt INTEGER NOT NULL) WITHOUT ROWID;";
+
+// Local bookkeeping only, never a grant. A NULL binding remembers loss of
+// an older proof whose bytes were already unavailable on the first read.
+const PROOF_ATTEMPTS: &str = "CREATE TABLE IF NOT EXISTS proof_attempts(
+    proof TEXT PRIMARY KEY, candidate TEXT, attempt INTEGER) WITHOUT ROWID;";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verification {
@@ -114,6 +120,16 @@ impl Repo {
         head: &str,
         producers: Option<&Producers<'_>>,
     ) -> Result<HashMap<Id, Vec<Id>>> {
+        // Keep the side of the original walk for physical parents, logical
+        // rewrite inputs and missing producer evidence alike.
+        self.walk_ancestors(head, producers)
+            .map_err(|e| self.comparison_failure(e, Some(head)))
+    }
+    fn walk_ancestors(
+        &self,
+        head: &str,
+        producers: Option<&Producers<'_>>,
+    ) -> Result<HashMap<Id, Vec<Id>>> {
         let mut seen = HashMap::new();
         let mut stack = vec![head.to_string()];
         while let Some(id) = stack.pop() {
@@ -164,13 +180,19 @@ impl Repo {
         }
         Ok(moves)
     }
-    fn merge_base(&self, left: &str, right: &str) -> Result<Option<MergeBase>> {
+    fn merge_base(&self, left: &str, right: &str) -> Result<Result<MergeBase, BaseIssue>> {
         let events = self.relations()?;
         let producers = Producers::new(&events)?;
         let a = self.ancestors(left, Some(&producers))?;
         let b = self.ancestors(right, Some(&producers))?;
+        // Missing objects have already stopped the walk with a typed error.
+        // No amount of re-fetching fixes a complete disjoint or criss-cross DAG.
         let Some(base) = unique_base(&a, &b) else {
-            return Ok(None);
+            return Ok(Err(if a.keys().any(|id| b.contains_key(id)) {
+                BaseIssue::Multiple
+            } else {
+                BaseIssue::Disjoint
+            }));
         };
         // Two independent replacements of the same old version can have
         // identical physical parents. Use only events on these two histories.
@@ -181,7 +203,7 @@ impl Repo {
                 amended[1] |= b.contains_key(&event.result.head);
             }
         }
-        Ok(Some(MergeBase {
+        Ok(Ok(MergeBase {
             base,
             left_moves: self.moves_since(&a, &b)?,
             right_moves: self.moves_since(&b, &a)?,
@@ -201,7 +223,7 @@ impl Repo {
         let (base, head) = match self.combine(target, &expected.head, source, full)? {
             Combination::Ready(base, head) => (base, head),
             Combination::Blocked(plan, _) => bail!("{}", plan.reason(&expected.head, source)),
-            Combination::Ambiguous => bail!("ambiguous or missing merge base"),
+            Combination::NoBase(issue) => bail!("{}", issue.reason()),
         };
         self.save_candidate(&Candidate {
             target: target.into(),
@@ -236,7 +258,14 @@ impl Repo {
             Combination::Ready(left_tip.into(), source.into())
         } else if self.ancestors(left_tip, None)?.contains_key(source) {
             Combination::Ready(source.into(), left_tip.into())
-        } else if let Some(common) = self.merge_base(left_tip, source)? {
+        } else {
+            let common = match self.merge_base(left_tip, source)? {
+                Ok(common) => common,
+                Err(issue) => {
+                    self.check_epoch(epoch)?;
+                    return Ok(Combination::NoBase(issue));
+                }
+            };
             let indexes = if full {
                 [
                     self.index(&common.base)?,
@@ -246,7 +275,7 @@ impl Repo {
             } else {
                 self.comparison_indexes([&common.base, left_tip, source], epoch)?
             };
-            let (mut plan, automatic) = self.compare(common, indexes)?;
+            let (mut plan, automatic) = self.compare(common, indexes, [left_tip, source])?;
             if plan.paths.is_empty() {
                 let tx = self.write()?;
                 self.check_epoch(epoch)?;
@@ -257,8 +286,6 @@ impl Repo {
             } else {
                 Combination::Blocked(Box::new(plan), automatic)
             }
-        } else {
-            Combination::Ambiguous
         };
         self.check_epoch(epoch)?;
         Ok(result)
@@ -266,10 +293,99 @@ impl Repo {
     pub fn candidate(&self, id: &str) -> Result<Candidate> {
         Ok(serde_json::from_slice(&self.get(CANDIDATE, id)?)?)
     }
-    pub fn verification(&self, id: &str) -> Result<Verification> {
+    // Callers must keep the same transaction through binding or retirement.
+    pub(crate) fn read_verification(&self, id: &str) -> Result<Verification> {
+        ensure!(!self.db.is_autocommit(), "missing transaction");
         Ok(serde_json::from_slice(&self.get(VERIFIED, id)?)?)
     }
-    fn start_check(&self, id: &str) -> Result<i64> {
+    pub(crate) fn save_verification(&self, v: &Verification) -> Result<Id> {
+        ensure!(!self.db.is_autocommit(), "missing transaction");
+        let id = self.put_json(VERIFIED, v)?;
+        self.db.execute_batch(PROOF_ATTEMPTS)?;
+        // Only actual verification may replace an earlier miss for a not-yet
+        // issued ID. Restoring object bytes cannot do so.
+        self.db.execute(
+            "INSERT OR REPLACE INTO proof_attempts VALUES(?,?,?)",
+            params![id, v.candidate, v.attempt],
+        )?;
+        Ok(id)
+    }
+    // Backfill pre-index successes under the caller's evidence read lock.
+    // Return false if this exact proof was already observed unreadable.
+    pub(crate) fn bind_verification(&self, id: &str, v: &Verification) -> Result<bool> {
+        self.db.execute_batch(PROOF_ATTEMPTS)?;
+        self.db.execute(
+            "INSERT OR IGNORE INTO proof_attempts VALUES(?,?,?)",
+            params![id, v.candidate, v.attempt],
+        )?;
+        Ok(self.db.query_row(
+            "SELECT candidate IS NOT NULL FROM proof_attempts WHERE proof=?",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+    fn retire_attempt(&self, candidate: &str, attempt: i64) -> Result<()> {
+        if self.db.table_exists(None, "check_attempts")? {
+            self.db.execute(
+                "UPDATE check_attempts SET attempt=attempt+1 WHERE candidate=? AND attempt=?",
+                (candidate, attempt),
+            )?;
+        }
+        Ok(())
+    }
+    pub(crate) fn retire_proof(&self, id: &str) -> Result<()> {
+        ensure!(!self.db.is_autocommit(), "missing transaction");
+        self.db.execute_batch(PROOF_ATTEMPTS)?;
+        let mut bound: Option<(Id, i64)> = self.db.query_row(
+            "SELECT candidate,attempt FROM proof_attempts WHERE proof=? AND candidate IS NOT NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        if bound.is_none() && self.db.table_exists(None, "hub_attempts")? {
+            bound = self.db.query_row(
+                "SELECT candidate,attempt FROM hub_attempts WHERE proof=? AND attempt IS NOT NULL",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+        }
+        if let Some((candidate, attempt)) = bound {
+            self.retire_attempt(&candidate, attempt)?;
+        } else if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.db.execute(
+                "INSERT OR IGNORE INTO proof_attempts(proof) VALUES(?)",
+                [id],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn verification(&self, id: &str) -> Result<Verification> {
+        let tx = self.write()?;
+        let result = self.read_verification(id);
+        match &result {
+            Ok(v) if !self.bind_verification(id, v)? => {
+                self.retire_attempt(&v.candidate, v.attempt)?;
+            }
+            Ok(_) => {}
+            Err(_) => self.retire_proof(id)?,
+        }
+        tx.commit()?;
+        result
+    }
+    // Both verification engines cross the same durable boundary. Even a
+    // failed first read must supersede any success for this candidate.
+    pub(crate) fn begin_verification(
+        &self,
+        id: &str,
+        session: Option<&crate::hub::Session>,
+    ) -> Result<(i64, Candidate)> {
+        let attempt = self.start_check(id)?;
+        let candidate = match session {
+            Some(s) => self.check_candidate(s, id, attempt)?,
+            None => self.candidate(id)?,
+        };
+        Ok((attempt, candidate))
+    }
+    pub(crate) fn start_check(&self, id: &str) -> Result<i64> {
         // Persist invalidation *before* invoking the command. No writer lock
         // spans execution. A later check may supersede a slow earlier one.
         let tx = self.write()?;
@@ -278,8 +394,29 @@ impl Repo {
             "INSERT INTO check_attempts VALUES(?,1) ON CONFLICT(candidate) DO UPDATE SET attempt=attempt+1 RETURNING attempt",
             [id],|r|r.get(0),
         )?;
+        // A legacy gap before the first managed check had no attempt number.
+        // Both local and managed starts fence every preceding attempt here.
+        // Bound only that unknown gap; never clear a numbered invalidation.
+        if tx.table_exists(None, "hub_attempts")? {
+            tx.execute(
+                "UPDATE hub_attempts SET attempt=?-1 WHERE candidate=? AND incomplete=1
+                 AND proof IS NULL AND attempt IS NULL",
+                (attempt, id),
+            )?;
+        }
         tx.commit()?;
         Ok(attempt)
+    }
+    // A local proof consumer can be the first observer, even if no new
+    // verification was requested. Retire only the attempt it actually read.
+    pub(crate) fn proof_candidate(&self, proof: &Verification) -> Result<Candidate> {
+        let tx = self.write()?;
+        let result = self.candidate(&proof.candidate);
+        if result.is_err() {
+            self.retire_attempt(&proof.candidate, proof.attempt)?;
+            tx.commit()?;
+        }
+        result
     }
     pub(crate) fn check_attempt(&self, id: &str, expected: i64) -> Result<()> {
         // Older versions did not reliably track failures. Keep their evidence
@@ -308,9 +445,8 @@ impl Repo {
         absent: &[String],
         command: &[String],
     ) -> Result<Id> {
-        let candidate = self.candidate(id)?;
         let program = command.first().context("missing command")?;
-        let attempt = self.start_check(id)?;
+        let (attempt, candidate) = self.begin_verification(id, None)?;
         let snapshot = self.commit(&candidate.head)?.snapshot;
         if paths.is_empty() && absent.is_empty() {
             let root = self.node(&snapshot)?;
@@ -369,23 +505,21 @@ impl Repo {
         }
         let tx = self.write()?;
         self.check_attempt(id, attempt)?;
-        let proof = self.put_json(
-            VERIFIED,
-            &Verification {
-                candidate: id.into(),
-                attempt,
-                snapshot,
-                inputs: paths.to_vec(),
-                absent: absent.to_vec(),
-                command: command.to_vec(),
-            },
-        )?;
+        self.require_intact_attempt(id, attempt)?;
+        let proof = self.save_verification(&Verification {
+            candidate: id.into(),
+            attempt,
+            snapshot,
+            inputs: paths.to_vec(),
+            absent: absent.to_vec(),
+            command: command.to_vec(),
+        })?;
         tx.commit()?;
         Ok(proof)
     }
     /// Only a local successful verification can move its exact target.
     pub fn adopt(&self, proof: &str, request: &str) -> Result<Tip> {
-        self.adopt_impl(proof, request, false, || {})
+        self.adopt_impl(proof, request, None, false, || {})
     }
     /// Benchmark the same admission path, separating validation from the
     /// conditional write. A full run bypasses all completeness certificates.
@@ -399,7 +533,7 @@ impl Repo {
         self.take_stats();
         let mut start = std::time::Instant::now();
         let mut check = None;
-        let tip = self.adopt_impl(proof, request, full, || {
+        let tip = self.adopt_impl(proof, request, None, full, || {
             check = Some(PhaseStats {
                 us: start.elapsed().as_micros(),
                 stats: self.take_stats(),
@@ -412,19 +546,32 @@ impl Repo {
         };
         Ok((tip, check.context("already adopted")?, publish))
     }
-    fn adopt_impl(
+    // Separate authenticated publication requests from the local operation
+    // ledger. Local actors are hex IDs; no legacy client can own this row.
+    pub(crate) fn publication_actor(&self) -> &str {
+        if self.hub_guard.get().is_some() {
+            "hub:publication:v1"
+        } else {
+            &self.actor
+        }
+    }
+    pub(crate) fn adopt_impl(
         &self,
         proof: &str,
         request: &str,
+        session: Option<&crate::hub::Session>,
         full: bool,
         checked: impl FnOnce(),
     ) -> Result<Tip> {
-        let verification = self.verification(proof)?;
-        let c = self.candidate(&verification.candidate)?;
         let payload = format!("adopt:{proof}");
-        if let Some(t) = self.replay(&self.actor, request, &payload)? {
+        let actor = self.publication_actor();
+        if let Some(t) = self.replay(actor, request, &payload)? {
+            if session.is_none() {
+                self.verification(proof)?;
+            }
             return Ok(t);
         }
+        let (c, verification) = self.proof_evidence(session, "publish", proof)?;
         // Work can be partial. A published main may not depend on a missing object.
         let epoch = if c.target == "main" || !c.submissions.is_empty() {
             Some(if full {
@@ -438,21 +585,30 @@ impl Repo {
             None
         };
         checked();
+        #[cfg(feature = "hub-trials")]
+        if self.hub_guard.get().is_some() {
+            crate::hub::trials::gate("before-publish");
+        }
         let tx = self.write()?;
         if let Some(epoch) = epoch {
             self.check_epoch(epoch)?;
         }
-        if let Some(t) = self.replay(&self.actor, request, &payload)? {
+        if let Some(t) = self.replay(actor, request, &payload)? {
             return Ok(t);
         }
         self.check_attempt(&verification.candidate, verification.attempt)?;
+        self.require_intact_attempt(&verification.candidate, verification.attempt)?;
         ensure!(
             self.commit(&c.head)?.snapshot == verification.snapshot,
             "different inputs"
         );
         let result = self.advance(&c.target, &c.expected, &c.head)?;
         self.finish_batch(&c, &result)?;
-        self.remember(&self.actor, request, &payload, &result)?;
+        self.remember(actor, request, &payload, &result)?;
+        #[cfg(feature = "hub-trials")]
+        if self.hub_guard.get().is_some() {
+            crate::hub::trials::gate("in-publish");
+        }
         #[cfg(test)]
         crate::queue::stop("before-adopt");
         tx.commit()?;

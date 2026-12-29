@@ -260,9 +260,12 @@ impl Repo {
             "SELECT done FROM series_requests WHERE sender=? AND request=? AND base=? AND head=?",
             params![sender,request,base,head], |r|r.get(0),
         ).context("series request reused with another base or head")?;
-        let epoch = self.require_complete(base).with_context(|| {
-            format!("receiver must restore base {base}; retry sync-since with the same IDs")
-        })?;
+        let epoch = self
+            .require_complete(base)
+            .map_err(|e| crate::gap::Need::for_operation(e, "push-base", base))
+            .with_context(|| {
+                format!("receiver must restore base {base}; retry sync-since with the same IDs")
+            })?;
         let series=describe().with_context(||{
             format!("supply the indicated dependencies on the source; retry {request} from {base} to {head}")
         })?;
@@ -349,6 +352,10 @@ impl Repo {
     ) -> Result<()> {
         let tx = self.write()?;
         self.check_epoch(epoch)?;
+        // Only the managed transport binds a sender to a principal. Record
+        // first admission atomically with the series, never an author string
+        // or a later retransmission of someone else's immutable version.
+        let managed = self.hub_guard.get().is_some() && self.tracks_delivery()?;
         let mut children = BTreeMap::<&str, Vec<&Id>>::new();
         for (id, step) in &series.steps {
             let [parent] = &step.commit.parents[..] else {
@@ -370,6 +377,14 @@ impl Repo {
                     self.patch(&snapshot, &patch)? == step.commit.snapshot,
                     "incorrect inherited paths at {id}"
                 );
+                if managed {
+                    self.db
+                        .prepare_cached(
+                            "INSERT OR IGNORE INTO hub_deliveries
+                        SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)",
+                        )?
+                        .execute(params![id, sender])?;
+                }
                 ensure!(
                     self.put_json(COMMIT, &step.commit)? == *id,
                     "incorrect commit {id}"

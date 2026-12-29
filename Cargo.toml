@@ -4,6 +4,15 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+model-lab = []
+hub-trials = []
+
+[[example]]
+name = "p155"
+path = "examples/p155.rs"
+required-features = ["model-lab"]
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

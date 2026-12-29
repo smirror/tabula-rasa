@@ -171,6 +171,10 @@ impl Repo {
             return Ok(t);
         }
         tx.commit()?;
+        // The patch already determines the commit bytes. Serialize and hash
+        // before competing for the writer; publish only after revalidation.
+        let commit = Self::record_commit(&plan, request, message, renames, snapshot)?;
+        let head = commit.id().clone();
         self.count(|s| s.record_prepare_us += start.elapsed().as_micros() as u64);
         for (path, executable, blob) in &blobs {
             let current = read(path)?;
@@ -179,17 +183,19 @@ impl Repo {
                 "changed since confirmation: {path}"
             );
         }
-        self.finish_record(&plan, request, message, &payload, renames, || {
+        self.finish_record(&plan, request, &payload, || {
             // Append-only inserts are safe; reject destructive changes since
             // the read snapshot before trusting its proofs or skipping nodes.
             self.check_epoch(epoch)?;
-            for (_, _, blob) in blobs {
-                blob.store(self)?;
-            }
-            for node in pending.nodes {
-                node.store(self)?;
-            }
-            Ok(snapshot)
+            Prepared::store_all(
+                self,
+                blobs
+                    .into_iter()
+                    .map(|(_, _, blob)| blob)
+                    .chain(pending.nodes)
+                    .chain([commit]),
+            )?;
+            Ok(head)
         })
     }
 
@@ -248,22 +254,45 @@ impl Repo {
                 }
             }
         }
-        self.finish_record(plan, request, message, &payload, renames, || {
+        self.finish_record(plan, request, &payload, || {
             for data in contents {
                 self.put(BLOB, &data)?;
             }
-            self.patch(&root, &patch)
+            let snapshot = self.patch(&root, &patch)?;
+            let commit = Self::record_commit(plan, request, message, renames, snapshot)?;
+            let head = commit.id().clone();
+            Prepared::store_all(self, [commit].into_iter())?;
+            Ok(head)
         })
+    }
+
+    fn record_commit(
+        plan: &Plan,
+        request: &str,
+        message: &str,
+        renames: Vec<(String, String)>,
+        snapshot: Id,
+    ) -> Result<Prepared> {
+        Prepared::new(
+            COMMIT,
+            serde_json::to_vec(&Commit {
+                snapshot,
+                parents: vec![plan.expected.head.clone()],
+                author: plan.store.clone(),
+                message: message.into(),
+                operation: request.into(),
+                renames: Some(renames),
+                origin: crate::Origin::Ordinary,
+            })?,
+        )
     }
 
     fn finish_record(
         &self,
         plan: &Plan,
         request: &str,
-        message: &str,
         payload: &str,
-        renames: Vec<(String, String)>,
-        write_snapshot: impl FnOnce() -> Result<Id>,
+        write_commit: impl FnOnce() -> Result<Id>,
     ) -> Result<Tip> {
         let tx = self.write()?;
         let locked = Instant::now();
@@ -271,19 +300,7 @@ impl Repo {
             return Ok(t);
         }
         ensure!(self.tip(&plan.task)? == plan.expected, "stale tip");
-        let snapshot = write_snapshot()?;
-        let head = self.put_json(
-            COMMIT,
-            &Commit {
-                snapshot,
-                parents: vec![plan.expected.head.clone()],
-                author: self.actor.clone(),
-                message: message.into(),
-                operation: request.into(),
-                renames: Some(renames),
-                origin: crate::Origin::Ordinary,
-            },
-        )?;
+        let head = write_commit()?;
         #[cfg(test)]
         crash_at("objects");
         let result = self.advance(&plan.task, &plan.expected, &head)?;

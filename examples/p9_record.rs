@@ -1,12 +1,17 @@
 //! cargo run --locked --release --example p9_record -- 4000 2 4 --api p9 --trials 5
 //! P9_SEED optionally names a persistent hub DB. Use a separate path per N.
+//! --worker-store ledger keeps the attribution ledger on workers (default: terminal).
 //! stdout: JSONL. W independent partial replicas, one closed loop per replica.
 //! Only the hub retains history. Each worker fetches K paths at its tip once.
 //! elapsed_us: first work::read through durable reply, excluding editor writes.
 //! record_us includes reread_us, lock_wait_us and SQLite VFS writes/syncs.
 //! P9 fuses confirmation into record_us (see stats.record_prepare_us).
+#[path = "common/meters.rs"]
+mod meters;
+
 use anyhow::{Result, ensure};
 use clap::{Parser, ValueEnum};
+use meters::{cpu_ns, vfs};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -27,6 +32,13 @@ enum Api {
     P9,
 }
 
+#[derive(Clone, Copy, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum WorkerStore {
+    Terminal,
+    Ledger,
+}
+
 #[derive(Parser, Serialize)]
 struct Cell {
     n: usize,
@@ -34,156 +46,14 @@ struct Cell {
     w: usize,
     #[arg(long, default_value = "p8")]
     api: Api,
+    // p19_record compares the serialized cell exactly. Label each event instead.
+    #[serde(skip)]
+    #[arg(long, default_value = "terminal")]
+    worker_store: WorkerStore,
     #[arg(long, default_value_t = 5)]
     trials: usize,
     #[arg(long, default_value_t = 21)]
     rounds: usize,
-}
-
-#[cfg(target_os = "macos")]
-fn cpu_ns() -> Option<u64> {
-    unsafe extern "C" {
-        fn clock_gettime_nsec_np(clock: u32) -> u64;
-    }
-    // Darwin CLOCK_THREAD_CPUTIME_ID, no pointer arguments.
-    Some(unsafe { clock_gettime_nsec_np(16) })
-}
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn cpu_ns() -> Option<u64> {
-    unsafe extern "C" {
-        fn clock_gettime(clock: i32, ts: *mut [i64; 2]) -> i32;
-    }
-    let mut ts = [0; 2];
-    // Linux CLOCK_THREAD_CPUTIME_ID; timespec is two longs on LP64.
-    (unsafe { clock_gettime(3, &mut ts) } == 0).then(|| (ts[0] * 1_000_000_000 + ts[1]) as u64)
-}
-#[cfg(not(any(
-    target_os = "macos",
-    all(target_os = "linux", target_pointer_width = "64")
-)))]
-fn cpu_ns() -> Option<u64> {
-    None
-}
-
-// Count SQLite's requests, not physical device traffic or system calls. The
-// bundled unix VFS still performs all I/O, locking and durability operations.
-mod vfs {
-    use anyhow::{Result, ensure};
-    use rusqlite::ffi::{self, sqlite3_file, sqlite3_io_methods, sqlite3_vfs};
-    use std::{
-        cell::Cell,
-        ffi::{c_char, c_void},
-        time::Instant,
-    };
-
-    #[derive(Default, Clone, Copy, serde::Serialize)]
-    pub struct Io {
-        reads: u64,
-        read_bytes: u64,
-        read_ns: u64,
-        writes: u64,
-        write_bytes: u64,
-        write_ns: u64,
-        syncs: u64,
-        sync_ns: u64,
-    }
-    thread_local! { static IO: Cell<Io> = Cell::default(); }
-    pub fn take() -> Io {
-        IO.take()
-    }
-
-    // SQLite owns each file from successful xOpen through xClose. Only our
-    // callbacks cast pMethods back to this allocation (first field, repr C).
-    #[repr(C)]
-    struct Probe {
-        methods: sqlite3_io_methods,
-        original: *const sqlite3_io_methods,
-    }
-    unsafe fn original(f: *mut sqlite3_file) -> &'static sqlite3_io_methods {
-        // The bundled unix VFS uses static const method tables.
-        unsafe { &*(*(*f).pMethods.cast::<Probe>()).original }
-    }
-    unsafe extern "C" fn close(f: *mut sqlite3_file) -> i32 {
-        unsafe {
-            let probe = Box::from_raw((*f).pMethods.cast_mut().cast::<Probe>());
-            (*f).pMethods = probe.original;
-            ((*probe.original).xClose.unwrap())(f)
-        }
-    }
-    unsafe extern "C" fn read(f: *mut sqlite3_file, buf: *mut c_void, n: i32, off: i64) -> i32 {
-        let start = Instant::now();
-        let rc = unsafe { (original(f).xRead.unwrap())(f, buf, n, off) };
-        let mut io = IO.get();
-        io.read_ns += start.elapsed().as_nanos() as u64;
-        io.reads += 1;
-        io.read_bytes += n as u64;
-        IO.set(io);
-        rc
-    }
-    unsafe extern "C" fn write(f: *mut sqlite3_file, buf: *const c_void, n: i32, off: i64) -> i32 {
-        let start = Instant::now();
-        let rc = unsafe { (original(f).xWrite.unwrap())(f, buf, n, off) };
-        let mut io = IO.get();
-        io.write_ns += start.elapsed().as_nanos() as u64;
-        io.writes += 1;
-        io.write_bytes += n as u64;
-        IO.set(io);
-        rc
-    }
-    unsafe extern "C" fn sync(f: *mut sqlite3_file, flags: i32) -> i32 {
-        let start = Instant::now();
-        let rc = unsafe { (original(f).xSync.unwrap())(f, flags) };
-        let mut io = IO.get();
-        io.syncs += 1;
-        io.sync_ns += start.elapsed().as_nanos() as u64;
-        IO.set(io);
-        rc
-    }
-    unsafe extern "C" fn open(
-        _: *mut sqlite3_vfs,
-        path: *const c_char,
-        f: *mut sqlite3_file,
-        flags: i32,
-        out: *mut i32,
-    ) -> i32 {
-        unsafe {
-            let unix = ffi::sqlite3_vfs_find(c"unix".as_ptr());
-            let rc = ((*unix).xOpen.unwrap())(unix, path, f, flags, out);
-            if rc == ffi::SQLITE_OK {
-                let original = (*f).pMethods;
-                let methods = sqlite3_io_methods {
-                    xRead: Some(read),
-                    xWrite: Some(write),
-                    xSync: Some(sync),
-                    xClose: Some(close),
-                    ..*original
-                };
-                (*f).pMethods = Box::into_raw(Box::new(Probe { methods, original })).cast();
-            }
-            rc
-        }
-    }
-    pub fn install() -> Result<()> {
-        // Register once before opening any DB or starting threads. SQLite
-        // retains the VFS pointer for the lifetime of this standalone process.
-        unsafe {
-            let unix = ffi::sqlite3_vfs_find(c"unix".as_ptr());
-            ensure!(
-                !unix.is_null() && unix == ffi::sqlite3_vfs_find(std::ptr::null()),
-                "expected default unix VFS"
-            );
-            let probe = Box::new(sqlite3_vfs {
-                zName: c"p9-count".as_ptr(),
-                xOpen: Some(open),
-                ..*unix
-            });
-            ensure!(
-                ffi::sqlite3_vfs_register(Box::into_raw(probe), 1) == ffi::SQLITE_OK,
-                "VFS registration failed"
-            );
-        }
-        Ok(())
-    }
 }
 
 fn path(i: usize) -> String {
@@ -224,6 +94,7 @@ struct Stages {
     edit_us: u128,
 }
 struct Sample {
+    request: String,
     begin: Instant,
     end: Instant,
     cpu_us: Option<u64>,
@@ -307,6 +178,7 @@ impl Worker {
             let cpu_us = cpu_ns().zip(cpu).map(|(end, start)| (end - start) / 1000);
             let failed = reply.is_err();
             rows.push(Sample {
+                request,
                 begin,
                 end,
                 cpu_us,
@@ -360,7 +232,10 @@ fn trial(cell: &Cell, trial: usize, root: &Path, source: &Repo, base: &str) -> R
             paths: (who * cell.k..(who + 1) * cell.k).map(path).collect(),
             who,
         };
-        let repo = Repo::init(&worker.db)?;
+        let repo = match cell.worker_store {
+            WorkerStore::Terminal => Repo::init_terminal(&worker.db)?,
+            WorkerStore::Ledger => Repo::init(&worker.db)?,
+        };
         repo.fetch_paths(source, base, &worker.paths)?;
         let commit = repo.commit(base)?;
         ensure!(
@@ -412,6 +287,7 @@ fn trial(cell: &Cell, trial: usize, root: &Path, source: &Repo, base: &str) -> R
             println!(
                 "{}",
                 json!({"op":"record", "api":cell.api,"n":cell.n,"k":cell.k,"w":cell.w,
+                "worker_store":cell.worker_store,"request":row.request,
                 "trial":trial,"who":worker.who,"i":i,"first":i==0,"start_us":(row.begin-first).as_micros(),
                 "elapsed_us":(row.end-row.begin).as_micros(),"cpu_us":row.cpu_us,"cpu_scope":"thread",
                 "stages":row.stages,"stats":row.stats,"sqlite_vfs":row.io,"error":error})
@@ -423,7 +299,8 @@ fn trial(cell: &Cell, trial: usize, root: &Path, source: &Repo, base: &str) -> R
     }
     println!(
         "{}",
-        json!({"op":"trial","cell":cell,"trial":trial,"hub_history":HISTORY,"fetched_versions":1,"setup_us":setup_us,
+        json!({"op":"trial","cell":cell,"worker_store":cell.worker_store,"trial":trial,
+        "hub_history":HISTORY,"fetched_versions":1,"setup_us":setup_us,
         "wall_us":(last-first).as_micros(),"completed":completed,"failed":failures,
         "skipped":cell.w*cell.rounds-completed-failures,"verification_errors":errors,
         "io_scope":"work::read and editor payloads; SQLite xRead/xWrite requests and xSync, not OS calls or device IO"})
@@ -466,7 +343,8 @@ fn main() -> Result<()> {
     };
     println!(
         "{}",
-        json!({"op":"seed","cell":cell,"hub_history":HISTORY,"elapsed_us":start.elapsed().as_micros(),"sqlite":rusqlite::version(),
+        json!({"op":"seed","cell":cell,"worker_store":cell.worker_store,"base":base,
+            "hub_history":HISTORY,"elapsed_us":start.elapsed().as_micros(),"sqlite":rusqlite::version(),
             "os":std::env::consts::OS,"arch":std::env::consts::ARCH,"revision_label":std::env::var("P9_REVISION").ok()})
     );
     for i in 1..=cell.trials {
