@@ -1,0 +1,197 @@
+"""Serial P16/P17/P19 representative reruns; never append to a previous result.
+
+Build release p16_batch and p9_record and save the two CLI variants first.
+Each phase is optional so a load-guard stop can be retried in a new directory
+without remeasuring unrelated inputs. No pilot data or thresholds are written.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import statistics as st
+import subprocess
+import sys
+from pathlib import Path
+
+from p19_report import read, trial
+
+ROOT = Path(__file__).resolve().parents[1]
+ARCHIVE = ROOT / "target/p19"
+
+
+def guard():
+    load = os.getloadavg()[0]
+    free = shutil.disk_usage(ARCHIVE).free
+    if load >= (os.cpu_count() or 1) or free <= 10 * 2**30:
+        raise RuntimeError(
+            f"resource stop before next phase: load={load:.2f} free_GiB={free // 2**30}"
+        )
+
+
+def run(log, script, *args, timeout=480, stats=False):
+    guard()
+    env = dict(os.environ, TMPDIR=str(ARCHIVE))
+    for key in ("TABULA_TRIAL_FRAMES", "TABULA_TRIAL_STATS"):
+        env.pop(key, None)
+    if stats:
+        env["TABULA_TRIAL_STATS"] = "1"
+    with log.open("xb") as out, log.with_suffix(".err").open("xb") as err:
+        subprocess.run(
+            [sys.executable, "-B", ROOT / "tools" / script, *args],
+            cwd=ROOT,
+            env=env,
+            check=True,
+            timeout=timeout,
+            stdout=out,
+            stderr=err,
+        )
+
+
+def mixed(out, initial, fast):
+    pairs = []
+    metrics = {m: [] for m in ("initial", "fast")}
+    for i in range(7):
+        pair = {"trial": i}
+        for mode in ["initial", "fast"] if i % 2 == 0 else ["fast", "initial"]:
+            f = out / f"16-{i}-{mode}.json"
+            b, flags = (initial, ["--initial"]) if mode == "initial" else (fast, [])
+            run(
+                f.with_suffix(".txt"),
+                "p19_mixed.py",
+                f,
+                b,
+                "--width",
+                "16",
+                *flags,
+                timeout=90,
+            )
+            d = read(f)
+            rows = d["rows"]
+            r = trial(d)
+            assert all(
+                s["checks"] == 1
+                and s["rechecks"] == 0
+                and s["confirmed"] >= s["adopted"]
+                for s in rows
+            )
+            assert len({s["candidate_group"] for s in rows}) == 8
+            v = [s["adopted"] - s["start_submit"] for s in rows]
+            assert len(v) == 16 and max(v) == r["all_successful_us_95"]
+            pair[mode] = {
+                "submitted": len(v),
+                "adopted": sum(s["confirmed"] >= s["adopted"] for s in rows),
+                "p95_us": max(v),
+                "within_1100ms": sum(t <= 1100000 for t in v),
+            }
+            metrics[mode].append(r)
+        pair["ratio"] = pair["fast"]["p95_us"] / pair["initial"]["p95_us"]
+        pairs.append(pair)
+    summary = {"pairs": pairs}
+    for k in (
+        "all_successful_us_95",
+        "independent_successful_us_50",
+        "independent_successful_us_95",
+        "within",
+        "rate",
+    ):
+        a, b = ([r[k] for r in metrics[m]] for m in ["initial", "fast"])
+        summary[k] = [
+            st.median(a),
+            st.median(b),
+            st.median(y / x for x, y in zip(a, b, strict=True)),
+            sum(x > y for x, y in zip(a, b, strict=True)),
+            [sum(a), sum(b)] if k == "within" else None,
+        ]
+    with (out / "mixed-summary.json").open("x") as f:
+        json.dump(summary, f, indent=2)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("name", help="new result directory name directly under target/p19")
+    p.add_argument("normal", type=Path)
+    p.add_argument("trials", type=Path)
+    phases = ["retry", "latency", "mixed", "record"]
+    p.add_argument("--phase", choices=phases, action="append")
+    args = p.parse_args()
+    if not __debug__ or not args.name.replace("-", "").isalnum():
+        p.error("use Python assertions and a new alphanumeric or hyphenated name")
+    normal = args.normal.resolve(strict=True)
+    fast = args.trials.resolve(strict=True)
+    out = ARCHIVE / args.name
+    record = ARCHIVE / (args.name + "-record")
+    initial = ARCHIVE / "p17-initial/trials"
+    base = ARCHIVE / "base"
+    batch = ROOT / "target/release/examples/p16_batch"
+    if record.exists():
+        p.error("record output exists")
+    guard()
+    out.mkdir(mode=0o700)
+
+    def hashes():
+        return {
+            str(b.name): hashlib.sha256(b.read_bytes()).hexdigest()
+            for b in [normal, fast, batch]
+        }
+
+    before = hashes()
+    with (out / "binaries.json").open("x") as f:
+        json.dump(before, f)
+    for phase in args.phase or phases:
+        if phase == "retry":
+            run(
+                out / "retry.txt",
+                "p16_trials.py",
+                out / "retry",
+                "12",
+                f"base={base}/p16_batch",
+                *[
+                    f"{key}={batch}:{key}"
+                    for key in [
+                        "calc",
+                        "full",
+                        "closed-full",
+                        "closed-calc",
+                        "closed-reuse",
+                    ]
+                ],
+            )
+            run(out / "retry/report.json", "p16_report.py", out / "retry")
+        elif phase == "latency":
+            run(
+                out / "latency.txt",
+                "p17_latency.py",
+                out / "latency",
+                "12",
+                f"initial={initial}",
+                f"fast={fast}",
+                f"p15={base}/tabula-rasa",
+                f"local={normal}",
+                stats=True,
+            )
+        elif phase == "mixed":
+            mixed(out, initial, fast)
+        else:
+            run(out / "record.txt", "p19_record.py", record, "--reps", "9")
+            raw = (record / "report.json").read_bytes()
+            data = {
+                k: v["paired_working_over_base"]["median"]
+                for k, v in json.loads(raw)["summary"]["16"].items()
+                if k == "records_s" or ".elapsed_us.p" in k and not "per" in k
+            }
+            with (out / "record16.json").open("x") as f:
+                json.dump(
+                    {
+                        "source_sha256": hashlib.sha256(raw).hexdigest(),
+                        "paired_medians": data,
+                    },
+                    f,
+                )
+        assert before == hashes()
+        print(phase, "done", flush=True)
+
+
+if __name__ == "__main__":
+    main()
