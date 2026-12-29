@@ -1,6 +1,6 @@
 # P15.5〜P19 最終照合
 
-**最終追記**：[競合の提示後・回答後の再開と最終再測定](p19-answer-gap.md) が通常core・CLI `7d0d5ad` の結果。[複数欠損時の比較](p19-multi-gap.md) は `6f408b9`、試験 `ff717f6` の結果。[読取の再開](p19-read-resume.md) は `9a3e31e` の結果。[提出側の不足証拠の通知と再開](p19-resume.md) は `3aaa3ac` の結果。[前回の完了監査の追試・独立担当者の記録](p19-audit.md) は転送前後の端末別照合、元票別の再判断と再検証、計測コード `ddaaf55` での再測定を記載した。以下はその前の `ab42bff` の結果。
+**最終追記**：[失敗した回答の修正・再合成の再開と最終再測定](p19-recheck.md) が通常core・CLI `2f572f9` の結果。[競合の提示後・回答後の再開](p19-answer-gap.md) は `7d0d5ad` の結果。[複数欠損時の比較](p19-multi-gap.md) は `6f408b9`、試験 `ff717f6` の結果。[読取の再開](p19-read-resume.md) は `9a3e31e` の結果。[提出側の不足証拠の通知と再開](p19-resume.md) は `3aaa3ac` の結果。[前回の完了監査の追試・独立担当者の記録](p19-audit.md) は転送前後の端末別照合、元票別の再判断と再検証、計測コード `ddaaf55` での再測定を記載した。以下はその前の `ab42bff` の結果。
 
 - **端末**：A/B/C の作業DBに残った本文は117/42/14 B。無関係な1 MiBは取得せず、Aは共有先停止中に2回記録。最新文書だけを別名で取得し、次の提出まで4件採用した。明示的な監査用の全取得は別端末。
 - **共有先**：検証後に別の変更が先行した16件で、履歴外となる統合コミットと索引は7620→0 B、再合成3792.5→550 µs。古い候補と検証票2315 Bは残る。
@@ -49,5 +49,5 @@ PYTHONPATH=tools python3 -B -c 'from p17_flow import failed_pair,run; run(failed
 for test in p16_race p18_faults; do TABULA_TRIAL_STATS=1 python3 -B "tools/$test.py" "$R/trials"; done
 ```
 
-- `R/{debug,release}.txt` はそれぞれ133成功・0失敗・1 ignored。`R/{fmt,clippy,ruff}.txt` 成功。`R/p12_15_flow.txt`, `R/p16_{service,race}.txt`, `R/p17_{flow,cases}.json`, `R/{pair,faults,p19_restore}.json`, `R/p18_scope.jsonl`。
+- `R/{debug,release}.txt` はそれぞれ133成功・0失敗・1 ignored。`R/{fmt,clippy,ruff}.txt` 成功。`R/p12_15_flow.txt`, `R/p16_{service,race}.txt`, `R/p17_{flow,cases}.json`, `R/{pair,faults,p19_restore}.json`。`R/p18_scope.jsonl` は後の検査で上書きされたため、旧バイナリによる再実行結果 `R/final/archive-scope-rerun/p18_scope.jsonl` と[記録上の制限](p19-recheck.md)を参照。
 - 再測定は各リンク先の再現コマンドで現行版を上記バイナリに置き換える。[P16](p16-reuse.md) の12対 `R/retry/report.json`、[P17](p17-results.md) の12対 `R/latency/report.json`、[P19](p19-results.md) のW16だけ7対 `R/16-試行番号-{initial,fast}.json` と記録9対 `target/p19/record-recheck/report.json`。主測定と並行した別試験はなし。結果は合成値のみで、秘密鍵と作業DBは保存しない。
