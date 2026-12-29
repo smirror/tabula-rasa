@@ -20,6 +20,7 @@ pub const MODES: [&str; 6] = [
     "redb-shared",
     "log",
 ];
+pub const COMPARISON: [&str; 5] = ["sqlite", "log", "buffa", "lazy", "binary"];
 const TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("kv");
 
 pub enum Store {
@@ -71,8 +72,8 @@ pub fn workers(dir: &Path, mode: &str, w: usize) -> Result<Vec<Store>> {
             let db = redb(&shared)?;
             (0..w).map(|_| Store::Redb(db.clone())).collect()
         }
-        "log" => {
-            let log = Arc::new(Mutex::new(Log::open(&shared, None)?));
+        "log" | "buffa" | "lazy" | "binary" => {
+            let log = Arc::new(Mutex::new(Log::open(&shared, mode, None)?));
             (0..w).map(|_| Store::Append(log.clone())).collect()
         }
         _ => unreachable!(),
@@ -166,8 +167,8 @@ pub fn load(dir: &Path, mode: &str, who: usize) -> Result<Rows> {
                 rows.insert(k.value().to_owned(), v.value().to_vec());
             }
         }
-        "log" => {
-            Log::open(&shared, Some(&mut rows))?;
+        "log" | "buffa" | "lazy" | "binary" => {
+            Log::open(&shared, mode, Some(&mut rows))?;
         }
         _ => unreachable!(),
     }

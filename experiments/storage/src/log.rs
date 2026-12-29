@@ -1,4 +1,7 @@
-use crate::record::{Record, Rows};
+use crate::{
+    codec,
+    record::{Record, Rows},
+};
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,13 +12,16 @@ use std::{
 
 pub struct Log {
     file: File,
+    mode: String,
+    pub encode_time: std::time::Duration,
+    pub sync_time: std::time::Duration,
     index: Rows,
     failed: bool,
 }
 
 impl Log {
     // Capture objects only for the offline audit. Writers need just tips and receipts.
-    pub fn open(path: &Path, mut audit: Option<&mut Rows>) -> Result<Self> {
+    pub fn open(path: &Path, mode: &str, mut audit: Option<&mut Rows>) -> Result<Self> {
         let mut file = File::options()
             .read(true)
             .append(true)
@@ -37,7 +43,7 @@ impl Log {
                 Sha256::digest(body)[..] == tail[8..40],
                 "invalid log checksum"
             );
-            let record: Record = postcard::from_bytes(body)?;
+            let record = codec::decode(mode, body, audit.is_some())?;
             ensure!(
                 record.is_new(|key| Ok(index.get(key).cloned()))?,
                 "duplicate log record"
@@ -60,6 +66,9 @@ impl Log {
         }
         Ok(Self {
             file,
+            mode: mode.into(),
+            encode_time: Default::default(),
+            sync_time: Default::default(),
             index,
             failed: false,
         })
@@ -70,7 +79,9 @@ impl Log {
         if !record.is_new(|key| Ok(self.index.get(key).cloned()))? {
             return Ok(false);
         }
-        let body = postcard::to_allocvec(record)?;
+        let start = std::time::Instant::now();
+        let body = codec::encode(&self.mode, record)?;
+        self.encode_time += start.elapsed();
         let len = u32::try_from(body.len())?;
         let mut frame = Vec::with_capacity(body.len() + 40);
         frame.extend(len.to_le_bytes());
@@ -79,7 +90,9 @@ impl Log {
         frame.extend(body);
         self.failed = true;
         self.file.write_all(&frame)?;
+        let start = std::time::Instant::now();
         self.file.sync_all()?;
+        self.sync_time += start.elapsed();
         self.failed = false;
         self.index
             .extend([record.tip.clone(), record.receipt.clone()]);

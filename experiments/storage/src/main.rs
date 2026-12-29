@@ -1,4 +1,12 @@
+mod ancestry;
+mod codec;
+mod history;
 mod log;
+mod trace;
+#[allow(unused_imports)] // Generated re-exports include every view type.
+mod wire {
+    buffa::include_proto!("wire");
+}
 mod record;
 mod store;
 
@@ -15,7 +23,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use store::MODES;
+use store::{COMPARISON, MODES, Store};
 
 const SCRATCH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/p9");
 
@@ -91,25 +99,59 @@ fn cell(mode: &str, w: usize, k: u8, steps: usize, round: usize) -> Result<Value
             }
         }
     }
-    let mut writers = store::workers(&dir, mode, w)?;
+    let writers = store::workers(&dir, mode, w)?;
+    let mut result = measure(writers, steps, |who, step, writer, tip: &mut Option<_>| {
+        let (record, next) = prepare(who, step, k, tip.as_ref(), |p| {
+            Ok(fs::read(input(who, step, p))?)
+        })?;
+        ensure!(writer.write(&record)?, "unexpected replay");
+        *tip = Some(next);
+        Ok(())
+    })?;
+    let (bytes, allocated) = sizes(&dir)?;
+    if cfg!(test) {
+        audit(&dir, mode, w, k, steps)?;
+    } else {
+        // The verifier must not inherit a database handle or an in-memory index.
+        let status = Command::new(std::env::current_exe()?)
+            .current_dir(tmp.path())
+            .arg("--audit")
+            .arg(serde_json::to_string(&(mode, w, k, steps))?)
+            .status()?;
+        ensure!(status.success(), "{mode} failed restart audit");
+    }
+    tmp.close()?;
+    result.as_object_mut().unwrap().extend(
+        json!({"mode":mode, "round":round, "w":w, "k":k,
+        "bytes":bytes,"allocated_bytes":allocated,"verified":true})
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    Ok(result)
+}
+
+fn measure<T: Default>(
+    mut writers: Vec<Store>,
+    steps: usize,
+    write: impl Fn(usize, usize, &mut Store, &mut T) -> Result<()> + Sync,
+) -> Result<Value> {
+    let write = &write;
+    let w = writers.len();
     let barrier = &Barrier::new(w + 1);
     let (elapsed, mut times) = thread::scope(|scope| -> Result<_> {
         let mut jobs = Vec::new();
         for (who, writer) in writers.iter_mut().enumerate() {
             jobs.push(scope.spawn(move || -> Result<_> {
                 let mut samples = Vec::with_capacity(steps);
-                let mut tip = None;
+                let mut state = T::default();
                 barrier.wait(); // ready
                 barrier.wait(); // go
                 for step in 0..steps {
                     let start = Instant::now();
-                    let (record, next) = prepare(who, step, k, tip.as_ref(), |p| {
-                        Ok(fs::read(input(who, step, p))?)
-                    })?;
-                    ensure!(writer.write(&record)?, "unexpected replay");
+                    write(who, step, writer, &mut state)?;
                     let end = Instant::now();
                     samples.push((end, end - start));
-                    tip = Some(next);
                 }
                 Ok(samples)
             }));
@@ -127,29 +169,29 @@ fn cell(mode: &str, w: usize, k: u8, steps: usize, round: usize) -> Result<Value
         }
         Ok((last - start, times))
     })?;
-    drop(writers);
-    let (bytes, allocated) = sizes(&dir)?;
-    if cfg!(test) {
-        audit(&dir, mode, w, k, steps)?;
-    } else {
-        // The verifier must not inherit a database handle or an in-memory index.
-        let status = Command::new(std::env::current_exe()?)
-            .current_dir(tmp.path())
-            .arg("--audit")
-            .arg(serde_json::to_string(&(mode, w, k, steps))?)
-            .status()?;
-        ensure!(status.success(), "{mode} failed restart audit");
-    }
-    tmp.close()?;
-    times.sort_unstable();
     let us = |d: Duration| d.as_secs_f64() * 1e6;
+    let mut result = json!({"records":times.len(), "total_us":us(elapsed),
+        "records_per_s":times.len() as f64 / elapsed.as_secs_f64()});
+    if let Store::Append(log) = &writers[0] {
+        let log = log.lock().unwrap();
+        result["encode_mean_us"] = json!(us(log.encode_time) / times.len() as f64);
+        result["sync_mean_us"] = json!(us(log.sync_time) / times.len() as f64);
+    }
+    if steps >= 82 {
+        for (name, offset) in [("first41_p50_us", 0), ("last41_p50_us", steps - 41)] {
+            let mut window: Vec<_> = times
+                .chunks_exact(steps)
+                .flat_map(|t| &t[offset..offset + 41])
+                .collect();
+            window.sort_unstable();
+            result[name] = json!(us(*window[(window.len() - 1) / 2]));
+        }
+    }
+    times.sort_unstable();
     let percentile = |p: usize| us(times[(times.len() * p).div_ceil(100) - 1]);
-    Ok(
-        json!({"mode":mode, "round":round, "w":w, "k":k, "records":times.len(),
-        "p50_us":percentile(50), "p95_us":percentile(95), "total_us":us(elapsed),
-        "records_per_s":times.len() as f64 / elapsed.as_secs_f64(), "bytes":bytes,
-        "allocated_bytes":allocated, "verified":true}),
-    )
+    result["p50_us"] = json!(percentile(50));
+    result["p95_us"] = json!(percentile(95));
+    Ok(result)
 }
 
 fn main() -> Result<()> {
@@ -165,24 +207,39 @@ fn main() -> Result<()> {
                     .starts_with("storage-tmp-")
             );
             let (mode, w, k, steps): (&str, usize, u8, usize) = serde_json::from_str(spec)?;
-            ensure!(MODES.contains(&mode) && w <= 16 && k <= 10 && steps <= 20);
-            return audit(Path::new("store"), mode, w, k, steps);
+            ensure!(
+                (MODES.contains(&mode) || COMPARISON.contains(&mode))
+                    && w <= 16
+                    && k <= 10
+                    && steps <= 20
+            );
+            audit(Path::new("store"), mode, w, k, steps)
         }
         [flag] if flag == "--smoke" => {
-            for mode in MODES {
+            for mode in MODES.into_iter().chain(["buffa", "lazy", "binary"]) {
                 cell(mode, 2, 2, 2, 0)?;
             }
-            return Ok(());
+            Ok(())
         }
-        [flag] if flag == "--matrix" => (),
-        _ => anyhow::bail!("usage: p9-storage --smoke | --matrix"),
+        [flag] if flag == "--tree" => trace::tree::run(),
+        [flag] if flag == "--ancestry" => ancestry::run(),
+        [flag] if flag == "--history" => history::run(),
+        [flag] if flag == "--trace" => trace::run(),
+        [flag] if flag == "--buffa" => matrix(&COMPARISON, &[1, 16], &[2, 10]),
+        [flag] if flag == "--matrix" => matrix(&MODES, &[1, 4, 16], &[1, 2, 10]),
+        _ => anyhow::bail!(
+            "usage: p9-storage --smoke | --matrix | --buffa | --trace | --history | --ancestry | --tree"
+        ),
     }
+}
+
+fn matrix(modes: &[&str], widths: &[usize], edits: &[u8]) -> Result<()> {
     for round in 1..=3 {
-        let mut order = MODES;
+        let mut order = modes.to_vec();
         order.rotate_left(round - 1);
-        for w in [1, 4, 16] {
-            for k in [1, 2, 10] {
-                for mode in order {
+        for &w in widths {
+            for &k in edits {
+                for mode in &order {
                     println!("{}", cell(mode, w, k, 20, round)?);
                 }
                 order.rotate_left(1);
