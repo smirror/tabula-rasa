@@ -157,24 +157,36 @@ impl Repo {
             self.authorize_inputs(s, &self.candidate(id)?, &batch.reused)?;
             self.db.execute(
                 "INSERT OR IGNORE INTO hub_candidates VALUES(?,?,?)",
-                params![id, s.revision, serde_json::to_string(&batch.reused)?],
+                params![
+                    id,
+                    s.revision,
+                    review::encode_answers(&batch.reused, &batch.answer_stages)?
+                ],
             )?;
             tx.commit()?;
         }
         Ok(())
     }
-    fn managed_candidate(&self, s: &Session, id: &str) -> Result<Candidate> {
+    fn candidate_answers(
+        &self,
+        id: &str,
+        revision: i64,
+    ) -> Result<(Vec<String>, Vec<crate::queue::AnswerStage>)> {
         let answers: String = self
             .db
             .query_row(
                 "SELECT answers FROM hub_candidates WHERE id=? AND revision=?",
-                params![id, s.revision],
+                params![id, revision],
                 |row| row.get(0),
             )
             .optional()?
             .context("no active managed candidate")?;
+        review::decode_answers(&answers)
+    }
+    fn managed_candidate(&self, s: &Session, id: &str) -> Result<Candidate> {
+        let (answers, _) = self.candidate_answers(id, s.revision)?;
         let c = self.candidate(id)?;
-        self.authorize_inputs(s, &c, &serde_json::from_str::<Vec<String>>(&answers)?)?;
+        self.authorize_inputs(s, &c, &answers)?;
         Ok(c)
     }
     fn managed_proof(&self, s: &Session, id: &str) -> Result<Candidate> {
@@ -372,10 +384,21 @@ impl Repo {
                 s.require("verify")?;
                 s.require("read")?;
                 let old = self.managed_proof(s, &proof)?;
-                let mut next = match self.retry_batch(&proof)? {
-                    Some(b) => b,
-                    None => self.managed_batch(s, old.submissions.len())?,
-                };
+                let prior = self.verification(&proof)?;
+                self.check_attempt(&prior.candidate, prior.attempt)?;
+                let retry = self.retry_batch(&proof).and_then(|batch| match batch {
+                    Some(b) => Ok(b),
+                    None => self.managed_batch(s, old.submissions.len()),
+                });
+                // An incomplete walk can stop before retry_batch's normal
+                // attempt fence. Recheck before disclosing a dependency to
+                // the authorized operator (not necessarily the first verifier).
+                if let Err(e) = &retry
+                    && e.is::<crate::gap::Need>()
+                {
+                    self.check_attempt(&prior.candidate, prior.attempt)?;
+                }
+                let mut next = retry?;
                 self.register_batch(s, &next)?;
                 next.details.clear();
                 Ok(json!(next))

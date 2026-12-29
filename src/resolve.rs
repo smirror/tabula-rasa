@@ -69,7 +69,7 @@ impl BaseIssue {
 }
 
 pub(crate) enum Review {
-    Reused(Id),
+    Reused(Id, Vec<String>),
     Pending(Conflict),
 }
 
@@ -426,7 +426,7 @@ impl Repo {
                 &ticket.plan.patch,
             )?;
             tx.commit()?;
-            return Ok(Review::Reused(head));
+            return Ok(Review::Reused(head, vec![]));
         }
         let id = self.put_json(CONFLICT, &ticket)?;
         tx.commit()?;

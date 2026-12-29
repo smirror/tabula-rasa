@@ -375,6 +375,9 @@ impl Repo {
             }
         }
         if ticket.plan.paths.keys().eq(answered.keys()) {
+            // Only explicitly answered paths belong to the owner. The rest
+            // of plan.patch may include automatic merges and unrelated edits.
+            let paths = answered.keys().cloned().collect();
             ticket.plan.patch.extend(answered);
             let head = self.merge_commit(
                 &ticket.target,
@@ -383,7 +386,7 @@ impl Repo {
                 &ticket.plan.patch,
             )?;
             tx.commit()?;
-            return Ok(Review::Reused(head));
+            return Ok(Review::Reused(head, paths));
         }
         // Keep the entire comparison for replay and inspection; only filter
         // the presentation. Never fold a partial decision into plan.patch.

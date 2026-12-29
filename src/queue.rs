@@ -25,6 +25,15 @@ pub struct SubmissionStatus {
     pub adopted: Option<Tip>,
 }
 
+/// Server-only provenance from the first applied answer onwards. Later
+/// stages fence off paths changed after the owner made their decision.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct AnswerStage {
+    pub request: String,
+    pub head: Id,
+    pub paths: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct Batch {
     pub candidate: Option<Id>,
@@ -35,6 +44,8 @@ pub struct Batch {
     pub details: BTreeMap<String, Conflict>,
     #[serde(default)]
     pub reused: Vec<String>,
+    #[serde(skip)]
+    pub(crate) answer_stages: Vec<AnswerStage>,
     pub deferred: Vec<String>,
     /// Pending payloads decoded by the inbox scan, not SQLite page visits.
     #[serde(skip)]
@@ -236,6 +247,7 @@ impl Repo {
                 }
                 report.rows_compared += 1;
                 let locate = |e| self.comparison_failure(e, None);
+                let mut answered = Vec::new();
                 let (b, next) = match self
                     .combine(target, &head, &item.source, false)
                     .map_err(locate)?
@@ -262,7 +274,8 @@ impl Repo {
                             )
                             .map_err(locate)?
                         {
-                            Review::Reused(next) => {
+                            Review::Reused(next, paths) => {
+                                answered = paths;
                                 report.reused.push(item.request.clone());
                                 (b, next)
                             }
@@ -280,6 +293,13 @@ impl Repo {
                         }
                     }
                 };
+                if !answered.is_empty() || !report.answer_stages.is_empty() {
+                    report.answer_stages.push(AnswerStage {
+                        request: item.request.clone(),
+                        head: next.clone(),
+                        paths: answered,
+                    });
+                }
                 base = b;
                 head = next;
                 report.included.push(item.request.clone());

@@ -2,11 +2,36 @@
 //! or exports trees. Resolving a path and correcting a failed test are different
 //! operations; neither one grants publication authority.
 use super::{Policy, Session, parts};
+use crate::queue::AnswerStage;
 use crate::{Answer, Batch, Id, Repo, Submission, Verification, resolve::Ticket, store::digest};
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+// Stored only in the server's existing (candidate, policy revision) row.
+// Older candidates retain their answer requirements, not inferred edit rights.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Decisions {
+    Scoped(Vec<String>, Vec<AnswerStage>),
+    Legacy(Vec<String>),
+}
+
+pub(super) fn encode_answers(requests: &[String], stages: &[AnswerStage]) -> Result<String> {
+    Ok(if stages.is_empty() {
+        serde_json::to_string(requests)?
+    } else {
+        serde_json::to_string(&(requests, stages))?
+    })
+}
+
+pub(super) fn decode_answers(raw: &str) -> Result<(Vec<String>, Vec<AnswerStage>)> {
+    Ok(match serde_json::from_str(raw)? {
+        Decisions::Scoped(requests, stages) => (requests, stages),
+        Decisions::Legacy(requests) => (requests, vec![]),
+    })
+}
 
 impl Repo {
     fn active_policy(&self) -> Result<Policy> {
@@ -127,21 +152,61 @@ impl Repo {
         let c = self.candidate(id)?;
         let published = self.commit(&c.expected.head)?.snapshot;
         let mut scopes = Vec::new();
-        let mut claimed = BTreeSet::new();
+        let mut claimed = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
         let inputs = v.inputs.iter().chain(&v.absent).collect::<BTreeSet<_>>();
+        let (owners, stages) = self.candidate_answers(id, rev)?;
+        let mut decisions = BTreeMap::new();
+        if let Some(last) = stages.last() {
+            ensure!(last.head == c.head, "answer trace mismatch");
+        }
+        for &path in &inputs {
+            // Trace the last explicit answer or correction through later
+            // steps. Changed or recreated files cannot inherit this right.
+            let Some(last) = stages.iter().rposition(|s| s.paths.contains(path)) else {
+                continue;
+            };
+            let owner = &stages[last].request;
+            ensure!(owners.contains(owner), "unregistered answer");
+            if stages[..last]
+                .iter()
+                .any(|s| &s.request != owner && s.paths.contains(path))
+            {
+                ambiguous.insert(path);
+            }
+            for stage in &stages[last..] {
+                if stage.head == c.head {
+                    continue;
+                }
+                let root = self.commit(&stage.head)?.snapshot;
+                let value = self.entry_at(&root, path)?;
+                if value != self.entry_at(&v.snapshot, path)?
+                    || (value.is_some()
+                        && self.file_identity(&stage.head, path)?.file_id
+                            != self.file_identity(&c.head, path)?.file_id)
+                {
+                    ambiguous.insert(path);
+                    break;
+                }
+            }
+            decisions.insert(path, owner);
+        }
+        claimed.extend(decisions.iter().map(|(p, r)| (*p, *r)));
         for sub in &c.submissions {
-            // Correction authority is deliberately narrower than visibility.
-            // Require a direct non-moving edit and the exact submitted value
-            // still present in the candidate, not a combined or peer edit.
+            // A server-attributed answer or a direct non-moving edit can
+            // justify correction, but neither can override peer ownership.
             let source = self.commit(&sub.source)?;
-            let mut scope = BTreeSet::new();
+            let mut scope: BTreeSet<_> = decisions
+                .iter()
+                .filter_map(|(path, owner)| (*owner == &sub.request).then_some(*path))
+                .collect();
             // Count every possible contributor, including a branch which
             // introduced this value *before* its last edit. Only the right to
             // correct is limited to an unambiguous final step.
             for &path in &inputs {
                 if self.entry_at(&source.snapshot, path)? == self.entry_at(&v.snapshot, path)?
-                    && !claimed.insert(path)
+                    && let Some(other) = claimed.insert(path, &sub.request)
+                    && other != &sub.request
                 {
                     ambiguous.insert(path);
                 }
@@ -230,15 +295,18 @@ impl Repo {
             .map_err(|e| crate::gap::Need::for_operation(e, "correct", id))?;
         let tx = self.write()?;
         self.check_attempt(id, attempt)?;
-        let mut answered: Vec<String> = serde_json::from_str(&self.db.query_row(
-            "SELECT answers FROM hub_candidates WHERE id=? AND revision=?",
-            params![id, s.revision],
-            |r| r.get::<_, String>(0),
-        )?)?;
-        answered.push(item.request);
+        let (mut answered, mut stages) = self.candidate_answers(id, s.revision)?;
+        stages.push(AnswerStage {
+            request: item.request.clone(),
+            head: self.candidate(&next)?.head,
+            paths: answer.keys().cloned().collect(),
+        });
+        if !answered.contains(&item.request) {
+            answered.push(item.request);
+        }
         self.db.execute(
             "INSERT OR IGNORE INTO hub_candidates VALUES(?,?,?)",
-            params![next, s.revision, serde_json::to_string(&answered)?],
+            params![next, s.revision, encode_answers(&answered, &stages)?],
         )?;
         tx.commit()?;
         Ok(json!({"candidate":next}))

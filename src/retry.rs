@@ -1,6 +1,11 @@
 //! A failed compare-and-swap invalidates a candidate, not the immutable
 //! internal joins of a fan-in of independent edits. Never move a ref here.
-use crate::{Batch, Candidate, Id, Origin, Repo, store::COMMIT, tree::Patch};
+use crate::{
+    Batch, Candidate, Id, Origin, Repo,
+    gap::{Missing, Need},
+    store::COMMIT,
+    tree::Patch,
+};
 use anyhow::Result;
 use std::collections::BTreeSet;
 
@@ -47,17 +52,32 @@ impl Repo {
         // Restrict this shortcut to a single, direct ordinary edit on each
         // branch. In particular a same-bytes deletion+recreation, rewrite,
         // resolution or intervening rename cannot hide in a net tree diff.
-        let root = self.commit(base)?.snapshot;
+        // Keep the actual read boundary: a retry can touch both sides of
+        // several comparisons and then patch a different, already joined head.
+        let gap = |e, version: &str| {
+            if self.hub_guard.get().is_some() {
+                Need::for_operation(e, "retry", version)
+            } else {
+                e
+            }
+        };
+        let commit = |id: &str| self.commit(id).map_err(|e| gap(e, id));
+        let root = commit(base)?.snapshot;
         let mut footprint = Footprint::default();
         let mut claim = |head: &str| -> Result<Option<Patch>> {
-            let c = self.commit(head)?;
+            let c = commit(head)?;
             if c.origin != Origin::Ordinary
                 || c.parents != [base.as_str()]
                 || c.renames.as_deref() != Some(&[])
             {
                 return Ok(None);
             }
-            let [before, after] = self.changed_indexes(&root, &c.snapshot)?;
+            let [before, after] =
+                self.changed_indexes_with(&root, &c.snapshot, |slot, id, prefix| {
+                    let version = [base.as_str(), head][slot];
+                    self.node(id)
+                        .map_err(|e| gap(Missing::locate(e, Some(version), prefix), version))
+                })?;
             let mut changes = Patch::new();
             for p in before.into_keys() {
                 changes.insert(p, None);
@@ -90,7 +110,7 @@ impl Repo {
                     return Ok(None);
                 }
             } else {
-                let join = self.commit(&cursor)?;
+                let join = commit(&cursor)?;
                 if join.origin != Origin::Ordinary
                     || join.operation != "merge"
                     || join.parents.len() != 2
@@ -101,7 +121,7 @@ impl Repo {
                 cursor = join.parents[0].clone();
             }
         }
-        let snapshot = self.commit(&old.head)?.snapshot;
+        let snapshot = commit(&old.head)?.snapshot;
         let tx = self.write()?;
         self.check_epoch(epoch)?;
         self.check_attempt(&prior.candidate, prior.attempt)?;
@@ -113,7 +133,9 @@ impl Repo {
         let head: Id = self.put_json(
             COMMIT,
             &crate::Commit {
-                snapshot: self.patch(&snapshot, &delta)?,
+                snapshot: self
+                    .patch_snapshot(&snapshot, &delta, &old.head)
+                    .map_err(|e| gap(e, &old.head))?,
                 parents: vec![expected.head.clone(), old.head.clone()],
                 author: self.actor.clone(),
                 message: format!("merge into {}", old.target),

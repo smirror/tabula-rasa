@@ -104,7 +104,10 @@ impl Repo {
         self.patch_inner(root, patch, None, None)
     }
     pub(crate) fn patch_version(&self, version: &str, patch: &Patch) -> Result<Id> {
-        self.patch_inner(&self.commit(version)?.snapshot, patch, None, Some(version))
+        self.patch_snapshot(&self.commit(version)?.snapshot, patch, version)
+    }
+    pub(crate) fn patch_snapshot(&self, root: &str, patch: &Patch, version: &str) -> Result<Id> {
+        self.patch_inner(root, patch, None, Some(version))
     }
     pub(crate) fn prepare_patch(&self, root: &str, patch: &Patch) -> Result<(Id, PendingPatch)> {
         self.count(|s| s.path_lookups += patch.len() as u64);
@@ -200,6 +203,14 @@ impl Repo {
     /// Compare just the two versions' differences. An unchanged edge is
     /// inherited, not a claim that its contents are locally available.
     pub(crate) fn changed_indexes(&self, old: &str, new: &str) -> Result<[Index; 2]> {
+        self.changed_indexes_with(old, new, |_, id, _| self.node(id))
+    }
+    pub(crate) fn changed_indexes_with(
+        &self,
+        old: &str,
+        new: &str,
+        load: impl Fn(usize, &str, &str) -> Result<Node>,
+    ) -> Result<[Index; 2]> {
         let mut out: [Index; 2] = Default::default();
         let mut pending = vec![(String::new(), [Some(old.to_owned()), Some(new.to_owned())])];
         while let Some((prefix, ids)) = pending.pop() {
@@ -210,8 +221,7 @@ impl Repo {
             let mut children = BTreeMap::<u8, [Option<Id>; 2]>::new();
             for (slot, id) in ids.into_iter().enumerate() {
                 let Some(id) = id else { continue };
-                let node = self
-                    .node(&id)
+                let node = load(slot, &id, &prefix)
                     .with_context(|| format!("required index path {prefix:?}, node {id}"))?;
                 node.validate_at(&prefix)?;
                 files[slot] = node.file;
