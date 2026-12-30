@@ -5,7 +5,7 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 if __package__:
     from . import selection as s
@@ -15,31 +15,46 @@ else:
 
 class StagedMatrixTest(unittest.TestCase):
     def test_confirmed_phases(self):
-        groups = {"log-group", "fjall-group"}
-        base = {"sqlite", "sqlite-full", "rocksdb"}
-        self.assertEqual(set(s.phase_modes("sync")), set(s.MODES))
-        self.assertEqual(set(s.phase_modes("tune")), groups)
-        for phase in ("common", "scale"):
-            self.assertEqual(set(s.phase_modes(phase)), base | groups)
-            for mode in ("redb", "lmdb", "log", "fjall", "p20"):
+        for phase in ("common", "scale", "long", "pilot", "sync"):
+            self.assertEqual(set(s.phase_modes(phase)), {"fjall-group", "rocksdb"})
+            for mode in set(s.MODES) - set(s.FINALISTS):
                 with self.assertRaises(ValueError):
                     s.phase_modes(phase, [mode])
-        for group in groups:
-            self.assertEqual(set(s.phase_modes("long", None, group)), base | {group})
+        with self.assertRaises(ValueError):
+            s.phase_modes("tune")
+
+    def test_prefix_is_scoped_to_verified_device_cells(self):
+        spec = {"mode": "rocksdb", "w": 1, "steps": 2}
+        rows = [
+            {"event": "run", "phase": "scale", "bin_sha256": "one"},
+            {
+                "event": "cell",
+                "spec": spec,
+                "round": 1,
+                "verified": True,
+                "samples_ns": [[2, 3]],
+                "records": 2,
+                "meter": {},
+                "sha256": "input",
+            },
+            {"event": "start", "spec": spec, "round": 2},
+        ]
+        data = "\n".join(map(json.dumps, rows))
+        with patch.object(Path, "open", mock_open(read_data=data)):
+            self.assertEqual(
+                s.verified_prefix([Path("part")], "scale", "one"),
+                {s.trial_key(spec, 1): "input"},
+            )
             with self.assertRaises(ValueError):
-                s.phase_modes("long", list(groups), group)
-        with self.assertRaises(ValueError):
-            s.phase_modes("long")
-        with self.assertRaises(ValueError):
-            s.phase_modes("scale", strong_finalist="log-group")
+                s.verified_prefix([Path("part")], "scale", "two")
 
     def test_cells_per_drive(self):
         settings = {"fjall-group": [32, 100], "log-group": [16, 0]}
-        for phase, count in (("common", 150), ("scale", 120), ("long", 12)):
+        for phase, count in (("common", 60), ("scale", 48), ("long", 6)):
             long = phase == "long"
             args = SimpleNamespace(
                 phase=phase,
-                modes=s.phase_modes(phase, None, "fjall-group" if long else None),
+                modes=s.phase_modes(phase),
                 layout=[False] if long else [False, True],
                 settings=Path("settings.json"),
                 width=None,

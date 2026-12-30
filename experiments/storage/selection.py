@@ -32,7 +32,7 @@ MODES = [
     "lmdb",
 ]
 GROUPS = ("fjall-group", "log-group")
-FINALISTS = ("sqlite", "sqlite-full", *GROUPS, "rocksdb")
+FINALISTS = ("fjall-group", "rocksdb")
 WIDTHS = (1, 4, 8, 16, 32)
 ACTION_TIMEOUT = 3600  # Allow a full W32 stress cell, but bound stalled writers.
 LOCK = Path(__file__).with_name("Cargo.lock")
@@ -182,8 +182,48 @@ def check_space():
         raise OSError("low scratch space")
 
 
+def trial_key(spec, rnd):
+    return (tuple(sorted(spec.items())), rnd)
+
+
+def verified_prefix(paths, phase, binary):
+    """Retain successful cells before a stop. Never trust start/failure entries."""
+    previous = {}
+    for path in paths:
+        with path.open() as f:
+            run = object_row(next(f))
+            if (
+                run["event"] != "run"
+                or run["phase"] != phase
+                or run["bin_sha256"] != binary
+            ):
+                raise ValueError("resume requires same phase and device binary")
+            for line in f:
+                row = object_row(line)
+                if row["event"] != "cell":
+                    continue
+                spec = row["spec"]
+                if spec["mode"] not in FINALISTS:
+                    continue
+                key = trial_key(spec, row["round"])
+                if (
+                    key in previous
+                    or not row["verified"]
+                    or row["records"] != spec["w"] * spec["steps"]
+                    or len(row["samples_ns"]) != spec["w"]
+                    or any(len(a) != spec["steps"] for a in row["samples_ns"])
+                    or any(m["errors"] for m in row["meter"].values())
+                ):
+                    raise ValueError("invalid completed cell in resume evidence")
+                previous[key] = row["sha256"]
+    return previous
+
+
 def run(args, save, context):
+    previous = getattr(args, "previous", {})
     for cases in trials(args):
+        if all(trial_key(s, r) in previous for s in cases for r in (1, 2, 3)):
+            continue
         context.clear()
         context.update(action="preflight", spec=cases[0])
         check_space()
@@ -200,6 +240,11 @@ def run(args, save, context):
                     else cases[1:] + cases[:1]
                 )
                 for spec in order:
+                    key = trial_key(spec, rnd)
+                    if key in previous:
+                        if previous[key] != meta["sha256"]:
+                            raise ValueError("resume input mismatch")
+                        continue
                     context.clear()
                     context.update(action="preflight", spec=spec, round=rnd)
                     check_space()
@@ -280,6 +325,8 @@ def collect(args, save):
     try:
         args.bin = args.bin.resolve(strict=True)
         identity = provenance(args)
+        sources = getattr(args, "resume_from", [])
+        args.previous = verified_prefix(sources, args.phase, identity["bin_sha256"])
         save(
             {
                 "event": "run",
@@ -288,6 +335,7 @@ def collect(args, save):
                 **identity,
                 "commit": output(["git", "rev-parse", "HEAD"]).strip(),
                 "timeout_s": ACTION_TIMEOUT,
+                "resume_sha256": [digest(path) for path in sources],
                 "started": time.time(),
             }
         )
@@ -319,22 +367,11 @@ def collect(args, save):
     save({"event": "end", "finished": time.time()})
 
 
-def phase_modes(phase, modes=None, strong_finalist=None):
-    """Keep short controls intact. Only reduce the approved high-cost phases."""
-    if phase != "long" and strong_finalist is not None:
-        raise ValueError("--strong-finalist is only for long trials")
-    if phase == "long":
-        if strong_finalist not in GROUPS:
-            raise ValueError(
-                "select --strong-finalist from this device's common results"
-            )
-        allowed = ("sqlite", "sqlite-full", strong_finalist, "rocksdb")
-    elif phase in ("common", "scale"):
-        allowed = FINALISTS
-    elif phase == "tune":
-        allowed = GROUPS
-    else:
-        allowed = MODES
+def phase_modes(phase, modes=None):
+    """Only the two remaining implementations may run new trials."""
+    if phase == "tune":
+        raise ValueError("tuning is complete; reuse saved settings")
+    allowed = FINALISTS
     if modes is None:
         return allowed
     if not modes or len(set(modes)) != len(modes) or set(modes) - set(allowed):
@@ -356,13 +393,15 @@ def main():
         "--settings", type=Path, help="selected group settings: mode -> [limit,wait_us]"
     )
     p.add_argument(
-        "--strong-finalist",
-        choices=GROUPS,
-        help="long only: this device's strong-sync candidate",
+        "--resume-from",
+        type=Path,
+        action="append",
+        default=[],
+        help="previous JSONL with verified cells from the same phase and binary",
     )
     args = p.parse_args()
     try:
-        args.modes = phase_modes(args.phase, args.modes, args.strong_finalist)
+        args.modes = phase_modes(args.phase, args.modes)
     except ValueError as error:
         p.error(str(error))
     if (
