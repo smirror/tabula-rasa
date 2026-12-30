@@ -1,8 +1,27 @@
 mod ancestry;
+#[cfg(feature = "selection")]
+mod backend;
 mod codec;
+#[cfg(feature = "selection")]
+mod group;
 mod history;
+#[cfg(feature = "selection")]
+mod hybrid;
 mod log;
+#[cfg(feature = "sync-meter")]
+mod meter;
+#[cfg(feature = "selection")]
+mod native;
+#[cfg(all(feature = "selection", p20_archive))]
+mod p20;
+#[cfg(all(feature = "selection", feature = "sync-meter"))]
+mod recovery;
+#[cfg(all(feature = "selection", feature = "sync-meter"))]
+mod selection;
+#[cfg(feature = "sync-meter")]
+mod sync_probe;
 mod trace;
+mod transport;
 #[allow(unused_imports)] // Generated re-exports include every view type.
 mod wire {
     buffa::include_proto!("wire");
@@ -25,7 +44,10 @@ use std::{
 };
 use store::{COMPARISON, MODES, Store};
 
-const SCRATCH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/p9");
+const SCRATCH: &str = match option_env!("SELECTION_SCRATCH") {
+    Some(path) => path,
+    None => concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/p9"),
+};
 
 fn scratch() -> Result<tempfile::TempDir> {
     let parent = Path::new(SCRATCH);
@@ -221,6 +243,26 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(feature = "sync-meter")]
+        [flag] if flag == "--sync-probe" => sync_probe::run(),
+        #[cfg(all(feature = "selection", feature = "sync-meter"))]
+        [flag] if flag == "--selection-info" => {
+            println!(
+                "{}",
+                json!({"p20_archive": cfg!(p20_archive), "modes": backend::MODES, "sync_meter": true})
+            );
+            Ok(())
+        }
+        #[cfg(all(feature = "selection", feature = "sync-meter"))]
+        [flag, spec] if flag == "--selection" => selection::run(spec),
+        #[cfg(all(feature = "selection", feature = "sync-meter"))]
+        [flag, spec] if flag == "--recovery" => recovery::run(spec),
+        #[cfg(feature = "selection")]
+        [flag] if flag == "--hybrid" => hybrid::run(),
+        #[cfg(feature = "selection")]
+        [flag, spec] if flag == "--hybrid-child" => hybrid::child(spec),
+        [flag] if flag == "--transport" => transport::run(),
+        [flag, spec] if flag == "--transport-cell" => transport::cell(spec),
         [flag] if flag == "--tree" => trace::tree::run(),
         [flag] if flag == "--ancestry" => ancestry::run(),
         [flag] if flag == "--history" => history::run(),
@@ -228,7 +270,7 @@ fn main() -> Result<()> {
         [flag] if flag == "--buffa" => matrix(&COMPARISON, &[1, 16], &[2, 10]),
         [flag] if flag == "--matrix" => matrix(&MODES, &[1, 4, 16], &[1, 2, 10]),
         _ => anyhow::bail!(
-            "usage: p9-storage --smoke | --matrix | --buffa | --trace | --history | --ancestry | --tree"
+            "usage: p9-storage --smoke | --matrix | --buffa | --trace | --history | --ancestry | --tree | --sync-probe | --transport"
         ),
     }
 }
