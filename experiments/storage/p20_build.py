@@ -158,7 +158,14 @@ def main():
         action="store_true",
         help="separate 2 MiB write-buffer probe",
     )
+    parser.add_argument(
+        "--intervals",
+        action="store_true",
+        help="synchronized RocksDB long diagnostic only",
+    )
     args = parser.parse_args()
+    if args.intervals and not (args.rocks_maintenance and args.scratch):
+        parser.error("--intervals requires --rocks-maintenance and --scratch")
     output = args.output.absolute()
     scratch = args.scratch.resolve(strict=True) if args.scratch else ROOT / "target/p9"
     if args.scratch and not scratch.is_dir():
@@ -183,6 +190,7 @@ def main():
             SELECTION_P20="1",
             SELECTION_SCRATCH=str(scratch),
             SELECTION_ROCKS_MAINTENANCE="1" if args.rocks_maintenance else "0",
+            SELECTION_INTERVALS="1" if args.intervals else "0",
             CARGO_TARGET_DIR=str(TARGET),
             LIBCLANG_PATH="/opt/homebrew/opt/llvm/lib",
         )
@@ -214,6 +222,7 @@ def main():
                 "source_commit": source_commit,
                 "scratch": str(scratch),
                 "rocks_maintenance": args.rocks_maintenance,
+                "intervals": args.intervals,
                 "source_sha256": source_sha256,
                 "output": str(output),
                 "sha256": digest(output),

@@ -168,6 +168,70 @@ impl Spec {
         Ok(json!({"verified":true,"rows":rows,"reopen_sum_us":start_us,"load_sum_us":scan_us}))
     }
 
+    // Separate diagnostic: join all writers before reading process-wide I/O.
+    // Re-spawning adds overhead but a failed write cannot strand peers at the
+    // next boundary. Never splice these observations into a continuous run.
+    fn intervals(&self, trace: Trace) -> Result<Value> {
+        const WINDOW: usize = 256;
+        let mut writers = self.setup(trace.seed, trace.branches)?;
+        let changes: Vec<Vec<_>> = trace
+            .changes
+            .into_iter()
+            .map(|s| s.into_iter().map(Arc::new).collect())
+            .collect();
+        ensure!(changes.len() == self.w && changes.iter().all(|s| s.len() == self.steps));
+        let mut samples = vec![Vec::with_capacity(self.steps); self.w];
+        let mut intervals = Vec::new();
+        let mut logical = 0;
+        let before = writers[0].stats();
+        let mut stats = before.clone();
+        meter::reset();
+        let disk0 = usage()?.0;
+        let start = Instant::now();
+        let (mut prev_disk, mut prev_time) = (disk0, start);
+        for step in (WINDOW..=self.steps).step_by(WINDOW) {
+            let gate = &Barrier::new(self.w);
+            thread::scope(|scope| -> Result<()> {
+                let mut jobs = Vec::new();
+                for ((writer, series), times) in writers.iter_mut().zip(&changes).zip(&mut samples)
+                {
+                    jobs.push(scope.spawn(move || -> Result<()> {
+                        gate.wait();
+                        for r in &series[step - WINDOW..step] {
+                            let now = Instant::now();
+                            ensure!(writer.write(r)?, "unexpected replay");
+                            times.push(now.elapsed().as_nanos() as u64);
+                        }
+                        Ok(())
+                    }));
+                }
+                for job in jobs {
+                    job.join().expect("writer panic")?;
+                }
+                Ok(())
+            })?;
+            let bytes: usize = changes
+                .iter()
+                .flat_map(|s| &s[step - WINDOW..step])
+                .flat_map(|r| r.rows())
+                .map(|(k, v)| k.len() + v.len())
+                .sum();
+            logical += bytes;
+            stats = writers[0].stats();
+            let disk = usage()?.0;
+            let stamp = Instant::now();
+            intervals.push(json!({"step":step,"stats":stats,"logical_bytes":bytes,
+                "device_bytes":disk.checked_sub(prev_disk).ok_or_else(|| anyhow::anyhow!("disk counter regressed"))?,
+                "elapsed_ns":(stamp-prev_time).as_nanos()}));
+            (prev_disk, prev_time) = (disk, stamp);
+        }
+        Ok(
+            json!({"samples_ns":samples,"intervals":intervals,"records":self.w*self.steps,
+            "elapsed_ns":(prev_time-start).as_nanos(),"meter":meter::snapshot(),
+            "before":[before],"after":[stats],"device_bytes":prev_disk-disk0,"logical_bytes":logical}),
+        )
+    }
+
     fn measure(&self, trace: Trace) -> Result<Value> {
         let setup = Instant::now();
         let mut writers = self.setup(trace.seed, trace.branches)?;
@@ -278,6 +342,17 @@ pub fn run(spec: &str) -> Result<()> {
             && s.wait_us <= 1000
     );
     let input = root()?.join("input");
+    let intervals = option_env!("SELECTION_INTERVALS") == Some("1");
+    if intervals {
+        ensure!(
+            option_env!("SELECTION_ROCKS_MAINTENANCE") == Some("1")
+                && (s.n, s.k, s.w, s.steps) == (40000, 2, 4, 4096)
+                && s.mode == "rocksdb"
+                && !s.independent
+                && (s.limit, s.wait_us) == (1, 0),
+            "not a shared RocksDB long diagnostic"
+        );
+    }
     if s.action == "prepare" {
         let trace = Trace::generate_k(s.n, s.w, s.steps, s.k)?;
         let body = postcard::to_allocvec(&trace)?;
@@ -296,6 +371,7 @@ pub fn run(spec: &str) -> Result<()> {
     ensure!(trace.files == s.n && trace.changes.len() >= s.w && trace.changes[0].len() >= s.steps);
     let mut row = match s.action.as_str() {
         "audit" => s.audit(trace)?,
+        "measure" if intervals => s.intervals(trace)?,
         "measure" => s.measure(trace)?,
         _ => bail!("unknown action"),
     };
