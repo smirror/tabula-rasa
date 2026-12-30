@@ -5,8 +5,7 @@ use crate::{
     store::{BLOB, COMMIT, digest},
     tree::{Index, Patch},
 };
-use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, params};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -403,15 +402,7 @@ impl Repo {
         let tx = self.write()?;
         ticket.plan.patch.extend(self.store_answer(automatic)?);
         let key = ticket.key()?;
-        self.db.execute_batch("CREATE TABLE IF NOT EXISTS resolutions(comparison TEXT PRIMARY KEY, decision TEXT NOT NULL) WITHOUT ROWID;")?;
-        let old: Option<Id> = self
-            .db
-            .query_row(
-                "SELECT decision FROM resolutions WHERE comparison=?",
-                [&key],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let old = tx.get::<Id>("resolutions", &[&key])?;
         if let Some(id) = old {
             let (prior, answer): (Id, Patch) = serde_json::from_slice(&self.get(DECISION, &id)?)?;
             ensure!(
@@ -475,16 +466,11 @@ impl Repo {
         );
         let patch = self.store_answer(answer)?;
         let decision = self.put_json(DECISION, &(&key, &patch))?;
-        self.db.execute(
-            "INSERT OR IGNORE INTO resolutions VALUES(?,?)",
-            params![key, decision],
-        )?;
-        let old: Id = self.db.query_row(
-            "SELECT decision FROM resolutions WHERE comparison=?",
-            [&key],
-            |r| r.get(0),
-        )?;
-        ensure!(old == decision, "conflict already answered differently");
+        if let Some(old) = tx.get::<Id>("resolutions", &[&key])? {
+            ensure!(old == decision, "conflict already answered differently");
+        } else {
+            tx.insert("resolutions", &[&key], &decision)?;
+        }
         ticket.plan.patch.extend(patch);
         let source = ticket.item.source.clone();
         let head = self.merge_commit(&ticket.target, &ticket.left, &source, &ticket.plan.patch)?;
@@ -501,6 +487,23 @@ impl Repo {
         Ok(candidate)
     }
 
+    // Multiple failures can cover different inputs for the same candidate.
+    // A single legacy scope is the original JSON string, not a set of paths
+    // to merge with later scopes.
+    fn failed_checks(&self, id: &str) -> Result<BTreeSet<String>> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Checks {
+            One(String),
+            Many(BTreeSet<String>),
+        }
+        Ok(match self.db.get::<Checks>("failed_checks", &[id])? {
+            None => BTreeSet::new(),
+            Some(Checks::One(inputs)) => BTreeSet::from([inputs]),
+            Some(Checks::Many(all)) => all,
+        })
+    }
+
     // A failed command grants no proof. Remember only its declared scope so
     // a correction cannot smuggle unrelated files into the failed batch.
     pub(crate) fn note_failure(
@@ -512,18 +515,13 @@ impl Repo {
     ) -> Result<()> {
         let tx = self.write()?;
         self.check_attempt(id, attempt)?;
-        self.db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS failed_checks(
-            candidate TEXT NOT NULL, inputs TEXT NOT NULL, PRIMARY KEY(candidate, inputs)
-        ) WITHOUT ROWID;",
-        )?;
-        self.db.execute(
-            "INSERT OR IGNORE INTO failed_checks VALUES(?,?)",
-            params![
-                id,
-                serde_json::to_string(&paths.iter().chain(absent).collect::<BTreeSet<_>>())?
-            ],
-        )?;
+        let inputs = serde_json::to_string(&paths.iter().chain(absent).collect::<BTreeSet<_>>())?;
+        let mut checks = self.failed_checks(id)?;
+        if checks.is_empty() {
+            tx.put("failed_checks", &[id], &inputs)?;
+        } else if checks.insert(inputs) {
+            tx.put("failed_checks", &[id], &checks)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -539,13 +537,9 @@ impl Repo {
             "stale candidate"
         );
         // Keep independent failures replayable, but don't union their scopes.
-        let mut checks = self
-            .db
-            .prepare("SELECT inputs FROM failed_checks WHERE candidate=?")
-            .context("expected a failed batch check")?;
         let mut covered = false;
-        for inputs in checks.query_map([id], |r| r.get::<_, String>(0))? {
-            let scope: BTreeSet<String> = serde_json::from_str(&inputs?)?;
+        for inputs in self.failed_checks(id)? {
+            let scope: BTreeSet<String> = serde_json::from_str(&inputs)?;
             if answer.keys().all(|p| scope.contains(p)) {
                 covered = true;
                 break;

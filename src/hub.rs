@@ -10,7 +10,6 @@ use crate::{Batch, Candidate, Id, Repo, Submission, Verification};
 use anyhow::{Context, Result, ensure};
 pub(crate) use policy::check_revision;
 pub use policy::{Member, Policy, Session, short};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -95,48 +94,41 @@ impl std::fmt::Display for EvidenceRead {
 }
 
 // Only the latest successful managed check can identify an absent proof.
-// This binding is never evidence for adoption. Install it lazily on old hubs.
-const HUB_ATTEMPTS: &str = "CREATE TABLE IF NOT EXISTS hub_attempts(
-    candidate TEXT PRIMARY KEY, proof TEXT UNIQUE, attempt INTEGER,
-    generation INTEGER, incomplete INTEGER NOT NULL) WITHOUT ROWID;";
+// This binding is never evidence for adoption.
+pub(crate) type HubAttempt = (Option<Id>, Option<i64>, Option<i64>, bool);
 
 impl Repo {
-    pub(crate) fn hub_schema(&self) -> Result<()> {
-        self.db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS hub_owners(
-            request TEXT PRIMARY KEY, owner TEXT NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
-          CREATE TABLE IF NOT EXISTS hub_candidates(
-            id TEXT NOT NULL, revision INTEGER NOT NULL, answers TEXT NOT NULL,
-            PRIMARY KEY(id,revision)) WITHOUT ROWID;
-          CREATE TABLE IF NOT EXISTS hub_failures(
-            candidate TEXT NOT NULL, revision INTEGER NOT NULL, attempt INTEGER NOT NULL,
-            request TEXT NOT NULL, scope TEXT NOT NULL,
-            PRIMARY KEY(candidate,revision,request)) WITHOUT ROWID;
-          CREATE TABLE IF NOT EXISTS hub_proofs(
-            id TEXT PRIMARY KEY, revision INTEGER NOT NULL, verifier TEXT NOT NULL) WITHOUT ROWID;",
-        )?;
-        Ok(())
+    pub(crate) fn hub_proof_attempt(&self, proof: &str) -> Result<Option<(Id, i64)>> {
+        let mut bound = None;
+        for (key, (id, attempt, _, _)) in self.db.scan::<HubAttempt>("hub_attempts", &[])? {
+            if id.as_deref() == Some(proof)
+                && let Some(attempt) = attempt
+            {
+                ensure!(bound.is_none(), "ambiguous proof binding");
+                let [candidate] = key.as_slice() else {
+                    anyhow::bail!("invalid attempt key")
+                };
+                bound = Some((candidate.clone(), attempt));
+            }
+        }
+        Ok(bound)
     }
 
     pub(crate) fn bind_owner(&self, target: &str, item: &Submission) -> Result<()> {
         ensure!(target == "main", "unmanaged target");
         let (owner, _) = parts(&item.request)?;
-        self.db.execute(
-            "INSERT INTO hub_owners VALUES(?,?,?)",
-            params![item.request, owner, serde_json::to_string(item)?],
-        )?;
-        Ok(())
+        self.db.insert(
+            "hub_owners",
+            &[&item.request],
+            &(owner, serde_json::to_string(item)?),
+        )
     }
     fn managed_owner(&self, item: &Submission) -> Result<String> {
-        let owner: String = self
+        let (owner, payload) = self
             .db
-            .query_row(
-                "SELECT owner FROM hub_owners WHERE request=? AND payload=?",
-                params![item.request, serde_json::to_string(item)?],
-                |r| r.get(0),
-            )
-            .optional()?
+            .get::<(String, String)>("hub_owners", &[&item.request])?
             .context("unmanaged receipt")?;
+        ensure!(payload == serde_json::to_string(item)?, "unmanaged receipt");
         ensure!(owner == parts(&item.request)?.0, "wrong receipt owner");
         Ok(owner)
     }
@@ -193,36 +185,39 @@ impl Repo {
     // an existing attempt or an incomplete marker.
     fn register_candidate(
         &self,
-        tx: &rusqlite::Transaction<'_>,
+        tx: &crate::kv::Transaction<'_>,
         s: &Session,
         id: &str,
         candidate: &Candidate,
         answers: String,
     ) -> Result<()> {
-        tx.execute_batch(HUB_ATTEMPTS)?;
-        tx.execute(
-            "INSERT INTO hub_attempts(candidate,generation,incomplete) VALUES(?,?,0)
-             ON CONFLICT(candidate) DO UPDATE SET generation=excluded.generation
-             WHERE generation IS NULL",
-            params![id, candidate.expected.generation],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO hub_candidates VALUES(?,?,?)",
-            params![id, s.revision, answers],
-        )?;
+        let (proof, attempt, generation, incomplete) = tx
+            .get::<HubAttempt>("hub_attempts", &[id])?
+            .unwrap_or_default();
+        if generation.is_none() {
+            tx.put(
+                "hub_attempts",
+                &[id],
+                &(
+                    proof,
+                    attempt,
+                    Some(candidate.expected.generation),
+                    incomplete,
+                ),
+            )?;
+        }
+        let revision = s.revision.to_string();
+        if !tx.contains("hub_candidates", &[id, &revision])? {
+            tx.insert("hub_candidates", &[id, &revision], &answers)?;
+        }
         Ok(())
     }
 
     fn registered_generation(&self, id: &str) -> Result<Option<i64>> {
         Ok(self
             .db
-            .query_row(
-                "SELECT generation FROM hub_attempts WHERE candidate=?",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten())
+            .get::<HubAttempt>("hub_attempts", &[id])?
+            .and_then(|row| row.2))
     }
 
     fn candidate_answers(
@@ -230,14 +225,9 @@ impl Repo {
         id: &str,
         revision: i64,
     ) -> Result<(Vec<String>, Vec<crate::queue::AnswerStage>)> {
-        let answers: String = self
+        let answers = self
             .db
-            .query_row(
-                "SELECT answers FROM hub_candidates WHERE id=? AND revision=?",
-                params![id, revision],
-                |row| row.get(0),
-            )
-            .optional()?
+            .get::<String>("hub_candidates", &[id, &revision.to_string()])?
             .context("no active managed candidate")?;
         review::decode_answers(&answers)
     }
@@ -274,7 +264,6 @@ impl Repo {
         trials::gate("observed-gap");
         // Neither corruption nor lack of read permission exempts the
         // observed generation from retirement.
-        tx.execute_batch(HUB_ATTEMPTS)?;
         let (candidate, missing_proof) = if op == "check" {
             (id.to_owned(), false)
         } else {
@@ -286,11 +275,7 @@ impl Repo {
                     (v.candidate, false)
                 }
                 Err(_) => {
-                    let bound: Option<(Id, i64)> = tx.query_row(
-                        "SELECT candidate,attempt FROM hub_attempts WHERE proof=? AND attempt IS NOT NULL",
-                        [id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    ).optional()?;
+                    let bound = self.hub_proof_attempt(id)?;
                     let Some((candidate, attempt)) = bound else {
                         // A local binding can retire a registered legacy proof,
                         // but cannot authorize disclosure of a managed gap.
@@ -322,21 +307,17 @@ impl Repo {
         };
         // On legacy or still-unchecked registrations there may be no bound
         // proof. Capture the current attempt, never a future local success.
-        let observed: i64 = if tx.table_exists(None, "check_attempts")? {
-            tx.query_row(
-                "SELECT COALESCE((SELECT attempt FROM check_attempts WHERE candidate=?),0)",
-                [&candidate],
-                |r| r.get(0),
-            )?
-        } else {
-            0
-        };
-        tx.execute(
-            "INSERT INTO hub_attempts(candidate,attempt,incomplete) VALUES(?,?,1)
-             ON CONFLICT(candidate) DO UPDATE SET incomplete=1,
-             proof=CASE WHEN attempt=excluded.attempt THEN proof END,
-             attempt=excluded.attempt",
-            params![candidate, observed],
+        let observed = tx
+            .get::<i64>("check_attempts", &[&candidate])?
+            .unwrap_or_default();
+        let (proof, attempt, generation, _) = tx
+            .get::<HubAttempt>("hub_attempts", &[&candidate])?
+            .unwrap_or_default();
+        let proof = proof.filter(|_| attempt == Some(observed));
+        tx.put(
+            "hub_attempts",
+            &[&candidate],
+            &(proof, Some(observed), generation, true),
         )?;
         tx.commit()?;
         ensure!(disclose, "unavailable evidence");
@@ -347,27 +328,22 @@ impl Repo {
     // Also fence publication and verification reuse inside their final write
     // transactions. Rebuilding the object does not restore its authority.
     pub(crate) fn require_intact_attempt(&self, candidate: &str, attempt: i64) -> Result<()> {
-        if self.db.table_exists(None, "hub_attempts")? {
-            let incomplete: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM hub_attempts WHERE candidate=? AND incomplete=1
-                 AND (attempt IS NULL OR attempt>=?))",
-                params![candidate, attempt],
-                |r| r.get(0),
-            )?;
-            ensure!(!incomplete, "incomplete verification; check again");
+        if let Some((_, retired, _, true)) =
+            self.db.get::<HubAttempt>("hub_attempts", &[candidate])?
+        {
+            ensure!(
+                retired.is_some_and(|n| n < attempt),
+                "incomplete verification; check again"
+            );
         }
         Ok(())
     }
 
     fn managed_proof(&self, s: &Session, id: &str, op: &str) -> Result<(Candidate, Verification)> {
-        let verifier: String = self
+        let (_, verifier) = self
             .db
-            .query_row(
-                "SELECT verifier FROM hub_proofs WHERE id=? AND revision=?",
-                params![id, s.revision],
-                |r| r.get(0),
-            )
-            .optional()?
+            .get::<(i64, String)>("hub_proofs", &[id])?
+            .filter(|(rev, _)| *rev == s.revision)
             .context("no active managed proof")?;
         ensure!(s.allows(&verifier, "verify"), "inactive verifier");
         let proof = self.read_verification(id).context(EvidenceRead)?;
@@ -441,22 +417,36 @@ impl Repo {
             }
         };
         self.check_attempt(candidate, attempt)?;
-        self.require_intact_attempt(candidate, attempt)?;
-        tx.execute_batch(HUB_ATTEMPTS)?;
-        let rows = tx.execute(
-            "INSERT INTO hub_attempts VALUES(?,?,?,?,0) ON CONFLICT(candidate) DO UPDATE SET
-             proof=excluded.proof, attempt=excluded.attempt, generation=excluded.generation, incomplete=0
-             WHERE hub_attempts.incomplete=0
-                OR (hub_attempts.attempt IS NOT NULL AND hub_attempts.attempt<excluded.attempt)",
-            params![candidate, check.proof, attempt, c.expected.generation],
-        )?;
-        ensure!(rows == 1, "incomplete verification; check again");
-        self.db.execute(
-            "INSERT INTO hub_proofs VALUES(?,?,?)",
-            params![check.proof, s.revision, s.principal],
+        self.register_proof(
+            &tx,
+            candidate,
+            &check.proof,
+            attempt,
+            c.expected.generation,
+            s,
         )?;
         tx.commit()?;
         Ok(check)
+    }
+
+    fn register_proof(
+        &self,
+        tx: &crate::kv::Transaction<'_>,
+        candidate: &str,
+        proof: &str,
+        attempt: i64,
+        generation: i64,
+        s: &Session,
+    ) -> Result<()> {
+        self.require_intact_attempt(candidate, attempt)?;
+        // The proof ID covers the candidate and attempt. Reserve it exactly once
+        // in the same transaction that replaces the current candidate binding.
+        tx.insert("hub_proofs", &[proof], &(s.revision, &s.principal))?;
+        tx.put(
+            "hub_attempts",
+            &[candidate],
+            &(Some(proof), Some(attempt), Some(generation), false),
+        )
     }
 
     fn publish_managed(&self, s: &Session, proof: &str, key: &str) -> Result<crate::Tip> {
@@ -486,15 +476,10 @@ impl Repo {
         let key = format!("settle/{}", s.key(request)?);
         // Replay the exact successful operation, not a different publication
         // which merely happens to contain the same work.
-        let old: Option<String> = self
+        if let Some((payload, _)) = self
             .db
-            .query_row(
-                "SELECT payload FROM operations WHERE actor=? AND request=?",
-                params![self.publication_actor(), key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(payload) = old {
+            .get::<(String, String)>("operations", &[self.publication_actor(), &key])?
+        {
             let proof = payload
                 .strip_prefix("adopt:")
                 .context("unexpected operation")?;

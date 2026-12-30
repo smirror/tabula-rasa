@@ -124,14 +124,11 @@ fn unreadable_candidate_retires_only_the_observed_attempt() -> Result<()> {
             let old = r.verify_rule(&a, &rule, None)?.proof;
             let b = put(&r, "other", "a")?;
             let data = r.get("candidate", &a)?;
-            r.db.execute(
-                if corrupt {
-                    "UPDATE objects SET data=x'00' WHERE id=?"
-                } else {
-                    "DELETE FROM objects WHERE id=?"
-                },
-                [&a],
-            )?;
+            if corrupt {
+                r.db.replace_object(&a, "candidate", &[0])?;
+            } else {
+                assert!(r.db.remove_object(&a)?);
+            }
             match mode {
                 "rule" => assert!(r.verify_rule(&a, &rule, None).is_err()),
                 "command" => assert!(
@@ -143,10 +140,7 @@ fn unreadable_candidate_retires_only_the_observed_attempt() -> Result<()> {
                 _ => assert!(!r.verify_rule(&b, &rule, Some(&old))?.reused),
             }
             r.check_attempt(&a, 2)?;
-            r.db.execute(
-                "INSERT OR REPLACE INTO objects VALUES(?,'candidate',?)",
-                (&a, data),
-            )?;
+            r.db.replace_object(&a, "candidate", &data)?;
             assert!(r.adopt(&old, "publish").is_err());
             let c = put(&r, "other", "b")?;
             assert!(!r.verify_rule(&c, &rule, Some(&old))?.reused);
@@ -167,12 +161,12 @@ fn unavailable_prior_is_a_miss_but_unavailable_current_input_fails() -> Result<(
     let old = r.verify_rule(&a, &rule, None)?.proof;
     let b = put(&r, "other", "a")?;
     assert!(!r.verify_rule(&b, &rule, Some("unknown"))?.reused);
-    r.db.execute("DELETE FROM objects WHERE id=?", [&a])?;
+    assert!(r.db.remove_object(&a)?);
     let c = put(&r, "other", "b")?;
     let fresh = r.verify_rule(&c, &rule, Some(&old))?;
     assert!(!fresh.reused);
     let d = put(&r, "other", "c")?;
-    r.db.execute("DELETE FROM objects WHERE id=?", [digest(BLOB, b"data")])?;
+    assert!(r.db.remove_object(&digest(BLOB, b"data"))?);
     assert!(r.verify_rule(&d, &rule, Some(&fresh.proof)).is_err());
     Ok(())
 }
@@ -193,7 +187,7 @@ fn unavailable_subtree_cannot_prove_absence_or_an_empty_listing() -> Result<()> 
     let c = put(&r, "side", "three")?;
     let d = put(&r, "side", "four")?;
     let root = r.node(&r.commit(&r.candidate(&d)?.head)?.snapshot)?;
-    r.db.execute("DELETE FROM objects WHERE id=?", [&root.children[&b'c']])?;
+    assert!(r.db.remove_object(&root.children[&b'c'])?);
     assert!(r.verify_rule(&c, &absent, Some(&first.proof)).is_err());
     assert!(r.verify_rule(&d, &listing, Some(&second.proof)).is_err());
     Ok(())
@@ -228,6 +222,26 @@ fn failure_or_interruption_at_either_end_forces_evaluation() -> Result<()> {
     r.start_check(&d)?;
     let e = put(&r, "other", "d")?;
     assert!(!r.verify_rule(&e, &rule, Some(&checked.proof))?.reused);
+    Ok(())
+}
+
+#[test]
+fn separate_failures_preserve_both_scopes_without_combining_them() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let r = Repo::init(tmp.path().join("db"))?;
+    put(&r, "a", "one")?;
+    let id = put(&r, "b", "two")?;
+    for path in ["a", "b"] {
+        let attempt = r.start_check(&id)?;
+        r.note_failure(&id, attempt, &[path.into()], &[])?;
+    }
+    let mut both = Answer::new();
+    for path in ["a", "b"] {
+        let answer = Answer::from([(path.into(), None)]);
+        r.correct(&id, &answer)?;
+        both.extend(answer);
+    }
+    assert!(r.correct(&id, &both).is_err());
     Ok(())
 }
 

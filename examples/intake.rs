@@ -260,10 +260,6 @@ fn main() -> Result<()> {
         r.branch("baseline", &head.head)?;
         head
     };
-    ensure!(
-        !root.path().join("seed-wal").exists(),
-        "uncheckpointed seed"
-    );
     let mut flip = false;
     for k in [1, 2, 10] {
         for w in [1, 4, 16] {
@@ -275,7 +271,7 @@ fn main() -> Result<()> {
                     for queued in [flip, !flip] {
                         let temp = tempfile::tempdir_in(root.path())?;
                         let db = temp.path().join("store");
-                        std::fs::copy(&seed, &db)?;
+                        Repo::open(&seed)?.checkpoint(&db)?;
                         Cell {
                             n,
                             k,

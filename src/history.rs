@@ -157,14 +157,10 @@ impl Repo {
     pub(crate) fn relations(&self) -> Result<Vec<(Id, Rewrite)>> {
         #[cfg(feature = "hub-trials")]
         let _phase = self.prepare.phase("rewrites");
-        let mut q = self
-            .db
-            // The literal predicate also selects the partial index on new stores.
-            .prepare("SELECT id FROM objects WHERE kind='rewrite' ORDER BY id")?;
-        let ids = q.query_map([], |row| row.get::<_, Id>(0))?;
-        let mut out = vec![];
+        let mut ids = self.db.object_ids(Some(REWRITE))?;
+        ids.sort_unstable();
+        let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            let id = id?;
             let event = serde_json::from_slice(&self.get(REWRITE, &id)?)?;
             out.push((id, event));
         }

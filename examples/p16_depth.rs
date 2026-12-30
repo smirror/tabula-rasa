@@ -6,11 +6,10 @@
 mod meters;
 
 use anyhow::{Context, Result, ensure};
-use meters::{cpu_ns, vfs};
-use rusqlite::{Connection, OpenFlags};
+use meters::cpu_ns;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{fs, path::Path, time::Instant};
+use std::{path::Path, time::Instant};
 use tabula_rasa::{Change, ConflictKind, File, Repo, Stats, Tip};
 
 const JOBS: usize = 256;
@@ -48,14 +47,11 @@ fn seed(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn pending(path: &Path) -> Result<usize> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM submissions WHERE target='main' AND adopted IS NULL",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(count.try_into()?)
+fn pending(r: &Repo) -> Result<usize> {
+    Ok(r.diagnostic_submissions("main")?
+        .into_iter()
+        .filter(|(_, pending)| *pending)
+        .count())
 }
 
 #[derive(Serialize)]
@@ -66,13 +62,11 @@ struct Stage {
     end: Instant,
     wall_ns: u64,
     cpu_ns: Option<u64>,
-    sqlite_vfs: vfs::Io,
     stats: Stats,
 }
 
 fn measure<T>(r: &Repo, work: impl FnOnce() -> Result<T>) -> Result<(T, Stage)> {
     r.take_stats();
-    vfs::take();
     let cpu = cpu_ns();
     let start = Instant::now();
     let value = work()?;
@@ -82,7 +76,6 @@ fn measure<T>(r: &Repo, work: impl FnOnce() -> Result<T>) -> Result<(T, Stage)> 
         end,
         wall_ns: (end - start).as_nanos() as u64,
         cpu_ns: cpu_ns().zip(cpu).map(|(end, start)| end - start),
-        sqlite_vfs: vfs::take(),
         stats: r.take_stats(),
     };
     Ok((value, stage))
@@ -91,8 +84,8 @@ fn measure<T>(r: &Repo, work: impl FnOnce() -> Result<T>) -> Result<(T, Stage)> 
 fn trial(seed: &Path, n: usize, fast: bool) -> Result<Value> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("hub");
-    // Copy only the closed seed, keeping even actor-dependent commit IDs fixed.
-    fs::copy(seed, &path)?;
+    // Checkpoint the seed, keeping even actor-dependent commit IDs fixed.
+    Repo::open(seed)?.checkpoint(&path)?;
     let r = Repo::open(&path)?;
     let main = r.tip("main")?;
     let park = r.tip("park")?;
@@ -124,11 +117,11 @@ fn trial(seed: &Path, n: usize, fast: bool) -> Result<Value> {
         ensure!(ticket.right == old.submission.source && ticket.paths.len() == 1);
         ensure!(ticket.paths["shared"].kind == ConflictKind::Content);
     }
-    let before = pending(&path)?;
+    let before = pending(&r)?;
     ensure!(before == n && r.tip("main")? == main);
 
     // No probe between submit and batch. The single new pending row follows
-    // all old rows; the baseline SELECT loads them all even with limit one.
+    // all old rows; the baseline scan loads them all even with limit one.
     let (receipt, submit) = measure(&r, || r.submit("main", &fresh.head, "fresh", &[]))?;
     let (pack, batch) = measure(&r, || pick(&r, "main", 1))?;
     let candidate = pack
@@ -154,7 +147,7 @@ fn trial(seed: &Path, n: usize, fast: bool) -> Result<Value> {
     drop(r);
     let r = Repo::open(&path)?;
     ensure!(r.tip("main")? == tip && tip.generation == main.generation + 1);
-    ensure!(r.tip("park")? == park && pending(&path)? == before);
+    ensure!(r.tip("park")? == park && pending(&r)? == before);
     let status = r
         .status("main", "fresh")?
         .context("missing fresh receipt")?;
@@ -196,7 +189,6 @@ fn main() -> Result<()> {
         depths = vec![0, 8, 64, JOBS];
     }
     ensure!(depths.iter().all(|&n| n <= JOBS), "expected depths 0..=256");
-    vfs::install()?;
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("seed");
     seed(&path)?;

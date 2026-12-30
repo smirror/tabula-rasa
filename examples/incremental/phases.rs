@@ -86,11 +86,7 @@ pub fn trial(n: usize, h: usize) -> Result<()> {
             put(&r, "right", "right", vec!["docs/000001".into()])?,
         )
     };
-    ensure!(
-        !root.path().join("seed-wal").exists(),
-        "seed not checkpointed"
-    );
-    std::fs::copy(&path, &control)?;
+    Repo::open(&path)?.checkpoint(&control)?;
     let (inc, mut rows) = run(&path, &left, &right, false)?;
     let (full, other) = run(&control, &left, &right, true)?;
     ensure!(inc == full, "candidate, proof or published version differs");

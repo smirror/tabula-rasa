@@ -8,7 +8,6 @@ use crate::{
     store::{COMMIT, MAX_BYTES, NODE, digest},
 };
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -54,17 +53,7 @@ struct Walk {
 impl Walk {
     fn intent(&mut self, r: &Repo, id: &str) -> Result<Intent> {
         if !self.intents.contains_key(id) {
-            let exists:bool=r.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='identity_intents')",[],|row|row.get(0))?;
-            let cached: Option<String> = if exists {
-                r.db.query_row(
-                    "SELECT data FROM identity_intents WHERE id=?",
-                    [id],
-                    |row| row.get(0),
-                )
-                .optional()?
-            } else {
-                None
-            };
+            let cached = r.db.get::<String>("identity_intents", &[id])?;
             let raw = if let Some(raw) = cached {
                 #[cfg(feature = "hub-trials")]
                 r.prepare.count(|c| c.intent_hits += 1);
@@ -395,17 +384,13 @@ impl Repo {
                 );
             }
         }
-        if !proof.intents.is_empty() {
-            self.db.execute_batch("CREATE TABLE IF NOT EXISTS identity_intents(id TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID")?;
-            for (id, raw) in &proof.intents {
-                ensure!(
-                    digest(REWRITE, raw.as_bytes()) == *id,
-                    "wrong intent address"
-                );
-                self.db.execute(
-                    "INSERT OR IGNORE INTO identity_intents VALUES(?,?)",
-                    params![id, raw],
-                )?;
+        for (id, raw) in &proof.intents {
+            ensure!(
+                digest(REWRITE, raw.as_bytes()) == *id,
+                "wrong intent address"
+            );
+            if !tx.contains("identity_intents", &[id])? {
+                tx.insert("identity_intents", &[id], raw)?;
             }
         }
         let mut walk = Walk::default();

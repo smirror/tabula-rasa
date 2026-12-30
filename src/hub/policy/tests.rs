@@ -35,14 +35,16 @@ fn terminal_and_unmanaged_legacy_stores_cannot_be_promoted() -> Result<()> {
     let worker = Repo::open(&path)?;
     assert!(!worker.tracks_delivery()?);
     assert!(worker.set_policy(&policy()).is_err());
-    assert!(!worker.db.table_exists(None, "hub_policy")?);
-    assert!(!worker.db.table_exists(None, "hub_deliveries")?);
+    assert!(!worker.db.contains("hub_policy", &["main"])?);
+    assert!(
+        worker
+            .db
+            .scan::<Option<String>>("hub_deliveries", &[])?
+            .is_empty()
+    );
 
     let legacy = Repo::init(tmp.path().join("legacy"))?;
-    legacy.db.execute_batch(
-        "DROP TRIGGER mark_unattributed; DROP TABLE hub_deliveries;
-         CREATE TABLE hub_policy(target TEXT PRIMARY KEY, revision INTEGER, data TEXT);",
-    )?;
+    legacy.db.put("meta", &["delivery"], &false)?;
     assert!(legacy.set_policy(&policy()).is_err());
     assert!(!legacy.tracks_delivery()?);
     Ok(())
@@ -55,9 +57,7 @@ fn legacy_hub_can_revoke_without_inventing_attribution() -> Result<()> {
     let admin = Repo::init(&path)?;
     assert!(admin.tracks_delivery()?);
     let first = admin.set_policy(&policy())?;
-    admin
-        .db
-        .execute_batch("DROP TRIGGER mark_unattributed; DROP TABLE hub_deliveries;")?;
+    admin.db.put("meta", &["delivery"], &false)?;
     let mut changed = policy();
     changed.members.remove("alice");
     let reopened = Repo::open(&path)?;
@@ -119,6 +119,10 @@ fn rotation_revokes_access_but_preserves_owner_and_request_namespace() -> Result
     assert!(second > first);
     assert!(before.current(&a).is_err());
     assert!(a.write().is_err());
+    let state = admin.db.state_digest()?;
+    assert!(a.put("blob", b"late checkpoint").is_err());
+    assert!(a.put("candidate", b"late candidate").is_err());
+    assert_eq!(admin.db.state_digest()?, state);
     assert!(Session::open(&a, &leaf("new")).is_err());
     drop(admin);
     let admin = Repo::open(&path)?;

@@ -13,7 +13,6 @@ use crate::{
     tree::{Index, Patch},
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -251,15 +250,26 @@ impl Repo {
         );
         let limit = max_blobs.unwrap_or(usize::MAX);
         ensure!(limit > 0, "positive --max-blobs required");
-        self.db.execute_batch("CREATE TABLE IF NOT EXISTS series_requests(sender TEXT,request TEXT,base TEXT NOT NULL,head TEXT NOT NULL,done INTEGER NOT NULL,PRIMARY KEY(sender,request)) WITHOUT ROWID;")?;
-        self.db.execute(
-            "INSERT OR IGNORE INTO series_requests VALUES(?,?,?,?,0)",
-            params![sender, request, base, head],
-        )?;
-        let replay:bool=self.db.query_row(
-            "SELECT done FROM series_requests WHERE sender=? AND request=? AND base=? AND head=?",
-            params![sender,request,base,head], |r|r.get(0),
-        ).context("series request reused with another base or head")?;
+        let key = [sender, request];
+        let tx = self.write()?;
+        let replay = match self
+            .db
+            .get::<(String, String, bool)>("series_requests", &key)?
+        {
+            Some((prior_base, prior_head, done)) => {
+                ensure!(
+                    prior_base == base && prior_head == head,
+                    "series request reused with another base or head"
+                );
+                done
+            }
+            None => {
+                self.db
+                    .insert("series_requests", &key, &(base, head, false))?;
+                false
+            }
+        };
+        tx.commit()?;
         let epoch = self
             .require_complete(base)
             .map_err(|e| crate::gap::Need::for_operation(e, "push-base", base))
@@ -307,11 +317,7 @@ impl Repo {
         }
         let mut needed = vec![];
         for (id, location) in dependencies {
-            let present: bool = self
-                .db
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)")?
-                .query_row([id], |r| r.get(0))?;
-            if present {
+            if self.db.contains("objects", &[id])? {
                 self.get(BLOB, id)
                     .with_context(|| format!("repair receiver body {id}; retry {request}"))?;
             } else {
@@ -377,13 +383,11 @@ impl Repo {
                     self.patch(&snapshot, &patch)? == step.commit.snapshot,
                     "incorrect inherited paths at {id}"
                 );
-                if managed {
-                    self.db
-                        .prepare_cached(
-                            "INSERT OR IGNORE INTO hub_deliveries
-                        SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)",
-                        )?
-                        .execute(params![id, sender])?;
+                if managed
+                    && !self.db.contains("objects", &[id])?
+                    && !self.db.contains("hub_deliveries", &[id])?
+                {
+                    self.db.insert("hub_deliveries", &[id], &Some(sender))?;
                 }
                 ensure!(
                     self.put_json(COMMIT, &step.commit)? == *id,
@@ -406,11 +410,14 @@ impl Repo {
         // uncommitted rows. Fall back to the exact object count if necessary.
         let cache = self.within_closure_bound()?.then_some(epoch);
         self.closure(head, &self.relations()?, cache)?;
-        let bound = self.db.execute(
-            "UPDATE series_requests SET done=1 WHERE sender=? AND request=? AND base=? AND head=?",
-            params![sender, request, base, head],
-        )?;
-        ensure!(bound == 1, "lost delivery binding");
+        let key = [sender, request];
+        ensure!(
+            self.db
+                .get::<(String, String, bool)>("series_requests", &key)?
+                .is_some_and(|(b, h, _)| b == base && h == head),
+            "lost delivery binding"
+        );
+        self.db.put("series_requests", &key, &(base, head, true))?;
         #[cfg(test)]
         tests::stop("before");
         tx.commit()?;

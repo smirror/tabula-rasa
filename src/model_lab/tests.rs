@@ -120,17 +120,28 @@ fn failed_checkpoint_rolls_back_the_whole_record() -> Result<()> {
     for n in 1..8 {
         s.record(&[n], &changes)?;
     }
-    let other = rusqlite::Connection::open(&path)?;
-    other.execute_batch(
-        "CREATE TRIGGER fail BEFORE INSERT ON lab_derived BEGIN SELECT RAISE(ABORT,'stop'); END",
-    )?;
-    assert!(s.record(&[8], &changes).is_err());
+    // Make folding fail after revision 9 has been staged in the write batch.
+    let Storage::Rocks(r) = &s.store else {
+        unreachable!()
+    };
+    let root = anchor(r, 1)?.unwrap();
+    r.db.put("lab_derived", &["1"], &"missing")?;
+    let before = r.db.state_digest()?;
+    let edit = [("x".into(), Some(entry(1, "changed")))].into();
+    assert!(s.record(&[8], &edit).is_err());
     drop(s);
     let mut s = Lab::open(&path, "cp8")?;
     assert_eq!(s.last, 8);
-    other.execute_batch("DROP TRIGGER fail")?;
+    let Storage::Rocks(r) = &s.store else {
+        unreachable!()
+    };
+    assert_eq!(r.db.state_digest()?, before);
+    r.db.put("lab_derived", &["1"], &root)?;
     assert_eq!(s.record(&[8], &changes)?, 9);
-    other.execute("DELETE FROM lab_revisions WHERE seq=7", [])?;
+    let Storage::Rocks(r) = &s.store else {
+        unreachable!()
+    };
+    assert!(r.db.delete("lab_revisions", &["7"])?);
     assert!(s.snapshot(8).is_err());
     assert!(s.rebuild(9).is_err());
     Ok(())

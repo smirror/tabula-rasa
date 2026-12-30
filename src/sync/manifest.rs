@@ -228,11 +228,13 @@ mod tests {
         assert_eq!(dest.receive(&large[..], "pull")?, tip.head);
         assert_eq!(dest.receive(&legacy[..], "pull")?, tip.head);
         assert_eq!(dest.successors(&before.head)?.len(), 1);
-        dest.db
-            .execute("UPDATE objects SET data=x'00' WHERE kind=?", [REWRITE])?;
+        for id in dest.db.object_ids(Some(REWRITE))? {
+            dest.db.replace_object(&id, REWRITE, &[0])?;
+        }
         assert!(dest.receive(&large[..], "pull").is_err());
-        dest.db
-            .execute("DELETE FROM objects WHERE kind=?", [REWRITE])?;
+        for id in dest.db.object_ids(Some(REWRITE))? {
+            dest.db.remove_object(&id)?;
+        }
         assert!(dest.audit_full(&tip.head).is_err());
         assert_eq!(dest.receive(&large[..], "pull")?, tip.head);
         assert_eq!(dest.successors(&before.head)?.len(), 1);

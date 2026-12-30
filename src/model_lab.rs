@@ -10,7 +10,6 @@ use crate::{
     tree::{Index, Patch},
 };
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -184,7 +183,7 @@ struct Packet {
 }
 
 enum Storage {
-    Sql(Box<Repo>),
+    Rocks(Box<Repo>),
     Log(log::Log),
 }
 
@@ -196,19 +195,16 @@ pub struct Lab {
 }
 
 fn frame(r: &Repo, n: u64) -> Result<Revision> {
-    let (hash, body): (String, Vec<u8>) =
-        r.db.prepare_cached("SELECT hash,body FROM lab_revisions WHERE seq=?")?
-            .query_row([i64::try_from(n)?], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let (hash, body, depth): (String, Vec<u8>, u64) =
+        r.db.required("lab_revisions", &[&n.to_string()])?;
     ensure!(digest("revision", &body) == hash, "damaged revision");
     let rev: Revision = serde_json::from_slice(&body)?;
     rev.check(n)?;
+    ensure!(rev.depth == depth, "damaged revision depth");
     Ok(rev)
 }
 fn anchor(r: &Repo, n: u64) -> Result<Option<String>> {
-    Ok(r.db
-        .prepare_cached("SELECT root FROM lab_derived WHERE seq=?")?
-        .query_row([i64::try_from(n)?], |row| row.get(0))
-        .optional()?)
+    r.db.get("lab_derived", &[&n.to_string()])
 }
 
 // Fold newest to oldest. A tombstone is an answer, never a miss. Stop at
@@ -233,10 +229,7 @@ fn materialize(r: &Repo, n: u64) -> Result<String> {
     }
     let (root, patch) = fold(r, n)?;
     let root = r.patch(&root, &patch)?;
-    r.db.execute(
-        "INSERT INTO lab_derived VALUES(?,?)",
-        params![i64::try_from(n)?, root],
-    )?;
+    r.db.insert("lab_derived", &[&n.to_string()], &root)?;
     Ok(root)
 }
 fn tree_index(r: &Repo, root: String) -> Result<Index> {
@@ -262,11 +255,8 @@ impl Lab {
             Storage::Log(log::Log::create(path)?)
         } else {
             let r = Repo::init(path)?;
-            r.db.execute_batch("CREATE TABLE lab_mode(mode TEXT PRIMARY KEY);
-                CREATE TABLE lab_revisions(seq INTEGER PRIMARY KEY,hash TEXT NOT NULL,body BLOB NOT NULL,depth INTEGER NOT NULL);
-                CREATE TABLE lab_derived(seq INTEGER PRIMARY KEY,root TEXT NOT NULL);")?;
-            r.db.execute("INSERT INTO lab_mode VALUES(?)", [mode])?;
-            Storage::Sql(Box::new(r))
+            r.db.insert("lab_mode", &[], &mode)?;
+            Storage::Rocks(Box::new(r))
         };
         Ok(Self {
             mode: kind,
@@ -283,15 +273,20 @@ impl Lab {
             (Storage::Log(log), count)
         } else {
             let r = Repo::open(path)?;
-            let saved: String =
-                r.db.query_row("SELECT mode FROM lab_mode", [], |row| row.get(0))?;
+            let saved: String = r.db.required("lab_mode", &[])?;
             ensure!(saved == mode, "model mismatch");
-            let n: i64 = r.db.query_row(
-                "SELECT coalesce(max(seq),0) FROM lab_revisions",
-                [],
-                |row| row.get(0),
-            )?;
-            (Storage::Sql(Box::new(r)), n as u64)
+            // Sequence keys are decimal, not lexicographically ordered numbers.
+            let rows = r.db.scan::<serde::de::IgnoredAny>("lab_revisions", &[])?;
+            let n = rows.len() as u64;
+            for (key, _) in rows {
+                ensure!(key.len() == 1, "invalid revision key");
+                let seq = key[0].parse::<u64>()?;
+                ensure!(
+                    (1..=n).contains(&seq) && seq.to_string() == key[0],
+                    "invalid revision sequence"
+                );
+            }
+            (Storage::Rocks(Box::new(r)), n)
         };
         let mut lab = Self {
             mode: kind,
@@ -308,7 +303,7 @@ impl Lab {
         let mut graph = Graph::default();
         for n in 1..=self.last {
             let rev = match &mut self.store {
-                Storage::Sql(r) => frame(r, n)?,
+                Storage::Rocks(r) => frame(r, n)?,
                 Storage::Log(log) => {
                     let packet: Packet = serde_json::from_slice(&log.get(n)?)?;
                     for (id, raw) in packet.bodies {
@@ -366,7 +361,7 @@ impl Lab {
                 }
                 rev = packet.frame;
             }
-            Storage::Sql(r) => {
+            Storage::Rocks(r) => {
                 let tx = r.write()?;
                 for (id, data) in bodies {
                     ensure!(r.put(BLOB, data.as_bytes())? == id, "invalid blob");
@@ -382,22 +377,13 @@ impl Lab {
                 } else if matches!(self.mode, Mode::Checkpoint(_))
                     && let Some(p) = parents.first()
                 {
-                    let prior: i64 = r.db.query_row(
-                        "SELECT depth FROM lab_revisions WHERE seq=?",
-                        [i64::try_from(*p)?],
-                        |row| row.get(0),
-                    )?;
-                    rev.depth = u64::try_from(prior)? + 1;
+                    rev.depth = frame(r, *p)?.depth + 1;
                 }
                 let bytes = serde_json::to_vec(&rev)?;
-                r.db.execute(
-                    "INSERT INTO lab_revisions VALUES(?,?,?,?)",
-                    params![
-                        i64::try_from(n)?,
-                        digest("revision", &bytes),
-                        bytes,
-                        i64::try_from(rev.depth)?
-                    ],
+                r.db.insert(
+                    "lab_revisions",
+                    &[&n.to_string()],
+                    &(digest("revision", &bytes), bytes, rev.depth),
                 )?;
                 if let Mode::Checkpoint(k) = self.mode
                     && rev.depth.is_multiple_of(k)
@@ -417,7 +403,7 @@ impl Lab {
         if let Some(rev) = self.graph.patches.get(&n) {
             return Ok(rev.parents.clone());
         }
-        let Storage::Sql(r) = &self.store else {
+        let Storage::Rocks(r) = &self.store else {
             bail!("missing revision")
         };
         Ok(frame(r, n)?.parents)
@@ -427,7 +413,7 @@ impl Lab {
         let mut packets = BTreeMap::new();
         for (p, f) in idx {
             let raw = match &mut self.store {
-                Storage::Sql(r) => r.get(BLOB, &f.data)?,
+                Storage::Rocks(r) => r.get(BLOB, &f.data)?,
                 Storage::Log(log) => {
                     let n = *self.graph.bodies.get(&f.data).context("missing blob")?;
                     if let std::collections::btree_map::Entry::Vacant(v) = packets.entry(n) {
@@ -453,7 +439,7 @@ impl Lab {
         Ok(out)
     }
     fn tree_view(&self, n: u64) -> Result<(String, Patch)> {
-        let Storage::Sql(r) = &self.store else {
+        let Storage::Rocks(r) = &self.store else {
             bail!("not a tree view")
         };
         let root = match self.mode {
@@ -492,7 +478,7 @@ impl Lab {
             }
         } else {
             let (root, patch) = self.tree_view(n)?;
-            let Storage::Sql(r) = &self.store else {
+            let Storage::Rocks(r) = &self.store else {
                 unreachable!()
             };
             for p in paths {
@@ -517,7 +503,7 @@ impl Lab {
             self.graph.project(self.graph.closure(n)?)?
         } else {
             let (root, patch) = self.tree_view(n)?;
-            let Storage::Sql(r) = &self.store else {
+            let Storage::Rocks(r) = &self.store else {
                 unreachable!()
             };
             let mut state = tree_index(r, root)?;
@@ -537,20 +523,27 @@ impl Lab {
         if self.mode.causal() {
             return self.recover();
         }
-        let Storage::Sql(r) = &self.store else {
+        let Storage::Rocks(r) = &self.store else {
             unreachable!()
         };
         let tx = r.write()?;
         // Tree nodes are authoritative for Tree, disposable for CP and Lazy.
         if self.mode == Mode::Tree {
-            r.db.execute_batch("REINDEX objects")?;
+            // There is no separate lab index to recreate. Check the authoritative nodes.
+            for id in r.db.object_ids(Some(NODE))? {
+                r.node(&id)?;
+            }
         } else {
             let seed = r.commit(&r.tip("main")?.head)?.snapshot;
-            r.db.execute("DELETE FROM lab_derived", [])?;
-            r.db.execute(
-                "DELETE FROM objects WHERE kind=? AND id!=?",
-                params![NODE, seed],
-            )?;
+            for (key, _) in r.db.scan::<String>("lab_derived", &[])? {
+                ensure!(key.len() == 1, "invalid derived key");
+                r.db.delete("lab_derived", &[&key[0]])?;
+            }
+            for id in r.db.object_ids(Some(NODE))? {
+                if id != seed {
+                    r.db.remove_object(&id)?;
+                }
+            }
             if let Mode::Checkpoint(k) = self.mode {
                 for i in 1..=self.last {
                     if frame(r, i)?.depth.is_multiple_of(k) {
@@ -566,7 +559,7 @@ impl Lab {
     }
     pub fn take_io(&mut self) -> [u64; 5] {
         match &mut self.store {
-            Storage::Sql(_) => [0; 5],
+            Storage::Rocks(_) => [0; 5],
             Storage::Log(log) => log.take_io(),
         }
     }

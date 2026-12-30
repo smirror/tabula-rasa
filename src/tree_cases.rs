@@ -142,10 +142,12 @@ fn identical_subtree_at_another_prefix_requires_a_new_path_proof() -> Result<()>
         let invalid = version(&r, &genesis.head, r.put_json(NODE, &root)?, "invalid")?;
         if cache == "legacy" {
             // Simulate the previous schema including a stale commit proof.
-            r.db.execute_batch(
-                "ALTER TABLE certified DROP COLUMN prefix;
-                INSERT INTO certified SELECT id,kind,value FROM objects,integrity_epoch;",
-            )?;
+            let tx = r.write()?;
+            for id in tx.object_ids(None)? {
+                let (kind, _) = tx.object(&id)?.unwrap();
+                tx.put("certified", &[&id], &(kind, r.epoch()?, None::<String>))?;
+            }
+            tx.commit()?;
         }
         drop(r);
         let r = Repo::open(&path)?;

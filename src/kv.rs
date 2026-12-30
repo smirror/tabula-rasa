@@ -1,0 +1,595 @@
+//! One RocksDB per directory in this process, separate transactions per Repo.
+//! A transaction owns the directory's writer gate from validation to WAL sync.
+//! Its private overlay provides read-your-writes; dropping it aborts the batch.
+use anyhow::{Context, Result, bail, ensure};
+mod lease;
+#[cfg(test)]
+mod tests;
+use rocksdb::{Direction, IteratorMode, WriteBatch, WriteOptions, checkpoint::Checkpoint};
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    fs,
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard, TryLockError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const READY: &str = "TABULA";
+const MAGIC: &[u8] = b"Tabula Rasa 3\n";
+const WAIT: Duration = Duration::from_secs(15);
+
+// Never replace even an empty directory created concurrently at the destination.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn publish_dir(src: &Path, dest: &Path) -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(src.as_os_str().as_bytes())?;
+    let to = CString::new(dest.as_os_str().as_bytes())?;
+    // SAFETY: both pointers are valid NUL-terminated paths for the duration of the call.
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn publish_dir(_: &Path, _: &Path) -> Result<()> {
+    bail!("atomic no-replace directory publication unavailable")
+}
+
+pub(crate) fn publish(dest: &Path, create: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    use std::io::Write;
+    ensure!(dest.file_name().is_some(), "missing destination name");
+    match dest.symlink_metadata() {
+        Ok(_) => bail!("destination already exists: {}", dest.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = tempfile::Builder::new()
+        .prefix(".tabula-build-")
+        .tempdir_in(parent)?;
+    let path = tmp.path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    create(path)?;
+    fs::File::create_new(path.join(lease::REQUEST))?.sync_all()?;
+    let mut ready = fs::File::create_new(path.join(READY))?;
+    ready.write_all(MAGIC)?;
+    ready.sync_all()?;
+    fs::File::open(path)?.sync_all()?;
+    publish_dir(path, dest)?;
+    // Ownership transferred. Do not run cleanup on a reused staging name.
+    let _ = tmp.keep();
+    fs::File::open(parent)?
+        .sync_all()
+        .context("published; parent sync failed, verify destination")?;
+    Ok(())
+}
+
+struct Shared {
+    lease: lease::Lease,
+    writer: Mutex<()>,
+    fenced: AtomicBool,
+}
+static OPEN: LazyLock<Mutex<BTreeMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
+
+type Overlay = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+#[cfg(test)]
+#[derive(Copy, Clone)]
+enum SyncFault {
+    Before,
+    After,
+}
+pub(crate) struct Db {
+    shared: Arc<Shared>,
+    pending: RefCell<Option<Overlay>>,
+    changes: Cell<u64>,
+    pub(crate) session: Cell<Option<([u8; 16], i64)>>,
+    #[cfg(test)]
+    fault: RefCell<Option<(String, usize)>>,
+    #[cfg(test)]
+    fail_sync: Cell<Option<SyncFault>>,
+    #[cfg(test)]
+    no_wait: Cell<bool>,
+}
+
+// A fixed namespace followed by individually terminated UTF-8 components.
+// Embedded zeroes are escaped, so a prefix never selects a partial component.
+fn key(table: &str, parts: &[&str]) -> Vec<u8> {
+    let mut buf = table.as_bytes().to_vec();
+    buf.push(0);
+    for part in parts {
+        for b in part.bytes() {
+            buf.push(b);
+            if b == 0 {
+                buf.push(255);
+            }
+        }
+        buf.extend([0, 0]);
+    }
+    buf
+}
+fn decode(mut raw: &[u8]) -> Result<Vec<String>> {
+    let mut parts = Vec::new();
+    while !raw.is_empty() {
+        let mut bytes = Vec::new();
+        loop {
+            let i = raw
+                .iter()
+                .position(|&b| b == 0)
+                .context("unterminated key")?;
+            bytes.extend_from_slice(&raw[..i]);
+            let tag = *raw.get(i + 1).context("short key")?;
+            raw = &raw[i + 2..];
+            match tag {
+                0 => break,
+                255 => bytes.push(0),
+                _ => bail!("invalid key escape"),
+            }
+        }
+        parts.push(String::from_utf8(bytes)?);
+    }
+    Ok(parts)
+}
+
+pub(crate) struct Transaction<'a> {
+    db: &'a Db,
+    _gate: MutexGuard<'a, ()>,
+}
+impl Deref for Transaction<'_> {
+    type Target = Db;
+    fn deref(&self) -> &Db {
+        self.db
+    }
+}
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        self.db.pending.take();
+    }
+}
+impl Transaction<'_> {
+    #[cfg(test)]
+    pub(crate) fn rollback(self) -> Result<()> {
+        drop(self);
+        Ok(())
+    }
+    pub(crate) fn commit(self) -> Result<()> {
+        let pending = self.pending.take().context("no transaction")?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // Even an implicit single-object transaction must recheck the grant.
+        // Read the durable policy (not this batch) while still holding the gate.
+        if let Some((_, revision)) = self.session.get() {
+            let (current, _): (i64, String) = self.required("hub_policy", &["main"])?;
+            ensure!(current == revision, "hub policy changed");
+        }
+        let mut batch = WriteBatch::default();
+        for (key, value) in pending {
+            if let Some(value) = value {
+                batch.put(key, value)
+            } else {
+                batch.delete(key)
+            }
+        }
+        let mut options = WriteOptions::default();
+        options.disable_wal(false);
+        options.set_sync(true);
+        self.shared.lease.check_path()?;
+        let engine = self.shared.lease.acquire()?;
+        let write = || -> Result<()> { Ok(engine.write_opt(batch, &options)?) };
+        #[cfg(not(test))]
+        let result = write();
+        #[cfg(test)]
+        let result = match self.fail_sync.take() {
+            Some(SyncFault::Before) => Err(anyhow::anyhow!("injected I/O error before write")),
+            Some(SyncFault::After) => {
+                write().and_then(|_| Err(anyhow::anyhow!("injected I/O error after write")))
+            }
+            None => write(),
+        };
+        if let Err(e) = result {
+            // The batch may have reached the WAL. No handle may acknowledge a
+            // replay until the last handle closes and recovery succeeds.
+            self.shared.fenced.store(true, Ordering::Release);
+            return Err(e).context("uncertain WAL write; close all handles and reopen");
+        }
+        Ok(())
+    }
+}
+
+impl Db {
+    pub(crate) fn create(path: &Path) -> Result<Self> {
+        Self::connect(path, true, false)
+    }
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let db = Self::connect(path, false, false)?;
+        ensure!(
+            db.required::<u64>("meta", &["format"])? == 3,
+            "unsupported store format"
+        );
+        Ok(db)
+    }
+    pub(crate) fn published(path: &Path) -> Result<Self> {
+        let meta = path.symlink_metadata()?;
+        if meta.is_file() {
+            bail!(
+                "expected a RocksDB directory; migrate legacy v2 with tools/migrate_v2.py into a new path"
+            )
+        }
+        ensure!(
+            meta.is_dir() && fs::read(path.join(READY)).context("not a published store")? == MAGIC,
+            "unsupported store format"
+        );
+        let db = Self::connect(path, false, true)?;
+        ensure!(
+            db.required::<u64>("meta", &["format"])? == 3,
+            "unsupported store format"
+        );
+        Ok(db)
+    }
+    fn connect(path: &Path, create: bool, published: bool) -> Result<Self> {
+        let path = path.canonicalize()?;
+        let make = || -> Result<Arc<Shared>> {
+            Ok(Arc::new(Shared {
+                lease: lease::Lease::new(&path, create, published)?,
+                writer: Mutex::new(()),
+                fenced: AtomicBool::new(false),
+            }))
+        };
+        let shared = if published {
+            let mut map = OPEN
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store registry poisoned"))?;
+            map.retain(|_, v| v.strong_count() != 0);
+            if let Some(shared) = map.get(&path).and_then(Weak::upgrade) {
+                shared
+            } else {
+                let shared = make()?;
+                map.insert(path, Arc::downgrade(&shared));
+                shared
+            }
+        } else {
+            make()?
+        };
+        let db = Self {
+            shared,
+            pending: RefCell::default(),
+            changes: Cell::default(),
+            session: Cell::default(),
+            #[cfg(test)]
+            fault: RefCell::default(),
+            #[cfg(test)]
+            fail_sync: Cell::default(),
+            #[cfg(test)]
+            no_wait: Cell::default(),
+        };
+        db.healthy()?;
+        db.shared.lease.check_path()?;
+        Ok(db)
+    }
+    fn healthy(&self) -> Result<()> {
+        ensure!(
+            !self.shared.fenced.load(Ordering::Acquire),
+            "store fenced after uncertain write; close all handles and reopen"
+        );
+        Ok(())
+    }
+    pub(crate) fn total_changes(&self) -> u64 {
+        self.changes.get()
+    }
+    pub(crate) fn is_autocommit(&self) -> bool {
+        self.pending.borrow().is_none()
+    }
+    pub(crate) fn transaction(&self) -> Result<Transaction<'_>> {
+        ensure!(self.is_autocommit(), "nested transaction");
+        let start = Instant::now();
+        let gate = loop {
+            match self.shared.writer.try_lock() {
+                Ok(gate) => break gate,
+                Err(TryLockError::Poisoned(_)) => bail!("writer poisoned"),
+                Err(TryLockError::WouldBlock) => {
+                    #[cfg(test)]
+                    if self.no_wait.get() {
+                        bail!("store busy")
+                    }
+                    ensure!(start.elapsed() < WAIT, "store busy");
+                    std::thread::sleep(Duration::from_micros(250));
+                }
+            }
+        };
+        self.healthy()?;
+        self.shared.lease.check_path()?;
+        self.pending.replace(Some(BTreeMap::new()));
+        Ok(Transaction {
+            db: self,
+            _gate: gate,
+        })
+    }
+    pub(crate) fn unchecked_transaction(&self) -> Result<Transaction<'_>> {
+        self.transaction()
+    }
+    fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.is_autocommit() {
+            return f();
+        }
+        let tx = self.transaction()?;
+        let result = f()?;
+        tx.commit()?;
+        Ok(result)
+    }
+    #[cfg(test)]
+    pub(crate) fn refuse_contention(&self) {
+        self.no_wait.set(true)
+    }
+    #[cfg(test)]
+    pub(crate) fn fail_after(&self, table: &str, n: usize) {
+        self.fault.replace(Some((table.into(), n)));
+    }
+    #[cfg(test)]
+    pub(crate) fn fail_next(&self, table: &str) {
+        self.fail_after(table, 0)
+    }
+    fn set(&self, k: Vec<u8>, v: Option<Vec<u8>>) -> Result<()> {
+        #[cfg(test)]
+        {
+            let mut fault = self.fault.borrow_mut();
+            if let Some((table, n)) = fault.as_mut()
+                && k.starts_with(&key(table, &[]))
+            {
+                if *n == 0 {
+                    *fault = None;
+                    bail!("injected write failure")
+                }
+                *n -= 1;
+            }
+        }
+        self.pending
+            .borrow_mut()
+            .as_mut()
+            .context("missing transaction")?
+            .insert(k, v);
+        self.changes.set(self.changes.get() + 1);
+        Ok(())
+    }
+    fn read(&self, k: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.healthy()?;
+        if let Some(v) = self.pending.borrow().as_ref().and_then(|p| p.get(k)) {
+            return Ok(v.clone());
+        }
+        let value = self.shared.lease.acquire()?.get(k)?;
+        self.healthy()?;
+        Ok(value)
+    }
+    pub(crate) fn contains(&self, table: &str, parts: &[&str]) -> Result<bool> {
+        let k = key(table, parts);
+        self.healthy()?;
+        if let Some(v) = self.pending.borrow().as_ref().and_then(|p| p.get(&k)) {
+            return Ok(v.is_some());
+        }
+        let present = self.shared.lease.acquire()?.get_pinned(k)?.is_some();
+        self.healthy()?;
+        Ok(present)
+    }
+    pub(crate) fn get<T: DeserializeOwned>(
+        &self,
+        table: &str,
+        parts: &[&str],
+    ) -> Result<Option<T>> {
+        self.read(&key(table, parts))?
+            .map(|v| serde_json::from_slice(&v))
+            .transpose()
+            .with_context(|| format!("invalid {table} value"))
+    }
+    pub(crate) fn required<T: DeserializeOwned>(&self, table: &str, parts: &[&str]) -> Result<T> {
+        self.get(table, parts)?
+            .with_context(|| format!("missing {table} entry"))
+    }
+    pub(crate) fn put<T: Serialize + ?Sized>(
+        &self,
+        table: &str,
+        parts: &[&str],
+        value: &T,
+    ) -> Result<()> {
+        self.atomic(|| self.set(key(table, parts), Some(serde_json::to_vec(value)?)))
+    }
+    pub(crate) fn insert<T: Serialize + ?Sized>(
+        &self,
+        table: &str,
+        parts: &[&str],
+        value: &T,
+    ) -> Result<()> {
+        self.atomic(|| {
+            ensure!(!self.contains(table, parts)?, "duplicate {table} entry");
+            self.put(table, parts, value)
+        })
+    }
+    pub(crate) fn delete(&self, table: &str, parts: &[&str]) -> Result<bool> {
+        self.atomic(|| {
+            if !self.contains(table, parts)? {
+                return Ok(false);
+            }
+            self.set(key(table, parts), None)?;
+            Ok(true)
+        })
+    }
+    // Overlay entries supersede the snapshot, including deletions. Merge in
+    // byte order without materializing blob contents for scans or GC tokens.
+    fn visit(&self, prefix: &[u8], mut f: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
+        self.healthy()?;
+        let pending = self.pending.borrow();
+        let mut changes = pending
+            .iter()
+            .flat_map(|m| m.range(prefix.to_vec()..))
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .peekable();
+        let engine = self.shared.lease.acquire()?;
+        for item in engine.iterator(IteratorMode::From(prefix, Direction::Forward)) {
+            let (k, v) = item?;
+            if !k.starts_with(prefix) {
+                break;
+            }
+            while changes
+                .peek()
+                .is_some_and(|(a, _)| a.as_slice() < k.as_ref())
+            {
+                if let Some((a, Some(b))) = changes.next() {
+                    f(a, b)?
+                }
+            }
+            if changes
+                .peek()
+                .is_some_and(|(a, _)| a.as_slice() == k.as_ref())
+            {
+                continue;
+            }
+            f(&k, &v)?;
+        }
+        for (k, v) in changes {
+            if let Some(v) = v {
+                f(k, v)?
+            }
+        }
+        self.healthy()
+    }
+    pub(crate) fn scan<T: DeserializeOwned>(
+        &self,
+        table: &str,
+        parts: &[&str],
+    ) -> Result<Vec<(Vec<String>, T)>> {
+        let mut out = Vec::new();
+        self.visit(&key(table, parts), |k, v| {
+            out.push((decode(&k[table.len() + 1..])?, serde_json::from_slice(v)?));
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    pub(crate) fn state_digest(&self) -> Result<String> {
+        let mut hash = Sha256::new();
+        self.visit(&[], |k, v| {
+            for data in [k, v] {
+                hash.update((data.len() as u64).to_le_bytes());
+                hash.update(data);
+            }
+            Ok(())
+        })?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+    pub(crate) fn object(&self, id: &str) -> Result<Option<(String, Vec<u8>)>> {
+        let Some(mut raw) = self.read(&key("objects", &[id]))? else {
+            return Ok(None);
+        };
+        let end = raw.iter().position(|b| *b == 0).context("invalid object")?;
+        let kind = std::str::from_utf8(&raw[..end])?.to_owned();
+        raw.drain(..=end);
+        Ok(Some((kind, raw)))
+    }
+    pub(crate) fn object_ids(&self, kind: Option<&str>) -> Result<Vec<String>> {
+        let mut out = vec![];
+        let table = if kind == Some("rewrite") {
+            "rewrites"
+        } else {
+            "objects"
+        };
+        self.visit(&key(table, &[]), |k, v| {
+            if table == "rewrites"
+                || kind.is_none_or(|s| v.split(|b| *b == 0).next() == Some(s.as_bytes()))
+            {
+                let mut parts = decode(&k[table.len() + 1..])?;
+                ensure!(parts.len() == 1, "invalid object key");
+                out.push(parts.pop().unwrap());
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    pub(crate) fn insert_object(&self, id: &str, kind: &str, data: &[u8]) -> Result<bool> {
+        self.atomic(|| {
+            if self.contains("objects", &[id])? {
+                return Ok(false);
+            }
+            ensure!(!kind.contains('\0'), "invalid kind");
+            self.set(
+                key("objects", &[id]),
+                Some([kind.as_bytes(), b"\0", data].concat()),
+            )?;
+            let n = self.required::<i64>("meta", &["bound"])?;
+            self.put(
+                "meta",
+                &["bound"],
+                &n.checked_add(1).context("object bound overflow")?,
+            )?;
+            if kind == "rewrite" {
+                self.put("rewrites", &[id], &true)?;
+            }
+            if kind == "commit"
+                && self.required::<bool>("meta", &["delivery"])?
+                && !self.contains("hub_deliveries", &[id])?
+            {
+                self.put("hub_deliveries", &[id], &None::<String>)?;
+            }
+            Ok(true)
+        })
+    }
+    pub(crate) fn remove_object(&self, id: &str) -> Result<bool> {
+        self.atomic(|| {
+            if !self.delete("objects", &[id])? {
+                return Ok(false);
+            }
+            self.delete("rewrites", &[id])?;
+            let epoch = self.required::<i64>("meta", &["epoch"])?;
+            self.put(
+                "meta",
+                &["epoch"],
+                &epoch.checked_add(1).context("epoch overflow")?,
+            )?;
+            Ok(true)
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn replace_object(&self, id: &str, kind: &str, data: &[u8]) -> Result<()> {
+        self.atomic(|| {
+            self.remove_object(id)?;
+            self.insert_object(id, kind, data)?;
+            Ok(())
+        })
+    }
+    pub(crate) fn checkpoint(&self, path: &Path) -> Result<()> {
+        let _tx = self.transaction()?;
+        publish(path, |stage| {
+            let copy = stage.join("checkpoint");
+            let engine = self.shared.lease.acquire()?;
+            Checkpoint::new(&*engine)?.create_checkpoint(&copy)?;
+            for file in fs::read_dir(&copy)? {
+                let file = file?;
+                fs::rename(file.path(), stage.join(file.file_name()))?;
+            }
+            fs::remove_dir(copy)?;
+            Ok(())
+        })
+    }
+}

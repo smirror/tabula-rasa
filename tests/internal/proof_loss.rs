@@ -1,5 +1,4 @@
 use anyhow::Result;
-use rusqlite::Connection;
 use tabula_rasa::{Repo, Rule};
 
 #[test]
@@ -9,7 +8,7 @@ fn restored_proof_cannot_publish_or_skip_evaluation() -> Result<()> {
             let tmp = tempfile::tempdir()?;
             let path = tmp.path().join("repo");
             let r = Repo::init(&path)?;
-            let db = Connection::open(&path)?;
+
             let head = r.tip("main")?.head;
             let candidate = r.propose("main", &head)?;
             let other = r.propose("work", &head)?;
@@ -18,58 +17,47 @@ fn restored_proof_cannot_publish_or_skip_evaluation() -> Result<()> {
             rule.absent.push("x".into());
             let old = r.verify_rule(&candidate, &rule, None)?.proof;
             if mode.starts_with("legacy") {
-                db.execute_batch("DROP TABLE proof_attempts")?;
+                assert!(r.db.delete("proof_attempts", &[&old])?);
                 if mode == "legacy-read" {
                     assert_eq!(r.verification(&old)?.attempt, 1);
                 }
             }
-            let data: Vec<u8> = db.query_row(
-                "SELECT data FROM objects WHERE id=? AND kind='verified'",
-                [&old],
-                |row| row.get(0),
-            )?;
-            db.execute(
-                if corrupt {
-                    "UPDATE objects SET data=x'00' WHERE id=?"
-                } else {
-                    "DELETE FROM objects WHERE id=?"
-                },
-                [&old],
-            )?;
+            let (kind, data) = r.db.object(&old)?.unwrap();
+            assert_eq!(kind, "verified");
+            if corrupt {
+                r.db.replace_object(&old, &kind, &[0])?;
+            } else {
+                assert!(r.db.remove_object(&old)?);
+            }
             match mode {
                 "adopt" => assert!(r.adopt(&old, "publish").is_err()),
                 "reuse" => assert!(!r.verify_rule(&other, &rule, Some(&old))?.reused),
                 _ => assert!(r.retry_or_batch(&old).is_err()),
             }
-            let attempt = || {
-                db.query_row(
-                    "SELECT attempt FROM check_attempts WHERE candidate=?",
-                    [&candidate],
-                    |row| row.get::<_, i64>(0),
-                )
-            };
-            assert_eq!(attempt()?, if mode == "legacy-unbound" { 1 } else { 2 });
-            db.execute(
-                "INSERT OR REPLACE INTO objects VALUES(?,'verified',?)",
-                (&old, data),
-            )?;
+            let attempt = |r: &Repo| r.db.required::<i64>("check_attempts", &[&candidate]);
+            assert_eq!(attempt(&r)?, if mode == "legacy-unbound" { 1 } else { 2 });
+            r.db.replace_object(&old, &kind, &data)?;
             drop(r);
             let r = Repo::open(&path)?;
             r.branch("next", &head)?;
             let next = r.propose("next", &head)?;
             assert!(!r.verify_rule(&next, &rule, Some(&old))?.reused);
             assert!(r.adopt(&old, "publish").is_err());
-            assert_eq!(attempt()?, 2);
+            assert_eq!(attempt(&r)?, 2);
             let fresh = r.verify_rule(&candidate, &rule, Some(&old))?;
             assert!(!fresh.reused);
-            db.execute("DELETE FROM objects WHERE id=?", [&old])?;
+            assert!(r.db.remove_object(&old)?);
             assert!(r.adopt(&old, "publish").is_err());
-            assert_eq!(attempt()?, 3);
+            assert_eq!(attempt(&r)?, 3);
             r.branch("control", &head)?;
             let control = r.propose("control", &head)?;
             assert!(r.verify_rule(&control, &rule, Some(&fresh.proof))?.reused);
             let tip = r.adopt(&fresh.proof, "publish")?;
             assert_eq!(r.adopt(&fresh.proof, "publish")?, tip);
+            assert!(r.db.remove_object(&fresh.proof)?);
+            assert_eq!(r.adopt(&fresh.proof, "publish")?, tip);
+            assert!(r.adopt(&fresh.proof, "new-request").is_err());
+            assert_eq!(r.tip("main")?, tip);
         }
     }
     Ok(())
@@ -83,8 +71,8 @@ fn command_success_is_bound_before_its_first_read() -> Result<()> {
     let candidate = r.propose("main", &r.tip("main")?.head)?;
     let command = ["/usr/bin/true".into()];
     let old = r.verify(&candidate, &[], &command)?;
-    let db = Connection::open(&path)?;
-    db.execute("DELETE FROM objects WHERE id=?", [&old])?;
+    assert!(r.db.remove_object(&old)?);
+
     assert!(r.adopt(&old, "publish").is_err());
     let new = r.verify(&candidate, &[], &command)?;
     assert_eq!(r.verification(&new)?.attempt, 3);

@@ -35,6 +35,7 @@ fn admission_crash_and_lost_response() -> Result<()> {
         let file = File::plain(vec![11]);
         let plan = sender.confirm("job", vec![Change::Put("x".into(), file.clone())])?;
         let head = sender.record(&plan, &[], "one", "one", |_| Ok(file.clone()))?;
+        drop(sender);
         drop(hub);
         let rc = std::process::Command::new(std::env::current_exe()?)
             .args([
@@ -46,6 +47,7 @@ fn admission_crash_and_lost_response() -> Result<()> {
             .status()?;
         assert_eq!(rc.code(), Some(84));
         let hub = Repo::open(root.join("hub"))?;
+        let sender = Repo::open(root.join("sender"))?;
         assert_eq!(hub.commit(&head.head).is_ok(), stage == "after");
         assert!(hub.status("main", "pull")?.is_none());
         let report = hub.sync_since(&sender, &base.head, &head.head, "pull", None)?;
@@ -125,9 +127,10 @@ fn forged_path_declarations_or_moves_do_not_install_history() -> Result<()> {
     hub.archive_local(&head, &prior)?;
     let old = Repo::open(&prior)?;
     let invalid_move = old.put_json(COMMIT, &forged)?;
-    old.db.execute(
-        "INSERT INTO certified(id,kind,epoch,prefix) VALUES(?,'commit',?,'')",
-        rusqlite::params![invalid_move, old.epoch()?],
+    old.db.insert(
+        "certified",
+        &[&invalid_move],
+        &(COMMIT, old.epoch()?, Some("")),
     )?;
     drop(old);
     let old = Repo::open(&prior)?;
@@ -151,9 +154,9 @@ fn forged_path_declarations_or_moves_do_not_install_history() -> Result<()> {
     second.parents[0] = event.new[0].clone();
     event.new[1] = sender.put_json(COMMIT, &second)?;
     event.result.head = event.new[1].clone();
-    sender
-        .db
-        .execute("DELETE FROM objects WHERE kind=?", [REWRITE])?;
+    for id in sender.db.object_ids(Some(REWRITE))? {
+        sender.db.remove_object(&id)?;
+    }
     sender.put_json(REWRITE, &event)?;
     let bad = &event.result.head;
     let other = Repo::init(tmp.path().join("other"))?;

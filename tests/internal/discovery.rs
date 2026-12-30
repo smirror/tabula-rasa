@@ -155,13 +155,12 @@ fn previous_frontiers_must_still_be_readable_before_success() -> Result<()> {
                     assert!(scan.step(&b, &a)?);
                 }
                 let prior = scan.rounds();
-                let other = rusqlite::Connection::open(&db)?;
-                let sql = match mutation {
-                    "corrupt" => "INSERT OR REPLACE INTO objects VALUES(?,'blob',x'ff')",
-                    "missing" => "DELETE FROM objects WHERE id=?",
-                    _ => "UPDATE objects SET data=data WHERE id=?",
-                };
-                assert_eq!(other.execute(sql, [&id])?, 1);
+                assert!(b.db.object(&id)?.is_some());
+                match mutation {
+                    "corrupt" => b.db.replace_object(&id, "blob", &[0xff])?,
+                    "missing" => assert!(b.db.remove_object(&id)?),
+                    _ => b.db.replace_object(&id, "blob", &files[path])?,
+                }
                 let result = scan.step(&b, &a);
                 if mutation != "same" {
                     assert!(result.is_err(), "{phase} {path} {mutation}");
@@ -171,7 +170,7 @@ fn previous_frontiers_must_still_be_readable_before_success() -> Result<()> {
                     assert!(b.status("main", "entry")?.is_none());
                     // Repair only this disposable test fixture and retry the same frontier.
                     if mutation == "corrupt" {
-                        other.execute("DELETE FROM objects WHERE id=?", [&id])?;
+                        assert!(b.db.remove_object(&id)?);
                     }
                     b.fetch_body(&a, &t.head, path)?;
                     assert!(scan.step(&b, &a)?);
@@ -211,17 +210,19 @@ fn missing_prior_absence_proof_is_not_an_optional_manifest() -> Result<()> {
         ]),
     )?;
     b.fetch_paths(&a, &t.head, &seeds()[..1])?;
-    let other = rusqlite::Connection::open(&db)?;
-    other.execute_batch("CREATE TEMP TABLE baseline AS SELECT id FROM objects")?;
+    let baseline = b.db.object_ids(Some("node"))?;
+
     let mut d = Discovery::new(&b, &t.head, "docs", &seeds()[..1])?;
     assert!(!d.step(&b, &a)?);
     // Remove only the extra path evidence for the absent deps.list.
-    assert!(
-        other.execute(
-            "DELETE FROM objects WHERE kind='node' AND id NOT IN (SELECT id FROM baseline)",
-            []
-        )? > 0
-    );
+    let mut removed = 0;
+    for id in b.db.object_ids(Some("node"))? {
+        if !baseline.contains(&id) {
+            assert!(b.db.remove_object(&id)?);
+            removed += 1;
+        }
+    }
+    assert!(removed > 0);
     b.read(&t.head, "docs/a.md")?;
     assert!(d.step(&b, &a).is_err());
     assert!(d.paths().is_err());

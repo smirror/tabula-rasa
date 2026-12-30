@@ -16,7 +16,13 @@
 - `cargo test`：選択記録、失敗時の全体状態、部分取得を含むテスト
 - `cargo run --release --example baseline`：全件 map を複製する参照モデルの時間（永続化・I/O なし）
 
-Rust stable、Unix 用。ビルドにはCコンパイラ等（SQLite・AWS-LC用）、ネットワーク統合試験にはOpenSSL CLIも必要です。実験用のデータだけで試してください。DB は v2、bundle は TABULA02 または大規模用の TABULA03 です。旧 PoC 形式は変換・上書きせず拒否します。新しい場所で `init` してください。
+## 保存形式 v3（RocksDB）
+
+Rust stable、macOS / Linux 用。ビルドには C/C++ コンパイラ、libclang、AWS-LC のビルド環境、ネットワーク統合試験には OpenSSL CLI が必要です。libclang が自動検出されない場合は `LIBCLANG_PATH` にそのディレクトリを指定してください。`cargo build --locked` でビルドできます。
+
+`--db` は**単一ファイルではなくディレクトリ**です。新規なら未使用のパスに `init` します。旧 SQLite v2 を使っている場合は[非破壊の一括変換と切り戻し](docs/migrate-v2.md)を参照してください。自動変換や旧形式への書き戻しはしません。bundle は引き続き TABULA02 / TABULA03 です。実験用のデータだけで試してください。
+
+[保存形式・同期境界](docs/rocksdb-format.md)のとおり、書込はWALの同期完了後に成功を返します。起動中のDBの移動やファイル単位のコピーは避け、複製には `Repo::checkpoint` を使ってください。過去の仕様・計測資料、`tools/p*` と `experiments/storage/` の旧DB向け実験は当時の版での記録です。現行ストアに直接適用しないでください。
 
 ## P1：明示確認とローカル記録
 

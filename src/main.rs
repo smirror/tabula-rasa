@@ -320,8 +320,6 @@ fn read_edits(
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    #[cfg(feature = "hub-trials")]
-    tabula_rasa::hub::trials::install()?;
     if let Cmd::Init { terminal } = cli.cmd {
         let repo = if terminal {
             Repo::init_terminal(cli.db)?

@@ -3,6 +3,7 @@ name = "tabula-rasa"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "tabula-rasa"
 
 [features]
 model-lab = []
@@ -16,7 +17,9 @@ required-features = ["model-lab"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rocksdb = { version = "=0.25.0", default-features = false, features = ["bindgen-runtime"] }
+getrandom = "0.4"
+libc = "0.2"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 serde_json = "1"
 sha2 = "0.10"

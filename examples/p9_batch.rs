@@ -1,6 +1,5 @@
-//! One immutable input per receipt. See tools/p9_batch.py for paired runs.
+//! One immutable input per receipt. Race timings include the first-attempt inventory.
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,18 +25,8 @@ fn verify(r: &Repo, c: &str) -> Result<String> {
         &["/bin/test".into(), "-s".into(), "check".into()],
     )
 }
-fn reader(path: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?)
-}
-fn versions(db: &Connection) -> Result<Objects> {
-    let mut q = db.prepare("SELECT id,kind,length(data) FROM objects")?;
-    Ok(
-        q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-            .collect::<rusqlite::Result<_>>()?,
-    )
+fn versions(repo: &Repo) -> Result<Objects> {
+    Ok(repo.diagnostic_inventory()?.0)
 }
 fn delta(after: &Objects, before: &Objects) -> Objects {
     after
@@ -54,29 +43,6 @@ fn count(objects: &Objects) -> Counts {
         slot[1] += size;
     }
     stats
-}
-
-// A disposable, closed hub only. This is not a GC policy: the experiment
-// knows which proof was rejected and that no other clients pin the candidate.
-fn reclaim(path: &Path, stale: &Objects, all: &Objects) -> Result<Value> {
-    ensure!(!stale.is_empty());
-    let before = path.metadata()?.len();
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.pragma_update(None, "synchronous", "FULL")?;
-    let start = Instant::now();
-    let tx = db.transaction()?;
-    for id in stale.keys() {
-        tx.execute("DELETE FROM certified WHERE id=?", [id])?;
-        ensure!(tx.execute("DELETE FROM objects WHERE id=?", [id])? == 1);
-    }
-    tx.commit()?;
-    let delete_us = start.elapsed().as_micros();
-    let start = Instant::now();
-    db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
-    let compact_us = start.elapsed().as_micros();
-    ensure!(versions(&db)? == delta(all, stale));
-    Ok(json!({"delete_us":delete_us,"compact_us":compact_us,
-        "db_before":before,"db_after":path.metadata()?.len()}))
 }
 
 struct Job {
@@ -124,8 +90,7 @@ fn burst(path: &Path, jobs: &[Job]) -> Result<Vec<Receipt>> {
     })
 }
 
-// Optional observers let newer experiments use this exact fixture and oracle
-// without requiring new APIs when this file is built against an old revision.
+// Optional observers let newer experiments reuse this fixture and oracle.
 pub trait Strategy {
     fn sample(&mut self, _phase: &str) {}
     fn prepare(&mut self, r: &Repo, w: usize) -> Result<tabula_rasa::Batch> {
@@ -147,7 +112,7 @@ pub fn trial(w: usize, mode: &str, strategy: &mut impl Strategy) -> Result<Value
     let base = save(&r, "work", "check", "present")?;
     let initial = r.adopt(&verify(&r, &r.propose("main", &base.head)?)?, "base")?;
     ensure!(initial.head == base.head);
-    let original = versions(&reader(&path)?)?;
+    let original = versions(&r)?;
     let mut jobs = Vec::new();
     for i in 0..w {
         let name = format!("job-{i}");
@@ -160,7 +125,7 @@ pub fn trial(w: usize, mode: &str, strategy: &mut impl Strategy) -> Result<Value
         let head = save(&r, &name, &path, &name)?.head;
         jobs.push(Job { name, path, head });
     }
-    let recorded = versions(&reader(&path)?)?;
+    let recorded = versions(&r)?;
     // The competing writer has a verified fast-forward ready on the same base.
     let other = if race {
         r.branch("other", &base.head)?;
@@ -169,8 +134,8 @@ pub fn trial(w: usize, mode: &str, strategy: &mut impl Strategy) -> Result<Value
     } else {
         None
     };
-    let snapshot = reader(&path)?;
-    let ready = versions(&snapshot)?;
+    let mut snapshot = None;
+    let ready = versions(&r)?;
     let receipts = if mode == "burst" || mixed {
         burst(&path, &jobs)?
     } else {
@@ -193,8 +158,8 @@ pub fn trial(w: usize, mode: &str, strategy: &mut impl Strategy) -> Result<Value
         if let Some(other) = &other
             && winner.is_none()
         {
-            // Pin this WAL snapshot cheaply; enumerate it *after* adoption.
-            snapshot.execute_batch("BEGIN; SELECT id FROM objects LIMIT 1;")?;
+            // Capture the first attempt before the competing adoption.
+            snapshot = Some(versions(&r)?);
             winner = Some(r.adopt(other, "winner")?);
         }
         strategy.sample("interruption");
@@ -211,19 +176,21 @@ pub fn trial(w: usize, mode: &str, strategy: &mut impl Strategy) -> Result<Value
         }
         break (result?, end, pack, proof);
     };
-    let first = versions(&snapshot)?;
-    drop(snapshot);
+    let first = match snapshot {
+        Some(first) => first,
+        None => versions(&r)?,
+    };
     drop(r);
     let r = Repo::open(&path)?;
     ensure!(r.tip("main")? == tip && tip.generation == initial.generation + 1 + i64::from(race));
-    let all = versions(&reader(&path)?)?;
+    let all = versions(&r)?;
     let start = Instant::now();
     let mut bundle = vec![];
     r.send(&tip.head, &mut bundle)?;
     let dest = tmp.path().join("peer");
     let peer = Repo::init(&dest)?;
     ensure!(peer.receive(bundle.as_slice(), "copy")? == tip.head);
-    let reached = versions(&reader(&dest)?)?;
+    let reached = versions(&peer)?;
     let generated = delta(&all, &ready);
     let first_increment = delta(&first, &ready);
     let stale = if race {
@@ -255,14 +222,9 @@ pub fn trial(w: usize, mode: &str, strategy: &mut impl Strategy) -> Result<Value
     // Derive the expected winner from the durable queue, not the batch report
     // or thread scheduling after commit. All shared edits differ on one line.
     let first_shared = if mixed {
-        let db = reader(&path)?;
-        let mut q =
-            db.prepare("SELECT request FROM submissions WHERE target='main' ORDER BY rowid")?;
-        let order = q
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        order
+        r.diagnostic_submissions("main")?
             .into_iter()
+            .map(|(name, _)| name)
             .find(|name| jobs.iter().any(|j| j.name == *name && j.path == "check"))
     } else {
         None
@@ -293,24 +255,28 @@ pub fn trial(w: usize, mode: &str, strategy: &mut impl Strategy) -> Result<Value
     }
     check_tree(&peer, &tip.head, &expected)?;
     // Do not poll with batch again: it may persist a second conflict ticket.
-    drop(r);
+    // Fault injection is confined to a disposable checkpoint. There is no
+    // synchronous compaction stage or physical reclamation claim.
     let recovery = if race {
-        let result = reclaim(&path, &stale, &all)?;
-        let reopened = Repo::open(&path)?;
-        reopened.audit_full(&tip.head)?;
-        check_tree(&reopened, &tip.head, &expected)?;
-        ensure!(reopened.adopt(&proof, "batch")? == tip && reopened.tip("main")? == tip);
-        for job in &jobs {
-            ensure!(
-                reopened
-                    .status("main", &job.name)?
-                    .unwrap()
-                    .adopted
-                    .as_ref()
-                    == Some(&tip)
-            );
-        }
-        Some(result)
+        ensure!(!stale.is_empty());
+        let omitted = stale.keys().map(String::as_str).collect::<Vec<_>>();
+        Some(r.diagnostic_recovery(&omitted, |reopened, elapsed| {
+            ensure!(versions(reopened)? == delta(&all, &stale));
+            reopened.audit_full(&tip.head)?;
+            check_tree(reopened, &tip.head, &expected)?;
+            ensure!(reopened.adopt(&proof, "batch")? == tip && reopened.tip("main")? == tip);
+            for job in &jobs {
+                ensure!(
+                    reopened
+                        .status("main", &job.name)?
+                        .unwrap()
+                        .adopted
+                        .as_ref()
+                        == Some(&tip)
+                );
+            }
+            Ok(json!({"delete_us":elapsed.as_micros(), "scope":"disposable_checkpoint"}))
+        })?)
     } else {
         None
     };

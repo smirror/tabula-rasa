@@ -46,7 +46,7 @@ fn put(r: &Repo, task: &str, path: &str, key: &str) -> Result<Id> {
     )
 }
 
-// Specify eligibility and order by hand instead of repeating the SQL join,
+// Specify eligibility and order by hand instead of repeating the owner lookup,
 // grants filter or greedy dependency loop in the reference implementation.
 use Step::*;
 enum Step {
@@ -135,15 +135,13 @@ fn full(r: &Repo, steps: &[Step]) -> Result<Batch> {
 
 fn compare(r: &Repo, s: &Session, limit: usize, steps: &[Step]) -> Result<Batch> {
     // Snapshot before prepare can create a ticket, answer merge or candidate.
-    // Dropping the table alone would still allow new ordinary-ID shortcuts.
+    // Clearing existing proofs alone would still allow new ordinary-ID shortcuts.
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("oracle");
-    r.db.execute("VACUUM INTO ?", [path.to_str().unwrap()])?;
+    r.db.checkpoint(&path)?;
     let oracle = Repo::open(path)?;
     let _session = Session::open(&oracle, &"c".repeat(64))?;
-    oracle
-        .db
-        .execute_batch("DROP TABLE IF EXISTS decision_file_v2; UPDATE object_bound SET n=65537;")?;
+    oracle.db.put("meta", &["bound"], &65537)?;
     let expected = full(&oracle, steps);
     let wire = r.hub(s, json!({"op":"prepare","limit":limit}));
     // Prepare redacts ticket details and never serializes the answer stages.
@@ -247,7 +245,7 @@ fn missing_merge_side_node_matches_full_walk_location() -> Result<()> {
         let root = admin.node(&admin.commit(version)?.snapshot)?;
         let id = &root.children[&b'c'];
         let data = admin.get(NODE, id)?;
-        admin.db.execute("DELETE FROM objects WHERE id=?", [id])?;
+        assert!(admin.db.remove_object(id)?);
         let error = compare(&r, &s, 2, &steps).unwrap_err();
         assert_eq!(
             json!(error.downcast_ref::<Need>().unwrap()),
@@ -308,28 +306,21 @@ fn warm_decision_restart_damage_and_answer_invalidation_match_full_walks() -> Re
     let s = Session::open(&r, &"c".repeat(64))?;
     let warm = compare(&r, &s, 2, &resolved)?;
     assert_eq!(warm.reused, [RIGHT]);
-    let cached: bool = r.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM decision_file_v2 WHERE version=? AND path='check' AND epoch=?)",
-        params![left, r.epoch()?],
-        |row| row.get(0),
-    )?;
-    assert!(cached);
+    let (epoch, _, _, _, _): (i64, Id, Id, u32, Id) =
+        r.db.required("decision_file_v2", &[&left, "check"])?;
+    assert_eq!(epoch, r.epoch()?);
     // A snapshot strictly before the merge base: only identity needs it.
     let old = admin.commit(&birth)?.snapshot;
     let data = admin.get(NODE, &old)?;
-    admin.db.execute("DELETE FROM objects WHERE id=?", [&old])?;
+    assert!(admin.db.remove_object(&old)?);
     let missing = compare(&r, &s, 2, &resolved).unwrap_err();
     assert!(missing.is::<Need>(), "{missing:#}");
     assert_eq!(admin.put(NODE, &data)?, old);
     assert_eq!(compare(&r, &s, 2, &resolved)?.candidate, warm.candidate);
-    admin
-        .db
-        .execute("UPDATE objects SET data=x'00' WHERE id=?", [&old])?;
+    admin.db.replace_object(&old, NODE, &[0])?;
     let corrupt = compare(&r, &s, 2, &resolved).unwrap_err();
     assert!(!corrupt.is::<Need>() && corrupt.to_string().contains(&old));
-    admin
-        .db
-        .execute("UPDATE objects SET data=? WHERE id=?", params![data, old])?;
+    admin.db.replace_object(&old, NODE, &data)?;
 
     let mut revoked = policy();
     revoked.members.get_mut("a").unwrap().grants = vec!["read".into(), "submit".into()];

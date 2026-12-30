@@ -42,10 +42,11 @@ fn listener_cache_revalidates_bytes_even_with_matching_epoch() -> Result<()> {
     };
     repo.require_complete(&head)?;
     assert!(repo.certified(repo.epoch()?, &head, COMMIT, "")?);
-    for fault in [
-        "DELETE FROM objects WHERE id=?",
-        "UPDATE objects SET data=x'00' WHERE id=?",
-        "UPDATE objects SET kind='blob' WHERE id=?",
+    let original = repo.get(COMMIT, &edge)?;
+    for replacement in [
+        None,
+        Some((COMMIT, &[0][..])),
+        Some((crate::store::BLOB, original.as_slice())),
     ] {
         warm()?;
         let fresh = Repo::open(&path)?;
@@ -56,14 +57,21 @@ fn listener_cache_revalidates_bytes_even_with_matching_epoch() -> Result<()> {
         // Synthesize an incomplete replacement DB with the same actor/epoch.
         let tmp_copy = tempfile::tempdir()?;
         let replica = tmp_copy.path().join("copy");
-        repo.db
-            .execute("VACUUM INTO ?", [replica.to_str().unwrap()])?;
+        repo.db.checkpoint(&replica)?;
         let copy = Repo::open(&replica)?;
         // Partial copies cannot import local proofs (tools/p19_resume.py).
-        copy.db.execute("DELETE FROM certified", [])?;
-        copy.db.execute(fault, [&edge])?;
-        copy.db
-            .execute("UPDATE integrity_epoch SET value=?", [repo.epoch()?])?;
+        for (key, _) in copy
+            .db
+            .scan::<(String, i64, Option<String>)>("certified", &[])?
+        {
+            copy.db.delete("certified", &[&key[0]])?;
+        }
+        if let Some((kind, bytes)) = replacement {
+            copy.db.replace_object(&edge, kind, bytes)?;
+        } else {
+            assert!(copy.db.remove_object(&edge)?);
+        }
+        copy.db.put("meta", &["epoch"], &repo.epoch()?)?;
         slot.with_verified(&copy, || {
             assert!(copy.ancestry.borrow().entries.is_empty());
             for full in [false, true] {
@@ -78,8 +86,7 @@ fn listener_cache_revalidates_bytes_even_with_matching_epoch() -> Result<()> {
         assert!(fresh.ancestry.borrow().entries.contains_key(&edge));
         Ok(())
     })?;
-    repo.db
-        .execute("UPDATE objects SET data=x'00' WHERE id=?", [&edge])?;
+    repo.db.replace_object(&edge, COMMIT, &[0])?;
     slot.with_verified(&fresh, || {
         assert!(fresh.ancestry.borrow().entries.is_empty());
         assert!(fresh.physical_contains(&head, &root, false).is_err());
@@ -177,17 +184,18 @@ fn warm_rows_still_consult_related_and_unrelated_rewrites() -> Result<()> {
 
 #[test]
 fn warm_fast_forward_checks_deep_missing_or_corrupt_parents_after_epoch_change() -> Result<()> {
-    for sql in [
-        "DELETE FROM objects WHERE id=?",
-        "UPDATE objects SET data=x'01' WHERE id=?",
-    ] {
+    for missing in [true, false] {
         let tmp = tempfile::tempdir()?;
         let repo = Repo::init(tmp.path().join("epoch"))?;
         let root = repo.tip("main")?.head;
         let a = add(&repo, "a", &[&root], Some(vec![]))?;
         let b = add(&repo, "b", &[&a], Some(vec![]))?;
         repo.combine("main", &a, &b, false)?;
-        repo.db.execute(sql, [&root])?;
+        if missing {
+            assert!(repo.db.remove_object(&root)?);
+        } else {
+            repo.db.replace_object(&root, COMMIT, &[1])?;
+        }
         let failure = |full| {
             let Err(error) = repo.combine("main", &a, &b, full) else {
                 panic!("accepted a missing or corrupt deep parent");
@@ -199,7 +207,7 @@ fn warm_fast_forward_checks_deep_missing_or_corrupt_parents_after_epoch_change()
         assert_eq!(format!("{fast:#}"), format!("{control:#}"));
         assert_eq!(
             fast.downcast_ref::<crate::gap::Missing>().is_some(),
-            sql.starts_with("DELETE")
+            missing
         );
     }
     Ok(())

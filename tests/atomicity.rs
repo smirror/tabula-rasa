@@ -211,6 +211,7 @@ fn verify_and_publish_last_deletion_cli() -> Result<()> {
     let proof = r.verify(&feature, &[], &absent)?;
     assert_eq!(r.adopt(&proof, "feature-empty")?.head, empty.head);
     let candidate = r.propose("main", &empty.head)?;
+    drop(r);
     let explicit = Command::new(env!("CARGO_BIN_EXE_tabula-rasa"))
         .arg("--db")
         .arg(&db)
@@ -231,7 +232,7 @@ fn verify_and_publish_last_deletion_cli() -> Result<()> {
         String::from_utf8_lossy(&explicit.stderr)
     );
     let evidence: String = serde_json::from_slice(&explicit.stdout)?;
-    assert_eq!(r.verification(&evidence)?.absent, ["x"]);
+    assert_eq!(Repo::open(&db)?.verification(&evidence)?.absent, ["x"]);
     let output = Command::new(env!("CARGO_BIN_EXE_tabula-rasa"))
         .arg("--db")
         .arg(&db)
@@ -243,6 +244,7 @@ fn verify_and_publish_last_deletion_cli() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let proof: String = serde_json::from_slice(&output.stdout)?;
+    let r = Repo::open(&db)?;
     assert_eq!(r.adopt(&proof, "main-empty")?.head, empty.head);
     assert!(r.index(&r.tip("main")?.head)?.is_empty());
     assert_eq!(r.read(&first.head, "x")?.data, b"x");

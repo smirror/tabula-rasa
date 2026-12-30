@@ -1,8 +1,7 @@
 //! Local policy for main. Current membership and permanent leaf ownership
 //! are distinct: removing a leaf revokes access, not its reservation.
 use crate::{Repo, Rule, check_path};
-use anyhow::{Result, ensure};
-use rusqlite::params;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,7 +25,7 @@ pub fn short(s: &str) -> Result<()> {
 }
 
 impl Policy {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let mut leaves = BTreeSet::new();
         for (name, member) in &self.members {
             short(name)?;
@@ -65,45 +64,26 @@ impl Repo {
         let tx = self.write()?;
         // Legacy hubs must still be able to rotate and revoke credentials.
         // An empty schema is not evidence of an existing managed repository.
-        if !self.tracks_delivery()? {
-            let existing = tx.table_exists(None, "hub_policy")?
-                && tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM hub_policy WHERE target='main' AND revision>0)",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )?;
-            ensure!(existing, "cannot promote a store without a delivery ledger");
-        }
-        self.hub_schema()?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS hub_policy(
-                target TEXT PRIMARY KEY CHECK(target='main'), revision INTEGER NOT NULL, data TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS hub_leaves(
-                leaf TEXT PRIMARY KEY, principal TEXT NOT NULL);",
-        )?;
+        let current = tx
+            .get::<(i64, String)>("hub_policy", &["main"])?
+            .map_or(0, |row| row.0);
+        ensure!(
+            self.tracks_delivery()? || current > 0,
+            "cannot promote a store without a delivery ledger"
+        );
         for (principal, member) in &policy.members {
             for leaf in &member.leaves {
-                let inserted = tx.execute(
-                    "INSERT INTO hub_leaves VALUES(?,?) ON CONFLICT(leaf) DO NOTHING",
-                    params![leaf, principal],
-                )?;
-                if inserted == 0 {
-                    let owner: String = tx.query_row(
-                        "SELECT principal FROM hub_leaves WHERE leaf=?",
-                        [leaf],
-                        |r| r.get(0),
-                    )?;
+                if let Some(owner) = tx.get::<String>("hub_leaves", &[leaf])? {
                     ensure!(owner == *principal, "peer fingerprint already reserved");
+                } else {
+                    tx.insert("hub_leaves", &[leaf], principal)?;
                 }
             }
         }
-        let revision: i64 = tx.query_row(
-            "INSERT INTO hub_policy VALUES('main',1,?)
-             ON CONFLICT(target) DO UPDATE SET revision=revision+1, data=excluded.data
-             WHERE revision < 9223372036854775807 RETURNING revision",
-            [data],
-            |r| r.get(0),
-        )?;
+        let revision = current
+            .checked_add(1)
+            .context("hub policy revision exhausted")?;
+        tx.put("hub_policy", &["main"], &(revision, data))?;
         tx.commit()?;
         Ok(revision)
     }
@@ -112,11 +92,7 @@ impl Repo {
 /// Called after acquiring the write lock. The mapping and all grants are
 /// immutable for this revision, even if the policy later reverts byte for byte.
 pub(crate) fn check_revision(repo: &Repo, revision: i64) -> Result<()> {
-    let current: i64 = repo.db.query_row(
-        "SELECT revision FROM hub_policy WHERE target='main'",
-        [],
-        |r| r.get(0),
-    )?;
+    let (current, _): (i64, String) = repo.db.required("hub_policy", &["main"])?;
     ensure!(current == revision, "hub policy changed");
     Ok(())
 }
@@ -125,7 +101,7 @@ pub struct Session {
     pub principal: String,
     pub revision: i64,
     pub policy: Policy,
-    connection: Vec<u8>,
+    connection: [u8; 16],
 }
 
 impl Session {
@@ -134,13 +110,12 @@ impl Session {
             repo.hub_guard.get().is_none(),
             "hub connection already bound"
         );
-        let (principal, revision, data): (String, i64, String) = repo.db.query_row(
-            "SELECT principal,revision,data FROM hub_policy JOIN hub_leaves ON leaf=?
-             WHERE target='main'",
-            [leaf],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let tx = repo.db.unchecked_transaction()?;
+        let principal: String = tx.required("hub_leaves", &[leaf])?;
+        let (revision, data): (i64, String) = tx.required("hub_policy", &["main"])?;
+        tx.commit()?;
         let policy: Policy = serde_json::from_str(&data)?;
+        policy.validate()?;
         ensure!(
             policy
                 .members
@@ -150,11 +125,9 @@ impl Session {
         );
         // Two different connections can have the same revision. Bind the
         // session to this connection only, without persisting a session ID.
-        repo.db
-            .execute_batch("CREATE TEMP TABLE hub_session AS SELECT randomblob(16) AS token")?;
-        let connection = repo
-            .db
-            .query_row("SELECT token FROM temp.hub_session", [], |r| r.get(0))?;
+        let mut connection = [0; 16];
+        getrandom::fill(&mut connection).map_err(|e| anyhow::anyhow!("session token: {e}"))?;
+        repo.db.session.set(Some((connection, revision)));
         repo.hub_guard.set(Some(revision));
         Ok(Self {
             principal,
@@ -169,12 +142,10 @@ impl Session {
             repo.hub_guard.get() == Some(self.revision),
             "wrong hub connection"
         );
-        let bound: bool = repo.db.query_row(
-            "SELECT token=? FROM temp.hub_session",
-            [&self.connection],
-            |r| r.get(0),
-        )?;
-        ensure!(bound, "wrong hub connection");
+        ensure!(
+            repo.db.session.get() == Some((self.connection, self.revision)),
+            "wrong hub connection"
+        );
         check_revision(repo, self.revision)
     }
 

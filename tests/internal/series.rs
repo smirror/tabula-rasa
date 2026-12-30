@@ -1,5 +1,4 @@
 use anyhow::Result;
-use rusqlite::Connection;
 use tabula_rasa::{Change, Edit, File, Repo, Tip};
 use tempfile::TempDir;
 
@@ -31,14 +30,13 @@ fn setup() -> Result<(TempDir, Repo, Repo, Tip)> {
 fn diverged_backup_cannot_poison_prior_rewrite_origins() -> Result<()> {
     let (tmp, hub, _, base) = setup()?;
     let mut bundles = vec![];
+    let archive = tmp.path().join("archive");
+    hub.archive_local(&base.head, &archive)?;
+    let restored = Repo::open(&archive)?;
     for name in ["first-copy", "second-copy"] {
         let path = tmp.path().join(name);
-        hub.archive_local(&base.head, &path)?;
         // Simulate two independent restores of the same machine identity.
-        Connection::open(&path)?.execute(
-            "UPDATE identity SET actor='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
-            [],
-        )?;
+        restored.checkpoint(&path)?;
         let source = Repo::open(path)?;
         let task = source.branch("job", &base.head)?;
         let head = source.rewrite(
@@ -211,29 +209,30 @@ fn missing_change_or_damaged_base_requires_repair_before_retry() -> Result<()> {
         let backup = Repo::init(tmp.path().join("backup"))?;
         backup.fetch_paths(repo, version, &[path.into()])?;
         let data = repo.read(version, path)?.data;
-        let db = Connection::open(tmp.path().join(store))?;
-        let damage = if corrupt {
-            "UPDATE objects SET data=x'ff' WHERE kind='blob' AND data=?"
-        } else {
-            "DELETE FROM objects WHERE kind='blob' AND data=?"
+        let id = crate::store::digest("blob", &data);
+        let damage = || -> Result<()> {
+            assert_eq!(repo.db.object(&id)?.unwrap().1, data);
+            if corrupt {
+                repo.db.replace_object(&id, "blob", &[0xff])?;
+            } else {
+                assert!(repo.db.remove_object(&id)?);
+            }
+            Ok(())
         };
         let pull = || hub.sync_since(&a, &base.head, &head.head, "pull", None);
-        assert_eq!(db.execute(damage, [&data])?, 1);
+        damage()?;
         assert!(pull().is_err());
         assert!(hub.submit("main", &head.head, "pull", &[]).is_err());
         assert!(hub.status("main", "pull")?.is_none());
         if corrupt {
-            assert_eq!(
-                db.execute("DELETE FROM objects WHERE kind='blob' AND data=x'ff'", [])?,
-                1
-            );
+            assert!(repo.db.remove_object(&id)?);
         }
         repo.fetch_body(&backup, version, path)?;
         let retry = pull()?;
         assert!(retry.complete && !retry.replay);
         hub.audit_full(&head.head)?;
         if store == "hub" {
-            assert_eq!(db.execute(damage, [&data])?, 1);
+            damage()?;
             assert!(pull().is_err());
         }
     }
@@ -242,9 +241,12 @@ fn missing_change_or_damaged_base_requires_repair_before_retry() -> Result<()> {
 
 #[test]
 fn explicit_rename_and_delete_need_no_old_bodies() -> Result<()> {
-    let (tmp, hub, a, base) = setup()?;
-    let db = Connection::open(tmp.path().join("a"))?;
-    assert_eq!(db.execute("DELETE FROM objects WHERE kind='blob'", [])?, 2);
+    let (_tmp, hub, a, base) = setup()?;
+    let blobs = a.db.object_ids(Some("blob"))?;
+    assert_eq!(blobs.len(), 2);
+    for id in blobs {
+        assert!(a.db.remove_object(&id)?);
+    }
     let plan = a.confirm(
         "job",
         vec![

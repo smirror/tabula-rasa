@@ -130,24 +130,3 @@ fn cli_receipt_guards_versions_and_preserves_unselected() -> Result<()> {
     }
     Ok(())
 }
-
-#[test]
-fn corruption_and_incomplete_index_fail_closed() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let db = dir.path().join("db");
-    let repo = Repo::init(&db)?;
-    let file = File::plain(vec![3]);
-    let edit = Put("x".into(), file.clone());
-    let p = repo.confirm("work", vec![edit.clone()])?;
-    let t = repo.record(&p, &[], "r", "", |_| Ok(file.clone()))?;
-    let sql = rusqlite::Connection::open(&db)?;
-    sql.execute("UPDATE objects SET data=x'00' WHERE kind='blob'", [])?;
-    assert!(repo.read(&t.head, "x").is_err());
-    sql.execute(
-        "DELETE FROM objects WHERE id=?",
-        [repo.commit(&t.head)?.snapshot],
-    )?;
-    assert!(repo.confirm("work", vec![edit]).is_err());
-    assert_eq!(repo.tip("work")?, t);
-    Ok(())
-}

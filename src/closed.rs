@@ -244,7 +244,7 @@ impl Repo {
             ],
         };
 
-        let save = |tx: rusqlite::Transaction<'_>, reused| -> Result<Checked> {
+        let save = |tx: crate::kv::Transaction<'_>, reused| -> Result<Checked> {
             self.check_epoch(epoch)?;
             self.check_attempt(id, attempt)?;
             self.require_intact_attempt(id, attempt)?;

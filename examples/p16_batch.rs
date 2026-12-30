@@ -5,7 +5,7 @@ mod fixture;
 #[path = "common/meters.rs"]
 mod meters;
 use anyhow::{Result, ensure};
-use meters::{cpu_ns, vfs};
+use meters::cpu_ns;
 use serde::Serialize;
 use std::time::Instant;
 use tabula_rasa::{Batch, Repo, Rule};
@@ -15,7 +15,6 @@ struct Phase {
     phase: String,
     wall_ns: u64,
     cpu_ns: Option<u64>,
-    io: vfs::Io,
 }
 
 #[derive(Default)]
@@ -66,14 +65,12 @@ impl fixture::Strategy for Run {
     fn sample(&mut self, phase: &str) {
         let now = Instant::now();
         let cpu = cpu_ns();
-        let io = vfs::take();
         if phase != "start" {
             let (start, before) = self.clock.unwrap();
             self.stages.push(Phase {
                 phase: phase.to_owned(),
                 wall_ns: (now - start).as_nanos() as u64,
                 cpu_ns: cpu.zip(before).map(|(end, begin)| end - begin),
-                io,
             });
         }
         self.clock = Some((now, cpu));
@@ -81,7 +78,6 @@ impl fixture::Strategy for Run {
 }
 
 fn main() -> Result<()> {
-    vfs::install()?;
     let choice = std::env::args().nth(1).unwrap_or_else(|| "full".into());
     ensure!(matches!(
         choice.as_str(),
