@@ -11,27 +11,14 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from build_v2_reader import build
+
 ROOT = Path(__file__).resolve().parents[1]
-LEGACY = "b9f5377f75d069def9a88e75e51b041863e38c93"
 
 
 def expect(actual, expected, label):
     if actual != expected:
         raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
-
-
-def build(root):
-    archive = root / "legacy.tar"
-    checkout = root / "legacy"
-    checkout.mkdir()
-    subprocess.run(["git", "archive", "-o", archive, LEGACY], cwd=ROOT, check=True)
-    subprocess.run(["tar", "-xf", archive], cwd=checkout, check=True)
-    subprocess.run(
-        ["cargo", "build", "--locked", "--offline", "-j1", "--bin", "tabula-rasa"],
-        cwd=checkout,
-        check=True,
-    )
-    return root / "target/debug/tabula-rasa"
 
 
 def run(*args, failure=None, data=None):
@@ -59,11 +46,11 @@ def hashes(directory):
     }
 
 
-def migrate(root, importer):
+def migrate(root, importer, exporter):
     source, dest = root / "source", root / "new"
     dest.mkdir()
     before = hashes(source)
-    reader = [sys.executable, ROOT / "tools/migrate_v2.py"]
+    reader = [sys.executable, "-I", ROOT / "tools/migrate_v2.py", "--reader", exporter]
     for name in ("hub", "terminal"):
         db = dest / name
         args = [*reader, source / name, db, "--importer"]
@@ -85,7 +72,7 @@ def migrate(root, importer):
     return before
 
 
-def verify(root, old, new, importer):
+def verify(root, old, new, importer, exporter):
     source = root / "source"
     source.mkdir()
     hub = source / "hub"
@@ -163,7 +150,7 @@ def verify(root, old, new, importer):
     expect(paused["transferred"], 2, "partial sync")
     expect(paused["complete"], False, "partial sync")
 
-    before = migrate(root, importer)
+    before = migrate(root, importer, exporter)
     # Prove a pre-cutover rollback on a byte-identical copy, never reopen the source.
     oracle = shutil.copytree(source, root / "oracle")
     expect(hashes(oracle), before, "rollback copy")
@@ -273,7 +260,8 @@ def main():
             CARGO_BUILD_BUILD_DIR=str(root / "build"),
             CARGO_PROFILE_DEV_DEBUG="0",
         )
-        verify(root, build(root), new, importer)
+        exporter = build(root, with_cli=True)
+        verify(root, root / "target/debug/tabula-rasa", new, importer, exporter)
     expect(root.exists(), False, "scratch cleanup")
 
 

@@ -1,4 +1,4 @@
-"""Offline reader for b9f5377. Only the disposable snapshot is opened by SQLite."""
+"""Convert the b9f5377 export, cross-checked against an independent private snapshot."""
 
 import argparse
 import hashlib
@@ -170,7 +170,8 @@ def records(db, name):
     if name == "lab_mode":
         keys = []
     extra = ",rowid" if name == "submissions" else ""
-    for row in db.execute(f"SELECT *{extra} FROM {name}"):
+    order = ",".join(str(i + 1) for i in keys) or "1"
+    for row in db.execute(f"SELECT *{extra} FROM {name} ORDER BY {order}"):
         values, body = [], b""
         for index, column, kind, required, _, primary in cols:
             value = row[index]
@@ -224,7 +225,44 @@ def stamp(paths):
     return result
 
 
-def migrate(source, dest, importer):
+def checked_stream(db, header, stream, output):
+    # Only bytes emitted by the old Repo are forwarded. Check every field and
+    # raw blob against the validated pre-open snapshot, even if the old Repo
+    # invokes a schema upgrade on its own disposable copy.
+    checksum = hashlib.sha256()
+    line = stream.readline(65536)
+    require(line.endswith(b"\n"), "missing legacy export header")
+    require(
+        json.dumps(json.loads(line), sort_keys=True)
+        == json.dumps(header, sort_keys=True),
+        "legacy header mismatch",
+    )
+    checksum.update(line)
+    output.write(line)
+    for name, count in header["tables"]:
+        if not count:
+            continue
+        written = 0
+        for record, body in records(db, name):
+            row = (
+                json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
+                + b"\n"
+            )
+            for expected in (row, body):
+                part = stream.read(len(expected))
+                require(
+                    part == expected,
+                    f"legacy export mismatch: {name} row {written + 1}",
+                )
+                checksum.update(part)
+                output.write(part)
+            written += 1
+        require(written == count, f"row count changed: {name}")
+    require(not stream.read(1), "trailing legacy data")
+    return checksum.hexdigest().encode() + b"\n"
+
+
+def migrate(source, dest, importer, reader):
     wal, shm, journal = (
         Path(str(source) + suffix) for suffix in ("-wal", "-shm", "-journal")
     )
@@ -253,30 +291,17 @@ def migrate(source, dest, importer):
         require(before == stamp(paths), "source changed during snapshot")
         with closing(sqlite3.connect(copy)) as db:
             header = validate(db, wal_bytes)
-            with subprocess.Popen([importer, dest], stdin=subprocess.PIPE) as child:
-                checksum = hashlib.sha256()
-
-                def send(record, body=b""):
-                    line = (
-                        json.dumps(
-                            record, ensure_ascii=False, separators=(",", ":")
-                        ).encode()
-                        + b"\n"
-                    )
-                    for part in (line, body):
-                        checksum.update(part)
-                        child.stdin.write(part)
-
-                send(header)
-                for name, count in header["tables"]:
-                    if count:
-                        written = 0
-                        for record, body in records(db, name):
-                            send(record, body)
-                            written += 1
-                        require(written == count, f"row count changed: {name}")
+            legacy = Path(tmp) / "legacy"
+            with closing(sqlite3.connect(legacy)) as snapshot:
+                db.backup(snapshot)
+            with (
+                subprocess.Popen([reader, legacy], stdout=subprocess.PIPE) as old,
+                subprocess.Popen([importer, dest], stdin=subprocess.PIPE) as child,
+            ):
+                checksum = checked_stream(db, header, old.stdout, child.stdin)
+                require(old.wait() == 0, "legacy export failed")
                 require(before == stamp(paths), "source changed during migration")
-                child.stdin.write(checksum.hexdigest().encode() + b"\n")
+                child.stdin.write(checksum)
                 child.stdin.close()
                 require(child.wait() == 0, "import failed")
 
@@ -285,9 +310,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("dest", type=Path)
+    parser.add_argument(
+        "--reader", required=True, help="isolated b9f5377 tabula-v2-export binary"
+    )
     parser.add_argument("--importer", default="tabula-import")
     args = parser.parse_args()
     try:
-        migrate(args.source, args.dest, args.importer)
+        migrate(args.source, args.dest, args.importer, args.reader)
     except (ValueError, OSError, sqlite3.Error) as error:
         parser.exit(1, f"migration failed: {error}\n")

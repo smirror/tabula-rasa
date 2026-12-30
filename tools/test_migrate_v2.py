@@ -1,6 +1,7 @@
-"""Reader tests. Set TABULA_IMPORT to run offline WAL/publication checks too."""
+"""Set TABULA_IMPORT and TABULA_V2_READER to exercise both migration binaries."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -57,6 +58,36 @@ def fixture(db):
 
 
 class Reader(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("TABULA_V2_READER"), "set TABULA_V2_READER")
+    def test_legacy_rows_are_authoritative_and_independently_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "private"
+            with closing(sqlite3.connect(path)) as db:
+                fixture(db)
+                db.commit()
+            data = subprocess.check_output(
+                [os.environ["TABULA_V2_READER"], path], timeout=60
+            )
+            with closing(sqlite3.connect(":memory:")) as db:
+                fixture(db)
+                db.commit()
+                header = v2.validate(db, 0)
+                out = io.BytesIO()
+                digest = v2.checked_stream(db, header, io.BytesIO(data), out)
+                self.assertEqual(out.getvalue(), data)
+                self.assertEqual(
+                    digest, hashlib.sha256(data).hexdigest().encode() + b"\n"
+                )
+                for broken in [
+                    data[:-1],
+                    data + b"extra",
+                    data.replace(b'"work"', b'"lost"', 1),
+                ]:
+                    with self.assertRaisesRegex(
+                        ValueError, "legacy export mismatch|trailing legacy data"
+                    ):
+                        v2.checked_stream(db, header, io.BytesIO(broken), io.BytesIO())
+
     def test_columns(self):
         with closing(sqlite3.connect(":memory:")) as db:
             fixture(db)
@@ -90,10 +121,12 @@ class Reader(unittest.TestCase):
                     v2.validate(db, 0)
 
     @unittest.skipUnless(
-        os.getenv("TABULA_IMPORT"), "set TABULA_IMPORT to the built importer"
+        os.getenv("TABULA_IMPORT") and os.getenv("TABULA_V2_READER"),
+        "set TABULA_IMPORT and TABULA_V2_READER",
     )
     def test_offline_wal(self):
         importer = os.environ["TABULA_IMPORT"]
+        reader = os.environ["TABULA_V2_READER"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src, wal, dest = root / "source", root / "source-wal", root / "store"
@@ -103,15 +136,19 @@ class Reader(unittest.TestCase):
                 shutil.copyfile(root / "writer", src)
                 shutil.copyfile(root / "writer-wal", wal)
             before = (src.read_bytes(), wal.read_bytes())
-            v2.migrate(src, dest, importer)
+            with self.assertRaisesRegex(ValueError, "missing legacy export header"):
+                v2.migrate(src, dest, importer, "/usr/bin/true")
+            self.assertFalse(dest.exists())
+            self.assertEqual((src.read_bytes(), wal.read_bytes()), before)
+            v2.migrate(src, dest, importer, reader)
             self.assertTrue(dest.is_dir())
             with self.assertRaises(ValueError):
-                v2.migrate(src, dest, importer)
+                v2.migrate(src, dest, importer, reader)
             self.assertEqual((src.read_bytes(), wal.read_bytes()), before)
             self.assertFalse((root / "source-shm").exists())
             wal.write_bytes(before[1][:-1])
             with self.assertRaises((ValueError, sqlite3.Error)):
-                v2.migrate(src, root / "invalid", importer)
+                v2.migrate(src, root / "invalid", importer, reader)
             self.assertFalse((root / "invalid").exists())
 
 

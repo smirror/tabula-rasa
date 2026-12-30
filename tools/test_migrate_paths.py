@@ -28,7 +28,7 @@ class MigrationPaths(unittest.TestCase):
                         self.subTest(parent=parent, name=name),
                         self.assertRaisesRegex(ValueError, "independent directory"),
                     ):
-                        v2.migrate(self.source, parent / name, "unused")
+                        v2.migrate(self.source, parent / name, "unused", "unused")
         self.assertEqual(self.source.read_bytes(), b"original")
         self.assertEqual(set(self.root.iterdir()), {alias, self.source})
 
@@ -38,7 +38,7 @@ class MigrationPaths(unittest.TestCase):
                 sidecar = self.root / ("cafe\u0301" + suffix)
                 sidecar.write_bytes(b"sidecar")
                 with self.assertRaisesRegex(ValueError, "ambiguous source"):
-                    v2.migrate(self.source, self.root / "store", "unused")
+                    v2.migrate(self.source, self.root / "store", "unused", "unused")
                 self.assertEqual(sidecar.read_bytes(), b"sidecar")
                 sidecar.unlink()
 
@@ -46,7 +46,7 @@ class MigrationPaths(unittest.TestCase):
         wal = self.root / "Café-wal"
         wal.write_bytes(b"wal")
         with self.assertRaisesRegex(ValueError, "ambiguous source"):
-            v2.migrate(self.root / "CAFÉ", self.root / "store", "unused")
+            v2.migrate(self.root / "CAFÉ", self.root / "store", "unused", "unused")
         self.assertEqual(wal.read_bytes(), b"wal")
 
     def test_unverified_whole_frame_preserves_originals(self):
@@ -62,7 +62,7 @@ class MigrationPaths(unittest.TestCase):
         before = (self.source.read_bytes(), wal.read_bytes())
         dest = self.root / "store"
         with self.assertRaisesRegex(ValueError, "unverified WAL tail.*offline copy"):
-            v2.migrate(self.source, dest, "unused")
+            v2.migrate(self.source, dest, "unused", "unused")
         self.assertEqual((self.source.read_bytes(), wal.read_bytes()), before)
         self.assertEqual(set(self.root.iterdir()), {writer, self.source, wal})
 
