@@ -9,7 +9,7 @@ cases = [json.loads(s) for s in Path(sys.argv[1]).read_text().splitlines()]
 expected = {(4000, 1), (4000, 32), (4000, 128), (40000, 1), (400000, 1)}
 assert len(cases) == len(expected) and {(c["n"], c["h"]) for c in cases} == expected
 print(
-    "# P6 工程別集計\n\n[条件と単位](p6.md#工程別の追加照合)。時間はµs、本文と新規オブジェクト、展開はbyte、DBは変更行数。"
+    "# P6 工程別集計\n\n[条件と単位](https://github.com/smirror/tabula-rasa/issues/28#issuecomment-8211245239)。時間はµs、本文と新規オブジェクト、展開はbyte、DBは変更行数。"
 )
 for phase, label in [
     ("proposal", "候補計算"),

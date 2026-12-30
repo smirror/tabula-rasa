@@ -1,55 +1,20 @@
-# P9 追加比較：ローカルの記録を永続化する層
+# Storage comparison tools
 
-**選定結果：[常駐型の同期WAL RocksDB](DECISION.md)**（本体移行は対象外）。[外付けSSDの実測と再集計](SSD-FINALISTS.md)・[予選と対象変更](SCREEN.md)。
+This standalone Cargo workspace compares storage strategies on synthetic data. It is **not** the Tabula Rasa CLI, a migration utility, or a way to open a user repository. For the behavior of the application, see the [user guide](../../docs/usage.md) and [performance guide](../../docs/performance.md) (Japanese).
 
-**次世代ストレージ選定**：[事前計画](SELECTION-PLAN.md)・[同期条件と保存方式の診断](SELECTION.md)・[通信](TRANSPORT.md)・[ハイブリッド](HYBRID.md)・[障害復旧](RECOVERY.md)。以下のP9実験とは条件を区別する。
+## Run a small check
 
-[Buffa 0.10.0 の追加検証・実測結果](BUFFA.md) は別の実験。`--matrix` は従来の6方式のまま。`--smoke` は下記6方式と追加3方式を確認する。
-
-## 事前計画（実測前に固定）
-
-仮説は「共有ストアの書き手の待ちが支配的なら、作業を分けると W>1 の p95 と処理量が改善する」。エンジン間の順位だけでは判定しない。B と B-serial、C と C-shared の差を W=1 での差とも比較する。差がない、保存量が増す、同期が支配する可能性も残す。D は単一ログで汎用の更新索引を省く対案。core 置換の判断、P8 CLI 全体の測定、既存 SLO の再判定ではない。
-
-|方式|配置と排他|成功応答の条件（毎記録）|
-|---|---|---|
-|A sqlite|現行と同じ単一 SQLite、作業別接続、BEGIN IMMEDIATE、待ち上限15秒|WAL、synchronous=FULL、COMMIT|
-|B fjall|単一 Fjall、作業別スレッドから並行に書く|楽観トランザクション、SyncAll|
-|B-serial fjall-serial|同じ Fjall、永続化区間だけ全作業共通の mutex|同上|
-|C redb|作業ごとに独立した redb|書込みトランザクション、Immediate|
-|C-shared redb-shared|同じ redb を全作業が共有|同上|
-|D log|単一の専用追記ファイル、共通 mutex、先端・受理票はメモリ索引|長さ・検査値付き1フレームを書いて sync_all 後に公開|
-
-- 全方式で同一の論理データ。空から開始し、1作業1書き手。作業 W=1,4,16 × 変更 K=1,2,10 ファイル × 上記6方式。各セルで新規ストア、各作業20記録、初回を含む。方式の順番による偏りを見るため、本測定は3周しセルごとに方式の開始位置をずらす。周別に全結果を残し、最良値を選ばない。
-- 合成した固有の 4096 byte/ファイルを測定前に通常ファイルとして準備。各作業で `a` から連続した K パスを毎回すべて置換。測定内で実ファイルを読み、P8 の File、Commit、Tip と型別 SHA-256、1文字パスの葉と根の索引を使用。初回は親なし、以降は直前の先端を親とする。先端（ID と世代）の比較、blob・索引・commit・新先端・要求に結びつく受理票の保存を1単位とする。作業内の再送は同じ結果、別内容での ID 再利用と古い先端は拒否。
-- 共通のキー・値に限定し、A も比較用の単表とする。現行の接続・耐久方式を基準にし、テーブル構成、確認手順、既存木の検索、証明、重複データの照合・共有は比較しない。データ生成・接続は開始前に完了し、全作業をバリアで同時開始。各作業は応答後に次を開始する。計測中に意図的な複数記録のまとめ書き、同期の間引き、失敗の除外はしない。
-- 1操作の読込み開始から耐久応答まで（待ちを含む）の全 W×20 件の nearest-rank p50/p95、同時開始から最終応答までの総時間、成功記録数/秒。全接続を閉じた後、再オープン前のストア全ファイルの長さ合計と割当量（512 byte ブロック換算、入力除外）。別プロセスから再オープンし、固定入力から再構成した全オブジェクト・全受理票・全先端と過不足なくバイト照合してから集計のみ出力。失敗時は非ゼロで停止する。
-
-## 解釈の限界
-
-同期の要求頻度は揃えるが、SQLite FULL、Fjall SyncAll、redb Immediate、ファイル sync_all は OS・媒体のキャッシュやディレクトリの永続化まで同じ保証ではない。同時要求の内部統合やバックグラウンド処理はあり得る。再オープンは正常終了後の検算で、電源断試験ではない。ページキャッシュは消さない。SST への書出し・圧縮・コンパクション、チェックポイント、GC、空き領域の再利用、長期の書込み増幅は短い実験では揃わない。割当量は共有ブロックを識別せず、ピーク量でもない。
-
-書込みは同一プロセス限定。Fjall 3.1.13 の楽観トランザクションも内部で commit を直列化する。B の並行は呼出し側の並行であり、同期自体の並列実行を意味しない。プロセス間ロックの可否や競合、複数作業の一括更新、統合・配布・復元コストは未評価。D はプロセス間ロック、常設のオブジェクト検索索引、GC がなく、再開時に全件走査する。末尾の未完フレームは切り戻し、完成したフレームの検査値不一致はエラーとする。実データには使わない。
-
-## 再現手順
-
-Unix、Rust 2024。ルートのパッケージは公開型を使うためのローカル依存のみ。実験側の workspace とロックファイルは独立している。リポジトリ直下から次を実行する。
+Run from this directory with a Rust toolchain and a native compiler. Use a disposable workspace with free space for temporary stores. The workspace has its own lockfile and target directory.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/p9/storage-cargo"
-cd experiments/storage
-cargo fetch --locked  # 依存を未取得の場合のみ
-cargo fmt --check
-cargo clippy --offline --locked --all-targets -- -D warnings
-cargo test --offline --locked
-cargo run --offline --locked -- --smoke
+cargo test --locked
+cargo run --locked -- --smoke
 ```
 
-`--smoke` は全9方式で W=2、K=2、各2記録と別プロセスでの検算のみ。成功時は集計を出さない。テストでは同一プロセス内でも再オープンし、古い先端・ID 再利用の拒否と、後続の記録があっても再送で状態が変わらないことを確かめる。D と追加3方式は2件目のヘッダ・本体の途中7箇所で切断し、先行分の保持、切り戻し後の再送、完成フレーム破損時の拒否を検査する。
+See the [command dispatcher](src/main.rs) for available workloads and [Cargo.toml](Cargo.toml) for optional native dependencies. The full matrix is a load test, not a prerequisite for using the product. Different sync settings, concurrent writers sharing a database, and writers with independent stores are different workloads.
 
-**本測定は別操作。** 上記と同じディレクトリ・環境変数で、実施時のみ次を実行する。
+## Where results belong
 
-```sh
-cargo run --release --offline --locked -- --matrix
-```
+Use a GitHub issue for each investigation. Include the revision, environment, data shape, durability settings, run order, stopping criteria and failed runs. Keep raw stores and credentials out of Git and Issues.
 
-出力は1セル1行の JSON、全162行。`round, mode, w, k, records` 別に `p50_us, p95_us, total_us, records_per_s, bytes, allocated_bytes, verified` を記録する。D は `encode_mean_us, sync_mean_us` も出力する。方式は表の順から各周の開始時に周番号−1、以後 W・K の組ごとに1ずつ左に回す。比較時はリビジョン、ツールチェーン、OS、CPU、ストレージとファイルシステムも控える。入力と DB は `target/p9/storage-tmp-*` のセル専用 `TempDir` に置き、正常終了・エラー返却時に削除する。強制終了時は今回分だけ残留を確認する。実データ・生ログは公開しない。
+[Archived methods and reports](https://github.com/smirror/tabula-rasa/issues/28) · [Selection criteria](https://github.com/smirror/tabula-rasa/issues/28#issuecomment-8211249433) · [Decision and recovery tests](https://github.com/smirror/tabula-rasa/issues/28#issuecomment-8211249710)
