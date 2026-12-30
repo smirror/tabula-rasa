@@ -22,7 +22,7 @@ Rust stable、macOS / Linux 用。ビルドには C/C++ コンパイラ、libcla
 
 `--db` は**単一ファイルではなくディレクトリ**です。新規なら未使用のパスに `init` します。旧 SQLite v2 を使っている場合は[非破壊の一括変換と切り戻し](docs/migrate-v2.md)を参照してください。自動変換や旧形式への書き戻しはしません。bundle は引き続き TABULA02 / TABULA03 です。実験用のデータだけで試してください。
 
-[保存形式・同期境界](docs/rocksdb-format.md)のとおり、書込はWALの同期完了後に成功を返します。起動中のDBの移動やファイル単位のコピーは避け、複製には `Repo::checkpoint` を使ってください。過去の仕様・計測資料、`tools/p*` と `experiments/storage/` の旧DB向け実験は当時の版での記録です。現行ストアに直接適用しないでください。
+[保存形式・同期境界](docs/rocksdb-format.md)のとおり、書込はWALと同期済み番号の永続化後に成功を返します。[移行試験と検証範囲](docs/rocksdb-verification.md)も参照してください。起動中のDBの移動やファイル単位のコピーは避け、複製には `Repo::checkpoint` を使ってください。過去の仕様・計測資料、`tools/p*` と `experiments/storage/` の旧DB向け実験は当時の版での記録です。現行ストアに直接適用しないでください。
 
 ## P1：明示確認とローカル記録
 

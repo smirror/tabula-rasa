@@ -1,0 +1,45 @@
+# RocksDB移行の検証記録
+
+起点 `b9f5377f75d069def9a88e75e51b041863e38c93`（PR #26を含むmain）、検証した実装・試験 `4573101668faac977ae2c1fc3429d5019c599466`。対象はローカルの `tabula/rocksdb-migration`。実データの移行、配布、push、PR作成は行っていない。[保存形式の対応表](rocksdb-format.md)・[移行と切り戻し](migrate-v2.md)。
+
+## 再現条件
+
+macOS 27.3.1 arm64、rustc 1.101.0、Python 3.15.3、OpenSSL CLI、libclang。公開依存は既存のCargoキャッシュを使用。`--offline` は必要な依存が保存済みの場合。`$scratch` は空き20 GiB以上の専用一時領域、`TMPDIR` にも同じ場所を指定する。検証時は外付けの一時ディレクトリをPythonの `TemporaryDirectory` で管理し、終了時に残存なしを確認した。
+
+```sh
+export TMPDIR="$scratch" RUST_TEST_THREADS=2 CXXFLAGS=-g0
+# macOSで必要な場合：export LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib
+cargo build --offline --locked -j2 --bins
+cargo test --offline --locked -j2
+cargo test --offline --locked -j2 --all-features --all-targets
+cargo clippy --offline --locked -j2 --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+cargo tree --offline --locked --all-features -e all
+# 該当なし（終了コード1）を確認
+rg -i 'sqlite|rusqlite' Cargo.toml Cargo.lock src tests examples .github
+otool -L target/debug/tabula-rasa target/debug/tabula-import
+TABULA_IMPORT="$PWD/target/debug/tabula-import" python3 -B -m unittest discover -s tools -p 'test_migrate*.py'
+python3 -B tools/verify_v2.py --cli target/debug/tabula-rasa --importer target/debug/tabula-import --scratch "$scratch"
+ruff check --no-cache tools/{migrate_v2,verify_v2,test_migrate_v2,test_migrate_paths}.py
+git diff --check b9f5377..HEAD
+```
+
+## 観測結果
+
+- 通常版168件成功、全機能・全ターゲット174件成功。いずれも失敗0。重複を含むので合算しない。各1件は既存の `tests/large_transfer.rs` の40万パス試験で、大規模書込は対象外のため無効のまま。ビルド、fmt、Clippy（警告禁止）、Ruff、差分検査が成功。
+- `src/kv/tests.rs`：世代の競合は1件だけ確定。同期書込の直前・直後に失敗を返すテスト用の注入点で、成功が返らないこと、他ハンドルも継続できないこと、再開後の未反映または一括反映、再送後1回だけの更新を確認。OSの実I/O障害や機器の電源断を起こした試験ではない。`record::tests::a09_process_stop`、`gc_crash_boundaries`、`process_death_after_a_frame_is_resumable` は試験専用の子プロセスを停止して再開した。
+- `tests/policy_rotation.rs`：一時証明書とループバックの実CLIで、常駐共有先の稼働中に別プロセスから権限を変更。全機能版では採用の直前に権限を取り消し、先端と提出票が変わらないことも確認。
+- 移行用Python試験12件成功、スキップなし。WAL付き入力、検証できない末尾、予約名の別表記、未知形式、権限とモデル履歴の不整合、既存の出力先を検査。
+- `tools/verify_v2.py`：起点のGitアーカイブから旧版CLIを隔離ビルドし、共有用DBと途中まで同期した端末用DBを生成。末尾を切った変換ストリームを拒否し、未公開のまま再試行できた。全表の件数・全キーと値・オブジェクトID・各先端の参照先をインポータが再開照合。変換後と旧版コピーで履歴、改名のID、書換え、記録・採用の再送、保留票の新規採用、部分同期の再開と再送、監査結果が一致。変換後の同じ世代に別々のCLIから同時に記録を要求。成功は1件、他方は `stale tip`、世代の増分は1。成功側の再送結果と失敗側の再拒否も旧版コピーと一致。原本一式のSHA-256は開始時と終了時で同一。切り戻しは原本とバイト一致のコピーで旧版の先端と受理票を照合した。
+- 依存グラフと両実行ファイルのリンク先にSQLiteなし。`rg -i 'sqlite|rusqlite' Cargo.toml Cargo.lock src tests examples .github` は該当なし。旧DBファイルの通常起動を拒否し、変換手順を案内、内容不変。旧版リーダーとその検証4ファイルは通常ビルド外。以前の比較実験、`tools/p*` 等の実験用コードと結果資料は当時の版を前提に保存した。
+
+## レビューで行った修正
+
+- 常駐中に管理操作を妨げるロックをプロセス間で譲渡可能にした。単独の受信書込にも認可改訂の再検査を適用。確定済みの同一要求は証明オブジェクトが失われても受理票から再送でき、新規採用には証明が必要。
+- ディレクトリの差し替えと待機期限を検査。監視スレッドが一時的に保持する参照を再開時の利用者と取り違えないようにした。移行先と旧版の予約名の衝突を拒否し、ポリシーとモデル履歴の検証を追加。再利用された旧WAL末尾も検証できなければ移行せず、手順書で復旧条件を説明した。
+- `c83e8d3` の独立差分レビューの4件に `32a8751` で対応。WALを厳格に復旧し、破損バイトを含むログの拒否を確認。Linuxでの公開をmuslでも使える置換禁止システムコールに変更。旧版の因果パッチは `Lab` と同じ順で再生検査し、誤った依存・frontierを拒否。未採用の提出だけを参照する索引を作成し、移行、採用、失敗時の巻き戻し、再送後を確認した。
+- 再レビューの2件に `4573101` で対応。合成DBで直前の完全なバッチ境界までWALを短縮し、同期済みの書込番号に達しない場合は2回続けて再開を拒否した。同期後に応答が不明になった場合は番号を復旧して再送できた。保留索引のない試作版の識別子も拒否した。最終の独立ソースレビューではこの2件について新たな阻害要因なし。再レビュー担当はGit差分を直接取得できず、作業ツリーのソースを検査した。実行担当が `4573101` と対象ファイルの一致を確認した。
+
+## 検証の限界
+
+実行はmacOSの開発ビルド。`aarch64-unknown-linux-musl` は `publish_dir` を取り出し固定依存で `cargo check` したのみで、Linux全体のビルドや実行は未確認。リリースビルド、実機の電源断、実データ、大規模書込・性能測定は実施していない。実際の旧版CLIが生成した2つのDBは全行照合したが、任意の利用状況を網羅するものではない。変換の照合用キー・ハッシュと因果パッチ履歴の保持にはデータ量に応じてメモリが必要。
