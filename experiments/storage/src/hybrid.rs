@@ -1,4 +1,5 @@
-//! Synthetic, single-owner stores only. See HYBRID.md.
+//! Synthetic, single-owner stores only.
+//! See <https://github.com/smirror/tabula-rasa/issues/28#issuecomment-8211249128>.
 use crate::{
     group::Group,
     record::{Record, Rows},
