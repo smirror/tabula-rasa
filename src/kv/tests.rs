@@ -202,6 +202,79 @@ fn legacy_checkpoint_uses_wal_only_without_changing_source() -> Result<()> {
     Ok(())
 }
 
+fn active_wal(path: &Path) -> Result<std::path::PathBuf> {
+    fs::read_dir(path)?
+        .filter_map(|f| f.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "log"))
+        .max()
+        .context("no active log")
+}
+
+#[test]
+fn incomplete_wal_tail_recovers_the_last_complete_batch_and_replays_once() -> Result<()> {
+    // Stop both between WAL blocks and partway through a physical fragment.
+    const BLOCK: u64 = 32 * 1024;
+    for (format, cut) in [
+        (Format::Wal, 4 * BLOCK),
+        (Format::Wal, 4 * BLOCK + 123),
+        (Format::LegacyFloor, 4 * BLOCK),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("db");
+        let repo = match format {
+            Format::Wal => Repo::init(&path)?,
+            Format::LegacyFloor => {
+                init_legacy(&path)?;
+                Repo::open(&path)?
+            }
+        };
+        let record = |r: &Repo, base: &crate::Tip, request: &str, file: &File<Vec<u8>>| {
+            r.record_fast(
+                "work",
+                base,
+                vec![Change::Put("x".into(), file.clone())],
+                request,
+                "record",
+                |_| Ok(file.clone()),
+            )
+        };
+        let original = repo.tip("work")?;
+        let small = File::plain(b"acknowledged".to_vec());
+        let first = record(&repo, &original, "one", &small)?;
+        let before = repo.db.state_digest()?;
+        let wal = active_wal(&path)?;
+        // Do not acknowledge the fragmented batch or advance the legacy floor.
+        assert!((1..cut).contains(&fs::metadata(&wal)?.len()));
+        let large = File::plain(vec![7; 256 * 1024]);
+        repo.db.fail_sync.set(Some(SyncFault::After));
+        let error = record(&repo, &first, "two", &large).unwrap_err();
+        assert!(error.to_string().contains("uncertain"));
+        drop(repo);
+        assert!(fs::metadata(&wal)?.len() > cut);
+        fs::OpenOptions::new().write(true).open(wal)?.set_len(cut)?;
+
+        if format == Format::LegacyFloor {
+            let err = Repo::open(&path)
+                .err()
+                .context("accepted torn legacy WAL")?;
+            assert!(err.to_string().contains("Corruption"), "{err:#}");
+            continue;
+        }
+        let recovered = Repo::open(&path)?;
+        assert_eq!(recovered.db.state_digest()?, before);
+        assert_eq!(record(&recovered, &original, "one", &small)?, first);
+        let second = record(&recovered, &first, "two", &large)?;
+        assert_eq!(second.generation, first.generation + 1);
+        drop(recovered);
+        let reopened = Repo::open(&path)?;
+        assert_eq!(record(&reopened, &first, "two", &large)?, second);
+        assert_eq!(reopened.tip("work")?, second);
+        assert_eq!(reopened.read(&first.head, "x")?, small);
+        assert_eq!(reopened.read(&second.head, "x")?, large);
+    }
+    Ok(())
+}
+
 #[test]
 fn legacy_complete_batch_truncation_cannot_hide_acknowledged_writes() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -210,11 +283,7 @@ fn legacy_complete_batch_truncation_cannot_hide_acknowledged_writes() -> Result<
     let r = Repo::open(&path)?;
     let head = r.tip("main")?.head;
     r.branch("earlier", &head)?;
-    let log = fs::read_dir(&path)?
-        .filter_map(|f| f.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|ext| ext == "log"))
-        .max()
-        .context("no active log")?;
+    let log = active_wal(&path)?;
     let boundary = fs::metadata(&log)?.len();
     assert!(boundary > 0);
     r.branch("later", &head)?;

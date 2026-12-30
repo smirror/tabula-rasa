@@ -4,7 +4,7 @@
 //! and disappear on process death. Never steal an active transaction.
 use super::{Format, OPEN, READY, WAIT};
 use anyhow::{Context, Result, bail, ensure};
-use rocksdb::{DB, Options, WriteBatch};
+use rocksdb::{DB, DBRecoveryMode, Options, WriteBatch};
 use std::{
     fs::{self, File, TryLockError},
     io::{Read, Write},
@@ -87,9 +87,13 @@ fn open(path: &Path, create: bool, format: Format) -> Result<DB> {
     options.create_if_missing(create);
     options.set_error_if_exists(create);
     options.set_use_fsync(true);
-    // The default point-in-time policy can silently discard later receipts
-    // and revocations. A damaged log must prevent the store from opening.
-    options.set_wal_recovery_mode(rocksdb::DBRecoveryMode::AbsoluteConsistency);
+    // A process can die between fragments of a WAL record. Tolerate an
+    // incomplete tail without falling back to point-in-time recovery, which
+    // could discard later receipts or revocations after an interior error.
+    options.set_wal_recovery_mode(match format {
+        Format::Wal => DBRecoveryMode::TolerateCorruptedTailRecords,
+        Format::LegacyFloor => DBRecoveryMode::AbsoluteConsistency,
+    });
     options.set_track_and_verify_wals_in_manifest(true);
     options.set_max_open_files(256);
     let db = DB::open(&options, path)?;
