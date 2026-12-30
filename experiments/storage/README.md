@@ -1,5 +1,7 @@
 # P9 追加比較：ローカルの記録を永続化する層
 
+**外付けSSDの2候補**：[RocksDB・Fjall集約の実測と再集計](SSD-FINALISTS.md)・[予選と対象変更](SCREEN.md)。採用先は未決定。
+
 **次世代ストレージ選定**：[事前計画](SELECTION-PLAN.md)・[同期条件と保存方式の診断](SELECTION.md)・[通信](TRANSPORT.md)・[ハイブリッド](HYBRID.md)・[障害復旧](RECOVERY.md)。以下のP9実験とは条件を区別する。
 
 [Buffa 0.10.0 の追加検証・実測結果](BUFFA.md) は別の実験。`--matrix` は従来の6方式のまま。`--smoke` は下記6方式と追加3方式を確認する。
