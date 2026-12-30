@@ -51,6 +51,7 @@ fn cli_carries_only_new_proof_across_interruption() -> Result<()> {
         dir.path().join("rule.json"),
         serde_json::to_vec(&tabula_rasa::Rule::nonempty("cfg"))?,
     )?;
+    drop(r);
     let batch = cli(&["ready-batch", "destination"])?;
     let old = cli(&[
         "verify-rule",
@@ -58,7 +59,9 @@ fn cli_carries_only_new_proof_across_interruption() -> Result<()> {
         "rule.json",
     ])?;
     let stale = old["proof"].as_str().unwrap();
+    let r = Repo::open(&db)?;
     r.adopt(&proof(&r, &r.propose("destination", &a)?)?, "first")?;
+    drop(r);
     assert!(cli(&["adopt", stale, "stale"]).is_err());
     let retry = cli(&["retry-batch", stale])?;
     assert_eq!(retry["recomposed_from_prior"], true);
@@ -73,7 +76,7 @@ fn cli_carries_only_new_proof_across_interruption() -> Result<()> {
     let checked = cli(&["verify-rule", id, "rule.json", "--prior", stale])?;
     assert_eq!(checked["reused"], false);
     let tip = cli(&["adopt", checked["proof"].as_str().unwrap(), "publish"])?;
-    assert_eq!(tip["head"], r.candidate(id)?.head);
+    assert_eq!(tip["head"], Repo::open(&db)?.candidate(id)?.head);
     Ok(())
 }
 

@@ -332,18 +332,13 @@ mod tests {
         let path = dir.path().join("db");
         let writer = Repo::init(&path)?;
         let competing = Repo::open(&path)?;
-        competing.db.busy_timeout(std::time::Duration::ZERO)?;
+        competing.db.refuse_contention();
         let f = File::plain(vec![7]);
         let plan = competing.confirm("work", vec![Change::Put("x".into(), f.clone())])?;
         let attempt = || competing.record(&plan, &[], "retry", "msg", |_| Ok(f.clone()));
         let lock = writer.write()?;
         let error = attempt().unwrap_err();
-        assert_eq!(
-            error
-                .downcast_ref::<rusqlite::Error>()
-                .and_then(|e| e.sqlite_error_code()),
-            Some(rusqlite::ErrorCode::DatabaseBusy)
-        );
+        assert!(error.to_string().contains("store busy"), "{error:#}");
         assert_eq!(competing.tip("work")?, plan.expected);
         lock.rollback()?;
         let result = attempt()?;

@@ -393,10 +393,8 @@ impl Repo {
         }
         ensure!(input.read(&mut [0])? == 0, "trailing bytes");
         batch.flush(self)?;
-        // Validate a pinned local snapshot without blocking writers for the
-        // entire history walk. If another writer wins, SQLite refuses the
-        // promotion to a writer; the caller can retry with the same request.
-        let tx = self.db.unchecked_transaction()?;
+        // Validate local dependencies and publish rewrites and receipt atomically.
+        let tx = self.write()?;
         let prior = self.replay(&sender, request, &payload)?;
         let mut events = self.relations()?;
         let existing: BTreeSet<_> = events.iter().map(|(id, _)| id.clone()).collect();

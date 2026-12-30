@@ -2,7 +2,6 @@
 //! objects, not an offset supplied by the sender. Never transfer refs/proofs.
 use crate::{Id, Repo, history::REWRITE, store::digest};
 use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -24,19 +23,10 @@ impl Repo {
     /// An interrupted delivery may stage immutable bytes, never a visible
     /// rewrite relation. Completed relations take precedence over staged ones.
     fn staged_event(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .db
-            .query_row("SELECT data FROM incoming_edits WHERE id=?", [id], |r| {
-                r.get(0)
-            })
-            .optional()?)
+        self.db.get("incoming_edits", &[id])
     }
     fn have_frame(&self, id: &str, kind: &str, size: usize) -> Result<bool> {
-        let present: bool = self
-            .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)")?
-            .query_row([id], |r| r.get(0))?;
-        let body = if present {
+        let body = if self.db.contains("objects", &[id])? {
             self.get(kind, id)?
         } else if kind == REWRITE
             && let Some(bytes) = self.staged_event(id)?
@@ -79,20 +69,19 @@ impl Repo {
         ensure!(limit > 0, "expected positive object limit");
         let (payload, manifest_bytes) = header.fingerprint("delta")?;
         let sender = &header.actor;
-        self.db.execute_batch("CREATE TABLE IF NOT EXISTS incoming_edits(id TEXT PRIMARY KEY, data BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS deliveries(sender TEXT NOT NULL, request TEXT NOT NULL, manifest TEXT NOT NULL, complete INTEGER NOT NULL, PRIMARY KEY(sender,request));")?;
         // Bind the logical request even on the first, incomplete invocation.
+        let key = [sender.as_str(), request];
         let tx = self.write()?;
-        self.db.execute(
-            "INSERT OR IGNORE INTO deliveries VALUES(?,?,?,0)",
-            params![sender, request, payload],
-        )?;
-        let (prior, replay): (String, bool) = self.db.query_row(
-            "SELECT manifest,complete FROM deliveries WHERE sender=? AND request=?",
-            params![sender, request],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        ensure!(prior == payload, "sync ID reused with another manifest");
+        let replay = match self.db.get::<(String, bool)>("deliveries", &key)? {
+            Some((prior, complete)) => {
+                ensure!(prior == payload, "sync ID reused with another manifest");
+                complete
+            }
+            None => {
+                self.db.insert("deliveries", &key, &(&payload, false))?;
+                false
+            }
+        };
         tx.commit()?;
         let mut report = SyncReport {
             sender: sender.clone(),
@@ -127,10 +116,11 @@ impl Repo {
                 "invalid incoming frame"
             );
             if kind == REWRITE {
-                self.db.execute(
-                    "INSERT OR IGNORE INTO incoming_edits VALUES(?,?)",
-                    params![id, body],
-                )?;
+                let tx = self.write()?;
+                if !self.db.contains("incoming_edits", &[id])? {
+                    self.db.insert("incoming_edits", &[id], &body)?;
+                }
+                tx.commit()?;
             } else if report.transferred == 0 {
                 // Keep a durable first checkpoint even on short transfers.
                 self.put(kind, &body)?;
@@ -150,9 +140,7 @@ impl Repo {
         }
         // Never use completeness certificates for final admission. Hold no
         // writer lock while reading from the peer. The last check is local.
-        // A deferred transaction pins the receiver's read snapshot. A writer
-        // racing its promotion causes SQLITE_BUSY_SNAPSHOT; retry the pull.
-        let tx = self.db.unchecked_transaction()?;
+        let tx = self.write()?;
         let mut relations = self.relations()?;
         let visible: std::collections::BTreeSet<_> =
             relations.iter().map(|(id, _)| id.clone()).collect();
@@ -172,16 +160,15 @@ impl Repo {
         );
         for (id, bytes) in staged {
             self.put(REWRITE, &bytes)?;
-            self.db
-                .execute("DELETE FROM incoming_edits WHERE id=?", [id])?;
+            self.db.delete("incoming_edits", &[id])?;
         }
         ensure!(
-            self.db.execute(
-                "UPDATE deliveries SET complete=1 WHERE sender=? AND request=? AND manifest=?",
-                params![sender, request, payload]
-            )? == 1,
+            self.db
+                .get::<(String, bool)>("deliveries", &key)?
+                .is_some_and(|(prior, _)| prior == payload),
             "missing sync request"
         );
+        self.db.put("deliveries", &key, &(payload, true))?;
         tx.commit()?;
         report.complete = true;
         Ok(report)

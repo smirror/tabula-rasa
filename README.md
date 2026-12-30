@@ -6,18 +6,18 @@ Tabula Rasa is an experimental version control system for working on a few files
 
 Recording advances your local task, not the shared `main`. The hub can combine independent submissions while a conflict waits for its author. It verifies the candidate before publishing it. Neither recording nor publication rewrites anyone's working files.
 
-This is a Unix prototype, not a Git-compatible client. Use disposable data. The CLI stores history in SQLite; a working directory or an exported bundle is not a backup of a managed hub.
+This is a macOS and Linux prototype, not a Git-compatible client. Use disposable data. **`--db` now names a RocksDB directory, not a SQLite file.** For an existing SQLite v2 repository, follow the [offline migration and rollback guide](docs/migrate-v2.md). There is no automatic conversion. A working directory or an exported bundle is not a backup of a managed hub.
 
 ## Try a selective recording
 
-From the repository root, use stable Rust, Cargo, a native build toolchain for SQLite and AWS-LC, and `jq`. Run the example in Bash. It creates a fresh directory and prints its location.
+Use stable Rust, Cargo, a C/C++ toolchain for RocksDB and AWS-LC, libclang and `jq`. If libclang is not detected, set `LIBCLANG_PATH` to its directory. Run the example in Bash from the repository root. It creates a fresh directory and prints its location.
 
 ```bash
 cargo build --release --locked --bin tabula-rasa
 trasa="$PWD/target/release/tabula-rasa"
 demo=$(mktemp -d) && cd "$demo"
 pwd
-repo() { "$trasa" --db local.db "$@"; }
+repo() { "$trasa" --db local.rocks "$@"; }
 repo init --terminal
 mkdir edit
 printf 'Ready\n' > edit/guide.md
@@ -45,9 +45,10 @@ The detailed guides are in Japanese. Run `"$trasa" --help` or `"$trasa" record -
 | Fetch a subset, work offline, resume an interrupted transfer, review and restore | [Local workflow](docs/usage.md) |
 | Understand file identity, partial trees, atomic recording and stale proofs | [Architecture and design decisions](docs/architecture.md) |
 | Set up a loopback hub, assign permissions, resolve conflicts and recover safely | [Operator guide](docs/operations.md) |
-| Estimate recording time, transfer size and adoption latency | [Measured performance and limits](docs/performance.md) |
+| Understand synchronous WAL recovery, legacy stores and checkpoints | [Storage format and guarantees](docs/rocksdb-format.md) |
+| Review historical recording, transfer and adoption measurements | [Measured performance and limits](docs/performance.md) |
 
-In a local benchmark with 16 independent databases and two edits per 40,000-file tree, the median per-run p95 for repeated recording was **6.42 ms**. This measures the recording API, not CLI startup, network transfer or adoption. The [performance guide](docs/performance.md) describes those boundaries and the separate hub workloads.
+In a local benchmark of the **previous SQLite version** with 16 independent databases and two edits per 40,000-file tree, the median per-run p95 for repeated recording was **6.42 ms**. This measures the old recording API, not RocksDB, CLI startup, network transfer or adoption. The [performance guide](docs/performance.md) describes those boundaries and the separate hub workloads.
 
 ## Development
 

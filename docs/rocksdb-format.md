@@ -1,0 +1,64 @@
+# RocksDB保存形式と旧版の対応表
+
+基準は `b9f5377` のv2。リポジトリのパスは単一ファイルからRocksDBディレクトリに変わる。オブジェクトと受理票が参照する既存のJSON文字列やバイナリは、再エンコードせず値として保存する。旧テーブル名を名前空間とし、キー欄は文字列の列（数値は10進表現）、値は単一のJSON値か表の順のJSON配列。`?` はnull許容、完了フラグはbool。生オブジェクトのみ別のバイナリ表現。存在しない任意のテーブルは空。接続固有の一時セッションは移さない。
+
+|名前空間|キー（順序どおり）|値|
+|---|---|---|
+|meta|format / actor / delivery / epoch / bound / submission_seq|個別に3 / actor文字列 / 配送台帳ありbool / integrity_epoch整数 / object_bound整数 / 最大のsubmissions.rowid整数|
+|objects|id|kind + NUL + data（生バイト）|
+|refs|name|Tip構造体 `{head,generation}`|
+|operations|actor,request|[payload,result]|
+|certified|id|[kind,epoch,prefix?]|
+|submissions|target,request|[payload,adopted?,rowid]|
+|pending_submissions|target,request|未採用の提出だけのrowid。旧版の部分索引に相当し、受理・採用と同じ書込単位で更新|
+|rewrites|id|書換えオブジェクトに限りtrue。旧版のby_kind索引に相当|
+|queue_blocked|target,request|[payload,context]|
+|identity_intents|id|data|
+|decision_file_v2|version,path|[epoch,file_id,birth,bytes,binding]|
+|resolutions / hub_decisions|comparison|decision|
+|failed_checks|candidate|inputs（複数の独立した失敗は文字列の配列）|
+|check_attempts|candidate|attempt|
+|proof_attempts|proof|[candidate?,attempt?]|
+|hub_attempts|candidate|[proof?,attempt?,generation?,incomplete]|
+|hub_owners|request|[owner,payload]|
+|hub_candidates|id,revision|answers|
+|hub_failures|candidate,revision,request|[attempt,scope]|
+|hub_proofs|id|[revision,verifier]|
+|hub_policy|target|[revision,data]|
+|hub_leaves|leaf|principal|
+|hub_deliveries|version|sender?|
+|remote_pins|task|[label,peer,head,generation]|
+|incoming_edits|id|data（バイトの配列）|
+|deliveries|sender,request|[manifest,complete]|
+|series_requests|sender,request|[base,head,done]|
+|lab_mode|なし|mode|
+|lab_revisions|seq|[hash,body（バイトの配列）,depth]|
+|lab_derived|seq|root|
+
+## 旧版の操作と移行境界
+
+- `store.rs` のidentity、objects、refs、operations、submissionsと `cert.rs` の更新トリガーが基礎。初期化は別ディレクトリで完了してから公開。通常のrecord、rewrite、採用では先端・世代・受理票を同一トランザクション内で再検査し、追加オブジェクトと一括で同期する。重複は元の内容を検査し、同じ要求には保存済みの応答を返す。
+- `hub` の認可改訂・所有者・試行・証明、`queue` の保留順、`resolve` の判断は旧DBの行を上表に対応付ける。`sync` のチェックポイントと完了フラグは別の再開境界なので途中状態も維持する。部分複製から配信元を復元しない。オブジェクトの破壊的変更では証明epochを更新し、安全側の件数上限を維持する。
+- `remote_cli` の外部設定ファイルはDB外のまま。`model-lab`、通常テスト、Cargoのexamplesにも直接SQLと単一ファイルの複製があり、保存APIとチェックポイントに移す。`Cargo.toml` のbundled版依存を外す。旧計測の `experiments/storage/`、`tools/p*` の旧形式データ加工・VFS計測、過去の結果文書は当時の版に対応する資料として隔離し、現行版の動作確認には使わない。
+
+## 同期・並行利用と復旧
+
+`init`、`init_terminal`、[v2 からの移行](migrate-v2.md)、`Repo::checkpoint` は、`TABULA` に `Tabula Rasa 3; pending-index; sync-wal`（末尾LF）を記して公開する。初回のディレクトリ公開時には引き続き `sync_all` を行う。
+
+`rocksdb` 0.25.0、WAL有効、`set_use_fsync(true)`、`WriteOptions::set_sync(true)` を使う。両形式ともMANIFESTでWALを追跡・検証する。障害時にログを捨てたり修復を自動実行したりせず、原本を保全して復旧方針を確認する。
+
+プロセス内でエンジンを共有し、各 `Repo` は別々の未確定変更と認可セッションを持つ。複数キーを一貫して読む処理も、更新と同じゲートを取る。書込エラーなら共有中の全ハンドルで処理を止める。全ハンドルを閉じて再度開き、同一要求ID・同一内容で結果を確認する。タイムアウトは成功の証拠ではない。再送時の受理票の照合と障害試験用のフックは両形式で共通。電源断や媒体故障に対する耐久性は保証しない。
+
+**新規の `sync-wal`** では、変更を単一の原子的な `WriteBatch` にまとめ、RocksDB の WAL を `fsync` して成功を返す。バッチごとの `TABULA-SYNC` や `CLOCK` の更新、macOS での `F_FULLFSYNC` は行わない。復旧には `TolerateCorruptedTailRecords` を使う。プロセス停止で WAL 末尾の分割レコードが未完なら、最後の完全なバッチまで復旧し、同一要求ID・同一内容で再送できる。外部からの切り詰めなどで WAL 末尾の成功応答済みの書込が失われても、プロセス停止と区別できないことがある。
+
+**既存の `sync-floor`**（`e371c2d` の `TABULA` は `Tabula Rasa 3; pending-index; sync-floor`、末尾LF）は自動変換せず、復旧には引き続き `AbsoluteConsistency` を使う。下限の検査・更新も従来どおり。各バッチに専用キー `CLOCK`（`\0batch`）と単調増加する番号（書込前の最新シーケンス番号+1、big endian u64）を含める。論理状態のダイジェストには含めない。WAL同期後、この番号とビット反転値を一時ファイルに書き、ファイル同期・`TABULA-SYNC` への原子的な置換・ディレクトリ同期を終えてから成功を返す。バッチごとに追加の同期コストがかかる。再開時、DBがこの下限より古ければ利用を拒否する。DBだけが先行していた場合は復旧・同期後の番号を下限に反映してから再送を受け付ける。DBと下限の両方が過去の状態に置き換わった場合までは検知できない。
+
+新形式に切り替えるには、書込を停止し、現行版の `Repo::checkpoint(&new_path)` で未使用のパスに複製する。既存先は上書きしない。専用の CLI オプションはない。原本の論理状態は変わらず、複製に旧 `CLOCK` が残っても新形式では無視する。複製を開いて先端・履歴・受理票を原本と照合してから切り替える。`e371c2d` のバイナリでは新形式を開けない。`TABULA-SYNC` を手動で削除したり、`TABULA` を書き換えたりしない。
+
+開発中の未公開試作形式は誤って保留を無視しないよう拒否する。旧版v2の保全コピーから新規パスへ再変換すること。
+
+RocksDBを直接開くプロセスは同時に1つだけ。公開ディレクトリには形式と所有権ロック用の `TABULA`、他プロセスの待機通知用の `TABULA-REQUEST` がある。所有者は通知を確認し、処理中のトランザクションを終えてからDBを閉じて次に渡す。要求ロックと所有権ロックの取得には合計15秒の待ち上限がある。通信中や外部検査中にも別プロセスから権限を更新できる。改訂は確定時にも再確認する。ローカルのファイルロック・置換禁止renameを提供するファイルシステムが前提。DBの使用中は移動、コピー、内部ファイルの編集・削除をしない。
+
+## 内部インターフェイス
+
+`Repo.db` と `crate::kv::Transaction<'_>`（DBにDeref）で共通の操作を提供。すべて `anyhow::Result`。引数の先頭は `table: &str, keys: &[&str]`、`scan` はキーの先頭部分で検索、全件は `&[]`。`get::<T>` は `Option<T>`、`required::<T>` は `T`、`contains` はbool、`put`（置換）、`insert`（既存なら失敗）は末尾に `&impl Serialize` を渡して `()`、`delete` はbool。`scan::<T>` は `Vec<(Vec<String>,T)>`（完全なキーと値）。`is_autocommit()`、`unchecked_transaction()`、`commit()`、`rollback()` は既存と同じ。トランザクション外の書込も同期する。`object(id)` は `Option<(String,Vec<u8>)>`、`object_ids(kind: Option<&str>)` は `Vec<String>`、`remove_object(id)` はbool、`replace_object(id,kind,bytes)` は `()`（破損試験用）。物理保管とオブジェクトの派生索引・epochは保存層の責任。`checkpoint(path: &Path)` は新規パスへの複製。通常の更新は `Repo::write` で囲み、読み出した世代と受理票を検査してから、変更を単一の同期WAL付きWriteBatchで公開する。

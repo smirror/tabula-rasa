@@ -6,18 +6,18 @@ Tabula Rasa は、大きなリポジトリの一部を編集するための実�
 
 記録で進むのは自分の作業先端で、共有先の `main` ではありません。共有先は競合への回答を待つ間も独立した提出をまとめ、候補を検証してから採用します。記録や採用で、誰かの作業ファイルが勝手に書き換わることはありません。
 
-Unix 向けの試作で、Git 互換ではありません。試験用データでお試しください。現行 CLI は SQLite に履歴を保存します。作業ディレクトリや交換用の bundle だけでは、管理共有先を丸ごと復旧できません。
+macOS・Linux 向けの試作で、Git 互換ではありません。試験用データでお試しください。**`--db` は SQLite ファイルではなく RocksDB のディレクトリを指定します。** 旧 SQLite v2 を使っている場合は[オフライン移行と切り戻し](docs/migrate-v2.md)を参照してください。自動変換はしません。作業ディレクトリや交換用の bundle だけでは、管理共有先を丸ごと復旧できません。
 
 ## 2ファイルを確認して、片方だけ記録する
 
-Rust stable、Cargo、SQLite と AWS-LC のビルドに使う C コンパイラなどの開発環境、`jq` を用意します。リポジトリのルートから Bash で順に実行してください。例では新しい作業場所を作り、`pwd` で場所を表示します。
+Rust stable、Cargo、RocksDB と AWS-LC のビルドに使う C/C++ 開発環境、libclang、`jq` を用意します。libclang が自動検出されない場合は `LIBCLANG_PATH` にそのディレクトリを指定してください。リポジトリのルートから Bash で順に実行してください。例では新しい作業場所を作り、`pwd` で場所を表示します。
 
 ```bash
 cargo build --release --locked --bin tabula-rasa
 trasa="$PWD/target/release/tabula-rasa"
 demo=$(mktemp -d) && cd "$demo"
 pwd
-repo() { "$trasa" --db local.db "$@"; }
+repo() { "$trasa" --db local.rocks "$@"; }
 repo init --terminal
 mkdir edit
 printf 'Ready\n' > edit/guide.md
@@ -45,9 +45,10 @@ DB と確認票 `checked.json` は `edit/` の外に置きます。次の変更�
 | 一部だけ取得して編集し、転送中断から再開・レビュー・復元まで試す | [使い方](docs/usage.md) |
 | ファイルの同一性、部分取得、記録の原子性、検証の失効を理解する | [仕組みと設計理由](docs/architecture.md) |
 | 同じホストに管理共有先を作り、権限を分け、競合や障害に対処する | [共有先の運用](docs/operations.md) |
-| 記録時間・転送量・採用までの待ち時間を見積もる | [性能と測定範囲](docs/performance.md) |
+| 同期 WAL の復旧・旧形式の扱い・チェックポイントを確認する | [保存形式と保証](docs/rocksdb-format.md) |
+| 過去の記録時間・転送量・採用までの待ち時間を調べる | [性能と測定範囲](docs/performance.md) |
 
-例えば、独立した16個の DB で各4万ファイル中2件を変更した同一ホストの測定では、継続記録の p95 は試行別中央値で **6.42 ms** でした。これは記録 API の時間で、CLI 起動・転送・共有先での採用は含みません。各測定の条件や限界は[性能ガイド](docs/performance.md)にまとめています。
+**旧 SQLite 版**で独立した16個の DB の各4万ファイル中2件を変更した同一ホストの測定では、継続記録の p95 は試行別中央値で **6.42 ms** でした。これは旧版の記録 API の時間で、RocksDB 版の性能や CLI 起動・転送・共有先での採用時間を示すものではありません。各測定の条件や限界は[性能ガイド](docs/performance.md)にまとめています。
 
 ## 開発する場合
 

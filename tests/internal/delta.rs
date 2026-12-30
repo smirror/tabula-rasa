@@ -1,5 +1,4 @@
 use anyhow::Result;
-use rusqlite::Connection;
 use tabula_rasa::{Change, Edit, File, Repo, Tip};
 
 fn record(r: &Repo, key: &str, n: usize) -> Result<Tip> {
@@ -79,20 +78,12 @@ fn interrupted_rewrite_has_no_visible_relation_or_receipt() -> Result<()> {
     let part = b.sync_from(&a, &edit.head, "pull", Some(1))?;
     assert!(!part.complete && part.remaining > 0 && part.transferred == 1);
     assert!(b.sync_from(&a, &old.head, "pull", None).is_err());
-    let db = Connection::open(&path)?;
-    db.execute_batch("CREATE TRIGGER interrupt BEFORE UPDATE ON deliveries BEGIN SELECT RAISE(ABORT,'cut'); END;")?;
-    let err = b.sync_from(&a, &edit.head, "pull", None).unwrap_err();
-    assert!(err.to_string().contains("cut"));
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM incoming_edits", [], |r| r
-            .get::<_, i64>(0))?,
-        1
-    );
+    b.db.fail_next("deliveries");
+    assert!(b.sync_from(&a, &edit.head, "pull", None).is_err());
+    assert_eq!(b.db.scan::<Vec<u8>>("incoming_edits", &[])?.len(), 1);
     assert!(b.successors(&old.head)?.is_empty());
     assert!(b.submit("main", &edit.head, "inert", &[]).is_err());
     assert!(b.status("main", "inert")?.is_none());
-    db.execute_batch("DROP TRIGGER interrupt")?;
-    drop(db);
     drop(b);
     let b = Repo::open(&path)?;
     let resumed = b.sync_from(&a, &edit.head, "pull", None)?;
@@ -106,11 +97,7 @@ fn interrupted_rewrite_has_no_visible_relation_or_receipt() -> Result<()> {
 
 #[test]
 fn incomplete_or_corrupt_peer_is_not_a_success_even_on_replay() -> Result<()> {
-    for (source, sql) in [
-        (true, "DELETE FROM objects WHERE kind='blob'"),
-        (true, "UPDATE objects SET data=x'ff' WHERE kind='blob'"),
-        (false, "UPDATE objects SET data=x'ff' WHERE kind='blob'"),
-    ] {
+    for (source, remove) in [(true, true), (true, false), (false, false)] {
         let tmp = tempfile::tempdir()?;
         let from = tmp.path().join("a");
         let to = tmp.path().join("b");
@@ -118,10 +105,16 @@ fn incomplete_or_corrupt_peer_is_not_a_success_even_on_replay() -> Result<()> {
         let b = Repo::init(&to)?;
         let t = record(&a, "seed", 2)?;
         b.sync_from(&a, &t.head, "pull", None)?;
-        assert_eq!(
-            Connection::open(if source { from } else { to })?.execute(sql, [])?,
-            2
-        );
+        let db = if source { &a.db } else { &b.db };
+        let blobs = db.object_ids(Some("blob"))?;
+        assert_eq!(blobs.len(), 2);
+        for id in blobs {
+            if remove {
+                assert!(db.remove_object(&id)?);
+            } else {
+                db.replace_object(&id, "blob", &[0xff])?;
+            }
+        }
         for request in ["pull", "another"] {
             assert!(b.sync_from(&a, &t.head, request, None).is_err());
         }

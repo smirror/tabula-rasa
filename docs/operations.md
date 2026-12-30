@@ -1,16 +1,16 @@
 # 管理共有先（Hub）の運用
 
-**隔離した実験用データとループバック専用。** 同じホストでも共有先・提出者・運用者の SQLite DB と秘密鍵を分ける。端末には共有先 DB を開かせず、管理中は単発転送の `serve-once` や管理外の書込みを併用しない。対象は `main` のみ。ローカル操作は[使い方](usage.md)、保存・統合の仕組みは[設計](architecture.md)を参照。
+**隔離した実験用データとループバック専用。** 同じホストでも共有先・提出者・運用者の RocksDB ディレクトリと秘密鍵を分ける。端末には共有先 DB を開かせず、管理中は単発転送の `serve-once` や管理外の書込みを併用しない。対象は `main` のみ。ローカル操作は[使い方](usage.md)、保存・統合の仕組みは[設計](architecture.md)を参照。
 
 ## 管理者：証明書と方針を登録する
 
 専用 CA でサーバー用と端末ごとのクライアント用の証明書を発行し、安全な経路で配る。発行・更新は CLI の外で行う。TLS 1.3 の相互認証に加え、端末はサーバー名と公開リーフ証明書（`--peer`）、共有先は登録済みの端末リーフを照合する。
 
 - `--ca` は CA 証明書、`--cert` は自分のリーフを先頭とする証明書列、`--key` は自分の秘密鍵。いずれも PEM。鍵は所有者だけが読める通常ファイル（例：0600）にし、相手や作業ツリーには渡さない。
-- 以下は `tabula-rasa` と `jq` を PATH に置き、共有先・提出者・運用者それぞれのディレクトリとシェルで実行する。エラー時は次に進まない。共有先は新規に `init` する。`init --terminal` の DB は受信時の帰属台帳を持たず、共有先に昇格できない。
+- 以下は `tabula-rasa` と `jq` を PATH に置き、共有先・提出者・運用者それぞれのディレクトリとシェルで実行する。エラー時は次に進まない。`--db` にはローカルのディレクトリを指定し、共有先は未使用のパスに `init` する。`init --terminal` の DB は受信時の帰属台帳を持たず、共有先に昇格できない。
 
 ```sh
-h() { tabula-rasa --db hub.db "$@"; }
+h() { tabula-rasa --db hub.rocks "$@"; }
 h init
 h fingerprint alice.pem
 h fingerprint ops.pem
@@ -39,10 +39,10 @@ h serve-hub --ca ca.pem --cert hub.pem --key hub.key --bind 127.0.0.1:0
 
 ## 端末：接続し、提出から採用まで確認する
 
-提出者は `who=alice`、運用者は `who=ops` としてそれぞれ実行する。`connect` は `hub tip` で閲覧を確認し、証明書・鍵の絶対パスとサーバーの指紋を `local.db.connections/origin.json` に保存する。鍵そのものは複製しない。
+提出者は `who=alice`、運用者は `who=ops` としてそれぞれ実行する。`connect` は `hub tip` で閲覧を確認し、証明書・鍵の絶対パスとサーバーの指紋を `local.rocks.connections/origin.json` に保存する。鍵そのものは複製しない。
 
 ```sh
-t() { tabula-rasa --db local.db "$@"; }
+t() { tabula-rasa --db local.rocks "$@"; }
 t init --terminal
 t connect origin --addr "$addr" --name localhost --ca ca.pem \
   --cert "$who.pem" --key "$who.key" --peer hub.pem
@@ -111,8 +111,10 @@ t via origin hub correct job "$failed" '{"check":{"data":[111,107,10],"executabl
 
 ## 形式と保全
 
-DB は SQLite（`user_version=2`）、交換用 bundle は `TABULA02` / `TABULA03`。旧 PoC 形式は変換・上書きせず、新しい場所で初期化する。bundle 自体に認証・暗号化はなく、`pull` や bundle による履歴取得は方針・受付票・検証結果を含む共有先のバックアップではない。
+新規 DB は RocksDB v3（`sync-wal`）、交換用 bundle は `TABULA02` / `TABULA03`。SQLite ファイルや未対応の試作形式は開かず、`init` も既存先を上書きしない。対象の SQLite v2 は[移行手順](migrate-v2.md)に従って新規パスに変換する。既存の `sync-floor` は自動変換しない。切替方法は[保存形式・同期境界](rocksdb-format.md)を参照。bundle 自体に認証・暗号化はなく、`pull` や bundle による履歴取得は方針・受付票・検証結果を含む共有先のバックアップではない。
 
-SQLite は WAL を使う。稼働中の DB 本体だけをコピーしない。全接続を停止し、付随ファイルを含む整合した状態を別に保全する。接続設定と参照先の資格情報も権限を保って別途管理する。復旧時は隔離した複製で先端・元票・最新の失効状態を照合してから待受を再開する。プロセス停止からの再開は、電源断・媒体故障や唯一の保有データの喪失からの復元を保証しない。
+`sync-wal` は変更を原子的なバッチにまとめ、RocksDB の WAL だけを `fsync` して成功を返す。プロセス停止で WAL 末尾の分割レコードが未完なら、最後の完全なバッチまで復旧する。外部からの切り詰めで成功応答済みの書込みが失われても、プロセス停止と区別できないことがある。書込みエラー時は全ハンドルを閉じ、再度開いて同じ要求 ID・同じ内容で結果を確認する。
+
+使用中の DB は移動・コピーしない。全サービスと CLI を停止してディレクトリ全体を保全するか、書込みを止めて `Repo::checkpoint` で未使用のパスに複製する。開けない場合も WAL などの内部ファイルを削除・編集しない。接続設定と参照先の資格情報も権限を保って別途管理する。復旧時は隔離した複製で先端・元票・最新の失効状態を照合してから待受を再開する。電源断・媒体故障に対する耐久性や、唯一の保有データを失った場合の復元は保証しない。
 
 [概要](../README.ja.md) · [ローカルでの操作](usage.md) · [性能と測定範囲](performance.md)

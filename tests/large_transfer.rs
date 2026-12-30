@@ -96,7 +96,7 @@ fn run(n: usize, magic: &[u8; 8]) -> Result<()> {
         done["manifest_bytes"],
         fs::metadata(root.join("bundle"))?.len()
     );
-    fs::remove_file(root.join("src"))?;
+    fs::remove_dir_all(root.join("src"))?;
     fs::remove_file(root.join("bundle"))?;
     for name in ["bundle-db", "delta-db"] {
         let dest = Repo::open(root.join(name))?;

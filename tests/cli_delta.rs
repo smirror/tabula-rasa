@@ -3,7 +3,7 @@ mod p9_support;
 
 use anyhow::Result;
 use p9_support::{Expected, Model};
-use rusqlite::{Connection, OpenFlags};
+use rocksdb::{DB, IteratorMode, Options};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -172,12 +172,16 @@ fn check_sparse(
     paths: &[&str],
     versions: &BTreeMap<String, Expected>,
 ) -> Result<()> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut query = db.prepare("SELECT data FROM objects WHERE id=? AND kind=?")?;
+    let db = DB::open_for_read_only(&Options::default(), path, false)?;
     let mut seen = BTreeSet::new();
     let mut get = |id: &str, kind: &str| -> Result<Vec<u8>> {
         seen.insert(id.to_owned());
-        Ok(query.query_row([id, kind], |row| row.get(0))?)
+        // Object IDs are hex, so no embedded NUL needs escaping.
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let key = format!("objects\0{id}\0\0");
+        let value = db.get(key.as_bytes())?.unwrap();
+        let prefix = format!("{kind}\0");
+        Ok(value.strip_prefix(prefix.as_bytes()).unwrap().to_vec())
     };
     for (i, id) in history.iter().enumerate() {
         let commit: Value = serde_json::from_slice(&get(id, "commit")?)?;
@@ -196,13 +200,14 @@ fn check_sparse(
             assert_eq!(blob, versions[id].files[path].data, "{id}:{path}");
         }
     }
-    let counts: (i64, i64) = db.query_row(
-        "SELECT (SELECT count(*) FROM objects), n FROM object_bound",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let expected = seen.len() as i64;
-    assert_eq!(counts, (expected, expected), "{path:?}");
+    let mut count = 0;
+    for row in db.iterator(IteratorMode::Start) {
+        if row?.0.starts_with(b"objects\0") {
+            count += 1;
+        }
+    }
+    let bound: usize = serde_json::from_slice(&db.get(b"meta\0bound\0\0")?.unwrap())?;
+    assert_eq!((count, bound), (seen.len(), seen.len()), "{path:?}");
     Ok(())
 }
 
@@ -404,7 +409,7 @@ fn partial_submissions_preserve_both_histories_without_backfill() -> Result<()> 
             assert_eq!(&published, head);
         }
         sparse()?;
-        fs::remove_file(root.join(db))?;
+        fs::remove_dir_all(root.join(db))?;
     }
     let mut files = versions[a.last().unwrap()].files.clone();
     files.insert("peer".into(), peer);

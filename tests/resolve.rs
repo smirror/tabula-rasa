@@ -255,6 +255,7 @@ fn cli_rename_delete_requires_both_endpoints_and_does_not_block_unrelated() -> R
     let receipt = r.submit("main", &deleted.head, "drop", &[])?;
     r.submit("main", &child.head, "child", &["drop".into()])?;
     r.submit("main", &other.head, "other", &[])?;
+    drop(r);
     let batch: Batch = serde_json::from_value(cli(root, &["batch", "main"], true)?)?;
     assert_eq!(batch.included, ["other"]);
     assert_eq!(batch.waiting["child"], ["drop"]);
@@ -268,8 +269,10 @@ fn cli_rename_delete_requires_both_endpoints_and_does_not_block_unrelated() -> R
     );
     assert!(c.left_moves.contains(&("x".into(), "y".into())));
     let free = batch.candidate.unwrap();
+    let r = Repo::open(root.join("hub"))?;
     r.adopt(&verify(&r, &free)?, "unblocked")?;
     assert_eq!(r.status("main", "drop")?, Some(receipt));
+    drop(r);
     fs::create_dir(root.join("edit"))?;
     fs::write(root.join("edit/y"), "keep moved")?;
     cli(
@@ -301,6 +304,7 @@ fn cli_rename_delete_requires_both_endpoints_and_does_not_block_unrelated() -> R
         true,
     )?;
     cli(root, &["adopt", proof.as_str().unwrap(), "finish"], true)?;
+    let r = Repo::open(root.join("hub"))?;
     let tip = r.tip("main")?;
     assert_eq!(
         r.status("main", "drop")?.unwrap().adopted,
@@ -317,7 +321,7 @@ fn cli_rename_delete_requires_both_endpoints_and_does_not_block_unrelated() -> R
 fn cli_combined_failure_corrects_only_checked_inputs_before_adopting_both() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let r = Repo::init(root.join("hub"))?;
+    let mut r = Repo::init(root.join("hub"))?;
     let base = save(
         &r,
         "work",
@@ -348,11 +352,15 @@ fn cli_combined_failure_corrects_only_checked_inputs_before_adopting_both() -> R
     for (path, s) in [("limit", "4"), ("usage", "7")] {
         r.branch(path, &base.head)?;
         let t = save(&r, path, path, vec![put(path, s)])?;
-        check(&r.propose("main", &t.head)?, true)?;
+        let proposal = r.propose("main", &t.head)?;
+        drop(r);
+        check(&proposal, true)?;
+        r = Repo::open(root.join("hub"))?;
         r.submit("main", &t.head, path, &[])?;
     }
     let id = r.batch("main", 2)?.candidate.unwrap();
     let failed = r.candidate(&id)?;
+    drop(r);
     fs::create_dir(root.join("edit"))?;
     fs::write(root.join("edit/usage"), "3")?;
     let args = ["correct", &id, "edit", "usage"];
@@ -365,6 +373,7 @@ fn cli_combined_failure_corrects_only_checked_inputs_before_adopting_both() -> R
     )?;
     let corrected = cli(root, &args, true)?;
     assert_eq!(cli(root, &args, true)?, corrected);
+    let r = Repo::open(root.join("hub"))?;
     let next = r.candidate(corrected.as_str().unwrap())?;
     assert_eq!(next.submissions, failed.submissions);
     assert_eq!(
@@ -376,9 +385,11 @@ fn cli_combined_failure_corrects_only_checked_inputs_before_adopting_both() -> R
     for item in &failed.submissions {
         assert!(r.status("main", &item.request)?.unwrap().adopted.is_none());
     }
+    drop(r);
     let proof = check(corrected.as_str().unwrap(), true)?;
     cli(root, &["adopt", proof.as_str().unwrap(), "publish"], true)?;
     cli(root, &args, false)?;
+    let r = Repo::open(root.join("hub"))?;
     let tip = r.tip("main")?;
     assert_eq!(tip.head, next.head);
     assert_eq!(r.read(&tip.head, "usage")?, file("3"));

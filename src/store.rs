@@ -1,10 +1,8 @@
+use crate::kv::{self, Db, Transaction};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{cell::Cell, path::Path, time::Duration};
+use std::{cell::Cell, path::Path};
 
 pub type Id = String;
 pub(crate) const BLOB: &str = "blob";
@@ -51,11 +49,11 @@ pub struct Stats {
     pub path_lookups: u64,
     /// File entries examined by a content-addressed closure (not path names).
     pub closure_files: u64,
-    /// SQLite logical row changes, including auxiliary tables, not disk I/O.
+    /// Logical key changes including auxiliary indexes, not disk I/O.
     pub rows_written: u64,
     pub materialized_bytes: u64,
     pub lock_wait_us: u64,
-    /// Successful record transactions, from lock acquisition through COMMIT.
+    /// Successful record transactions, from lock acquisition through sync.
     pub record_lock_us: u64,
     /// Fast record: address edits, read proofs and prepare the new index.
     pub record_prepare_us: u64,
@@ -69,10 +67,9 @@ pub struct Stats {
 }
 
 pub struct Repo {
-    pub(crate) db: Connection,
+    pub(crate) db: Db,
     pub(crate) actor: Id,
-    // A service connection is bound once, before dispatch. Ordinary local
-    // operations have no network session and perform no policy SQL.
+    // Session state belongs to this handle, not to the shared database.
     pub(crate) hub_guard: Cell<Option<i64>>,
     #[cfg(feature = "hub-trials")]
     pub(crate) prepare: crate::hub::trials::prepare::Detail,
@@ -117,20 +114,12 @@ impl Prepared {
         &self.data
     }
     pub(crate) fn store_all(repo: &Repo, objects: impl Iterator<Item = Self>) -> Result<()> {
-        // One statement handle per prepared patch, not per blob or trie node.
-        // Keep the same insert order, duplicate verification and triggers.
-        let mut statement = repo.db.prepare_cached(INSERT_OBJECT)?;
         for object in objects {
-            repo.insert_with(&mut statement, object.kind, &object.id, &object.data)?;
+            repo.insert(object.kind, &object.id, &object.data)?;
         }
         Ok(())
     }
 }
-
-// Skip duplicates before INSERT: even an ignored row would run the
-// BEFORE INSERT replacement guard and invalidate other readers.
-const INSERT_OBJECT: &str =
-    "INSERT INTO objects SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)";
 
 impl Repo {
     /// Create a store capable of receiving managed submissions later.
@@ -145,94 +134,44 @@ impl Repo {
     }
 
     fn create(path: &Path, track_delivery: bool) -> Result<Self> {
-        std::fs::File::create_new(path)?;
-        let db = Self::connect(path)?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        // New v2 stores append payloads in insertion order. Only a narrow
-        // address index is scattered by the hashes, instead of entire nodes.
-        // Keep existing databases untouched, including their page geometry.
-        db.execute_batch("BEGIN IMMEDIATE;
-          CREATE TABLE identity(actor TEXT PRIMARY KEY);
-          INSERT INTO identity VALUES(lower(hex(randomblob(16))));
-          CREATE TABLE objects(id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL, data BLOB NOT NULL);
-          CREATE INDEX by_kind ON objects(id) WHERE kind='rewrite';
-          CREATE TABLE refs(name TEXT PRIMARY KEY, head TEXT NOT NULL, generation INTEGER NOT NULL);
-          CREATE TABLE operations(actor TEXT, request TEXT, payload TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor,request)) WITHOUT ROWID;
-          PRAGMA user_version=2;")?;
-        if track_delivery {
-            // Reserve the authenticated sender before a managed insert. Every
-            // other admission (including genesis) remains unattributed.
-            db.execute_batch(
-                "CREATE TABLE hub_deliveries(version TEXT PRIMARY KEY, sender TEXT) WITHOUT ROWID;
-                 CREATE TRIGGER mark_unattributed AFTER INSERT ON objects WHEN NEW.kind='commit'
-                   BEGIN INSERT INTO hub_deliveries VALUES(NEW.id,NULL) ON CONFLICT DO NOTHING; END;",
+        kv::publish(path, |stage| {
+            let mut random = [0; 16];
+            getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("actor: {e}"))?;
+            let actor = format!("{:032x}", u128::from_be_bytes(random));
+            let repo = Self::load(Db::create(stage)?, actor);
+            let tx = repo.write()?;
+            tx.put("meta", &["format"], &3u64)?;
+            tx.put("meta", &["actor"], &repo.actor)?;
+            tx.put("meta", &["delivery"], &track_delivery)?;
+            for key in ["epoch", "bound", "submission_seq"] {
+                tx.put("meta", &[key], &0i64)?;
+            }
+            let snapshot = repo.put_json(NODE, &crate::tree::Node::default())?;
+            let head = repo.put_json(
+                COMMIT,
+                &Commit {
+                    snapshot,
+                    parents: vec![],
+                    author: "tabula".into(),
+                    operation: "init".into(),
+                    origin: Origin::Ordinary,
+                    renames: None,
+                    message: "empty".into(),
+                },
             )?;
-        }
-        let repo = Self::load(db)?;
-        let snapshot = repo.put_json(NODE, &crate::tree::Node::default())?;
-        let genesis = repo.put_json(
-            COMMIT,
-            &Commit {
-                snapshot,
-                parents: vec![],
-                author: "tabula".into(),
-                operation: "init".into(),
-                origin: Origin::Ordinary,
-                renames: None,
-                message: "empty".into(),
-            },
-        )?;
-        repo.db.execute(
-            "INSERT INTO refs VALUES('main',?1,0), ('work',?1,0)",
-            [&genesis],
-        )?;
-        repo.db.execute_batch("COMMIT")?;
-        Ok(repo)
-    }
-
-    fn connect(path: &Path) -> Result<Connection> {
-        ensure!(path.symlink_metadata()?.is_file(), "not a regular store");
-        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        // The default SQLite handler backs off to 100 ms even when competing
-        // writers commit in microseconds. Retry short bursts promptly, then
-        // sleep longer for sustained contention. Never spin or retry a whole
-        // transaction: SQLite still decides whether a lock can be retried.
-        let mut started = std::time::Instant::now();
-        db.busy_handler(Some(move |attempt: i32| {
-            if attempt == 0 {
-                started = std::time::Instant::now();
-            }
-            let left = Duration::from_secs(15).saturating_sub(started.elapsed());
-            if left.is_zero() {
-                return false;
-            }
-            let delay = match attempt {
-                0..=31 => Duration::from_micros(250),
-                32..=63 => Duration::from_millis(1),
-                _ => Duration::from_millis(10),
+            let genesis = Tip {
+                head,
+                generation: 0,
             };
-            std::thread::sleep(delay.min(left));
-            true
-        }))?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        Ok(db)
+            for name in ["main", "work"] {
+                tx.insert("refs", &[name], &genesis)?;
+            }
+            tx.commit()
+        })?;
+        Self::open(path)
     }
-    fn load(db: Connection) -> Result<Self> {
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(
-            version == 2,
-            "unsupported store format: expected v2 with history provenance"
-        );
-        let actor = db.query_row("SELECT actor FROM identity", [], |r| r.get(0))?;
-        crate::cert::install(&db)?;
-        // Additive v2 extension. Receipts and refs share one transaction.
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS submissions(
-                target TEXT NOT NULL, request TEXT NOT NULL, payload TEXT NOT NULL,
-                adopted TEXT, PRIMARY KEY(target,request));
-             CREATE INDEX IF NOT EXISTS pending_submissions ON submissions(target) WHERE adopted IS NULL;"
-        )?;
-        Ok(Self {
+    fn load(db: Db, actor: Id) -> Self {
+        Self {
             hub_guard: Cell::new(None),
             closure_limit: crate::sync::MAX_OBJECTS,
             last_changes: Cell::new(db.total_changes()),
@@ -242,20 +181,25 @@ impl Repo {
             prepare: Default::default(),
             stats: Cell::default(),
             ancestry: Default::default(),
-        })
+        }
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::load(Self::connect(path.as_ref())?)
+        let db = Db::published(path.as_ref())?;
+        let actor = db.required::<String>("meta", &["actor"])?;
+        ensure!(
+            actor.len() == 32 && actor.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid actor"
+        );
+        Ok(Self::load(db, actor))
     }
-    // Never bootstrap this from a possibly partial legacy replica: a
-    // missing commit may already have been delivered by another sender.
+    /// Publish a consistent copy at a new path using the current synchronous
+    /// WAL format. The source keeps its format; the copy does not maintain
+    /// the older sync-floor sidecar or detect whole-batch tail loss via it.
+    pub fn checkpoint(&self, path: &Path) -> Result<()> {
+        self.db.checkpoint(path)
+    }
     pub(crate) fn tracks_delivery(&self) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='mark_unattributed')
-             AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_deliveries')",
-            [],
-            |row| row.get(0),
-        )?)
+        self.db.required("meta", &["delivery"])
     }
     pub fn take_stats(&self) -> Stats {
         let mut stats = self.stats.take();
@@ -270,13 +214,11 @@ impl Repo {
     }
     pub(crate) fn write(&self) -> Result<Transaction<'_>> {
         let start = std::time::Instant::now();
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let tx = self.db.transaction()?;
         if let Some(revision) = self.hub_guard.get() {
             crate::hub::check_revision(self, revision)?;
         }
-        let mut stats = self.stats.get();
-        stats.lock_wait_us += start.elapsed().as_micros() as u64;
-        self.stats.set(stats);
+        self.count(|s| s.lock_wait_us += start.elapsed().as_micros() as u64);
         Ok(tx)
     }
     pub(crate) fn put(&self, kind: &str, body: &[u8]) -> Result<Id> {
@@ -286,51 +228,30 @@ impl Repo {
         Ok(id)
     }
     fn insert(&self, kind: &str, id: &str, body: &[u8]) -> Result<()> {
-        let mut statement = self.db.prepare_cached(INSERT_OBJECT)?;
-        self.insert_with(&mut statement, kind, id, body)
-    }
-    fn insert_with(
-        &self,
-        statement: &mut rusqlite::Statement<'_>,
-        kind: &str,
-        id: &str,
-        body: &[u8],
-    ) -> Result<()> {
-        let count = statement.execute(params![id, kind, body])?;
-        if count == 0 {
-            // A duplicate is safe only if the old bytes still match their address.
+        if !self.db.insert_object(id, kind, body)? {
             ensure!(self.get(kind, id)? == body, "object mismatch");
         } else {
-            let mut stats = self.stats.get();
-            stats.object_bytes_written += body.len() as u64;
-            if kind == NODE {
-                stats.node_writes += 1;
-            }
-            if kind == BLOB {
-                stats.blob_bytes_written += body.len() as u64;
-            }
-            self.stats.set(stats);
+            self.count(|stats| {
+                stats.object_bytes_written += body.len() as u64;
+                if kind == NODE {
+                    stats.node_writes += 1;
+                }
+                if kind == BLOB {
+                    stats.blob_bytes_written += body.len() as u64;
+                }
+            });
         }
         Ok(())
     }
     pub(crate) fn get(&self, kind: &str, id: &str) -> Result<Vec<u8>> {
-        let bytes: Vec<u8> = self
+        let (actual, bytes) = self
             .db
-            .prepare_cached("SELECT data FROM objects WHERE id=? AND kind=? AND length(data)<=?")?
-            .query_row(params![id, kind, MAX_BYTES as i64], |r| r.get(0))
-            .optional()?
-            .ok_or_else(|| -> anyhow::Error {
-                // Do not advertise an oversized or wrongly typed object as
-                // resumable absence. The ordinary success path is unchanged.
-                match self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)",
-                    [id],
-                    |row| row.get::<_, bool>(0),
-                ) {
-                    Ok(false) => crate::gap::Missing::new(kind, id).into(),
-                    _ => anyhow::anyhow!("invalid stored {kind}: {id}"),
-                }
-            })?;
+            .object(id)?
+            .ok_or_else(|| crate::gap::Missing::new(kind, id))?;
+        ensure!(
+            kind == actual && bytes.len() <= MAX_BYTES,
+            "invalid stored {kind}: {id}"
+        );
         ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
         let mut stats = self.stats.get();
         #[cfg(feature = "hub-trials")]
@@ -356,33 +277,27 @@ impl Repo {
     }
     pub fn tip(&self, name: &str) -> Result<Tip> {
         self.db
-            .prepare_cached("SELECT head,generation FROM refs WHERE name=?")?
-            .query_row([name], |r| {
-                Ok(Tip {
-                    head: r.get(0)?,
-                    generation: r.get(1)?,
-                })
-            })
+            .required("refs", &[name])
             .with_context(|| format!("unknown ref: {name}"))
     }
     pub fn branch(&self, name: &str, head: &str) -> Result<Tip> {
         crate::check_path(name)?;
+        let tx = self.write()?;
         self.commit(head)?;
-        self.db
-            .execute("INSERT INTO refs VALUES(?,?,0)", params![name, head])?;
-        Ok(Tip {
+        let tip = Tip {
             head: head.to_owned(),
             generation: 0,
-        })
+        };
+        tx.insert("refs", &[name], &tip)?;
+        tx.commit()?;
+        Ok(tip)
     }
     pub(crate) fn replay(&self, actor: &str, request: &str, payload: &str) -> Result<Option<Tip>> {
         crate::check_path(request)?;
-        let row: Option<(String, String)> = self
+        if let Some((old, result)) = self
             .db
-            .prepare_cached("SELECT payload,result FROM operations WHERE actor=? AND request=?")?
-            .query_row(params![actor, request], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        if let Some((old, result)) = row {
+            .get::<(String, String)>("operations", &[actor, request])?
+        {
             ensure!(old == payload, "request ID reused with another payload");
             return Ok(Some(serde_json::from_str(&result)?));
         }
@@ -395,27 +310,24 @@ impl Repo {
         payload: &str,
         result: &Tip,
     ) -> Result<()> {
-        self.db
-            .prepare_cached("INSERT INTO operations VALUES(?,?,?,?)")?
-            .execute(params![
-                actor,
-                request,
-                payload,
-                serde_json::to_string(result)?
-            ])?;
-        Ok(())
+        ensure!(!self.db.is_autocommit(), "missing transaction");
+        self.db.insert(
+            "operations",
+            &[actor, request],
+            &(payload, serde_json::to_string(result)?),
+        )
     }
-    // Only called under a write transaction, together with the operation receipt.
     pub(crate) fn advance(&self, name: &str, expected: &Tip, head: &str) -> Result<Tip> {
         ensure!(!self.db.is_autocommit(), "missing transaction");
-        let changed = self
-            .db
-            .prepare_cached(
-                "UPDATE refs SET head=?, generation=generation+1
-             WHERE name=? AND head=? AND generation=?",
-            )?
-            .execute(params![head, name, expected.head, expected.generation])?;
-        ensure!(changed == 1, "stale tip: {name}");
-        self.tip(name)
+        ensure!(&self.tip(name)? == expected, "stale tip: {name}");
+        let tip = Tip {
+            head: head.into(),
+            generation: expected
+                .generation
+                .checked_add(1)
+                .context("generation overflow")?,
+        };
+        self.db.put("refs", &[name], &tip)?;
+        Ok(tip)
     }
 }

@@ -1,9 +1,11 @@
 //! P8/P9 terminal-to-hub experiment. Keep inventory, audits and recovery
 //! outside normal operation timings. No network or physical I/O is inferred.
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OpenFlags};
+#[path = "common/size.rs"]
+mod size;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use size::size;
 use std::{collections::BTreeMap, path::Path, time::Instant};
 use tabula_rasa::{Change, Discovery, Edit, File, Repo, Tip};
 
@@ -24,30 +26,19 @@ fn files(entries: &[(&str, &str)]) -> Inputs {
         .map(|(p, s)| (p.to_string(), File::plain(s.as_bytes().to_vec())))
         .collect()
 }
-fn inventory(path: &Path) -> Result<Value> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+fn inventory(repo: &Repo, path: &Path) -> Result<Value> {
+    let (objects, bound) = repo.diagnostic_inventory()?;
     let mut result = BTreeMap::new();
-    let mut q = db.prepare("SELECT kind,count(*),sum(length(data)) FROM objects GROUP BY kind")?;
-    let mut rows = q.query([])?;
-    while let Some(row) = rows.next()? {
-        result.insert(
-            row.get::<_, String>(0)?,
-            [row.get::<_, i64>(1)?, row.get::<_, i64>(2)?],
-        );
+    for (kind, bytes) in objects.into_values() {
+        let counts = result.entry(kind).or_insert([0_i64; 2]);
+        counts[0] += 1;
+        counts[1] += bytes;
     }
-    let bound: i64 = db.query_row("SELECT n FROM object_bound", [], |r| r.get(0))?;
     ensure!(
         bound == result.values().map(|v| v[0]).sum::<i64>(),
         "temporary objects removed"
     );
-    Ok(json!({"objects":result,"store_bytes":size(path),"inserts":bound}))
-}
-fn size(path: &Path) -> u64 {
-    ["", "-wal", "-shm"]
-        .iter()
-        .filter_map(|suffix| std::fs::metadata(format!("{}{suffix}", path.display())).ok())
-        .map(|m| m.len())
-        .sum()
+    Ok(json!({"objects":result,"store_bytes":size(path)?,"inserts":bound}))
 }
 fn section<T: serde::Serialize>(
     r: &Repo,
@@ -142,15 +133,15 @@ fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool
     let mut output = json!({"mode":mode,"n":n,"large":large,"h":h,"steps":steps,"amend":amend,
         "basis":{"us":start.elapsed().as_micros(),"hub":hub.take_stats(),"head":base.head}});
     ensure!(adopted.head == base.head, "unexpected basis");
-    let mut hub_peak = size(&root.join("hub"));
-    drop(Repo::init(root.join("c"))?);
-    let c = inventory(&root.join("c"))?;
+    let mut hub_peak = size(&root.join("hub"))?;
+    let offline = Repo::init(root.join("c"))?;
+    let c = inventory(&offline, &root.join("c"))?;
     let mut originals = vec![];
     output["c"] = c.clone();
     for who in ["a", "b"] {
         let db = root.join(who);
         let dev = Repo::init(&db)?;
-        let mut log = json!({"empty":inventory(&db)?});
+        let mut log = json!({"empty":inventory(&dev, &db)?});
         section(&hub, &dev, &mut log, "fetch", || {
             if who == "b" {
                 dev.fetch_paths(&hub, &base.head, &["peer".into()])?;
@@ -173,10 +164,10 @@ fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool
         section(&hub, &dev, &mut log, "branch", || {
             dev.branch("job", &base.head)
         })?;
-        log["initial"] = inventory(&db)?;
+        log["initial"] = inventory(&dev, &db)?;
         let mut tip = base.clone();
         let mut records = vec![];
-        let mut peak = size(&db);
+        let mut peak = size(&db)?;
         for i in 1..=if who == "a" { steps } else { 1 } {
             let key = format!("{who}-{i}");
             let patch = if who == "a" {
@@ -195,7 +186,7 @@ fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool
                 put(&dev, "job", &key, &patch)
             })?;
             records.push(row["put"].take());
-            peak = peak.max(size(&db));
+            peak = peak.max(size(&db)?);
             ensure!(dev.commit(&tip.head)?.parents == [parent], "wrong parent");
             expected.extend(patch);
             originals.push((tip.head.clone(), dev.commit(&tip.head)?));
@@ -215,8 +206,8 @@ fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool
             })?;
             originals.push((tip.head.clone(), dev.commit(&tip.head)?));
         }
-        log["record_peak"] = json!(peak.max(size(&db)));
-        log["offline"] = inventory(&db)?;
+        log["record_peak"] = json!(peak.max(size(&db)?));
+        log["offline"] = inventory(&dev, &db)?;
         output[who] = log;
     }
     // A is disconnected until B is durable on main.
@@ -237,7 +228,7 @@ fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool
                         "unexpected publication"
                     );
                     ensure!(
-                        inventory(&db)?["objects"] == report["offline"]["objects"],
+                        inventory(&terminal, &db)?["objects"] == report["offline"]["objects"],
                         "partial fill"
                     );
                     output["failed"] = json!("b.fill");
@@ -245,7 +236,7 @@ fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool
                 }
                 other => ensure!(other?.complete, "incomplete basis"),
             }
-            report["ready"] = inventory(&db)?;
+            report["ready"] = inventory(&terminal, &db)?;
             let transfer = section(&hub, &terminal, report, "transfer", || {
                 hub.sync_from(&terminal, &head.head, id, None)
             })?;
@@ -256,17 +247,17 @@ fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool
             })?;
             ensure!(transfer.complete && !transfer.replay, "incomplete series");
         }
-        hub_peak = hub_peak.max(size(&root.join("hub")));
+        hub_peak = hub_peak.max(size(&root.join("hub"))?);
         ensure!(hub.tip("main")? == previous, "transfer published");
         let result = section(&hub, &terminal, report, "publication", || {
             accept(&hub, &head, id)
         })?;
-        hub_peak = hub_peak.max(size(&root.join("hub")));
+        hub_peak = hub_peak.max(size(&root.join("hub"))?);
         ensure!(
             hub.status("main", id)?.unwrap().adopted == Some(result.clone()),
             "wrong receipt"
         );
-        report["end"] = inventory(&db)?;
+        report["end"] = inventory(&terminal, &db)?;
         if mode == "p9" {
             ensure!(
                 report["offline"]["objects"] == report["end"]["objects"]
@@ -284,7 +275,10 @@ fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool
     }
     output["hub_peak"] = json!(hub_peak);
     let tip = hub.tip("main")?;
-    ensure!(inventory(&root.join("c"))? == c, "offline C changed");
+    ensure!(
+        inventory(&offline, &root.join("c"))?["objects"] == c["objects"],
+        "offline C changed"
+    );
     let snapshot = hub.commit(&tip.head)?;
     ensure!(
         snapshot.parents
@@ -308,13 +302,13 @@ fn trial(mode: &str, n: usize, large: usize, h: usize, steps: usize, amend: bool
         // bundle automatically. No terminal database can be consulted here.
         ensure!(mode == "p9", "local archive is not a P8 operation");
         for terminal in ["a", "b"] {
-            std::fs::remove_file(root.join(terminal))?;
+            std::fs::remove_dir_all(root.join(terminal))?;
         }
         let path = root.join("archive");
         hub.take_stats();
         let start = Instant::now();
         let objects = hub.archive_local(&tip.head, &path)?;
-        output["archive"] = json!({"us":start.elapsed().as_micros(),"objects":objects,"hub":hub.take_stats(),"bytes":size(&path)});
+        output["archive"] = json!({"us":start.elapsed().as_micros(),"objects":objects,"hub":hub.take_stats(),"bytes":size(&path)?});
         drop(hub);
         let fresh = Repo::open(path)?;
         ensure!(

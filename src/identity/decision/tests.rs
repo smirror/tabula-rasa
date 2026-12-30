@@ -41,7 +41,7 @@ fn restart_and_extension_stop_at_a_proven_parent() -> Result<()> {
     assert_eq!(r.take_stats().commit_reads, 2);
     assert_eq!(r.file_identity(&next.head, "a")?.lineage.len(), 11);
     assert_ne!(compare(&r, &next.head, "b")?, id);
-    r.db.execute("UPDATE object_bound SET n=65537", [])?;
+    r.db.put("meta", &["bound"], &65537)?;
     r.take_stats();
     assert_eq!(r.decision_file_id(&next.head, "a")?, id);
     assert!(r.take_stats().commit_reads >= 11);
@@ -59,12 +59,12 @@ fn misplaced_proof_cannot_revive_an_earlier_incarnation() -> Result<()> {
     let new = record(&r, "work", "second", put("a", 1))?.head;
     let current = compare(&r, &new, "a")?;
     assert_ne!(original, current);
-    assert_eq!(r.db.execute(
-        "UPDATE decision_file_v2 SET (file_id,birth,bytes,binding) =
-        (SELECT file_id,birth,bytes,binding FROM decision_file_v2 WHERE version=?1 AND path='a')
-        WHERE version=?2 AND path='a' AND epoch=(SELECT epoch FROM decision_file_v2 WHERE version=?1 AND path='a')",
-        [&old, &new],
-    )?, 1);
+    let prior =
+        r.db.required::<super::CachedProof>("decision_file_v2", &[&old, "a"])?;
+    let latest =
+        r.db.required::<super::CachedProof>("decision_file_v2", &[&new, "a"])?;
+    assert_eq!(prior.0, latest.0);
+    r.db.put("decision_file_v2", &[&new, "a"], &prior)?;
     drop(r);
     let r = Repo::open(&db)?;
     r.take_stats();
@@ -86,16 +86,8 @@ fn old_unbound_proofs_are_not_upgraded_on_reopen() -> Result<()> {
     let new = record(&r, "work", "second", put("a", 1))?.head;
     let current = r.file_identity(&new, "a")?.file_id;
     assert_ne!(current, former);
-    r.db.execute_batch(
-        "CREATE TABLE decision_file_v1(
-            version TEXT NOT NULL, path TEXT NOT NULL, epoch INTEGER NOT NULL,
-            file_id TEXT NOT NULL, birth TEXT NOT NULL, bytes INTEGER NOT NULL,
-            PRIMARY KEY(version,path)) WITHOUT ROWID;",
-    )?;
-    r.db.execute(
-        "INSERT INTO decision_file_v1 VALUES(?,'a',?,?,?,1024)",
-        rusqlite::params![new, r.epoch()?, former, old],
-    )?;
+    let unbound = (r.epoch()?, former, old, 1024u32);
+    r.db.insert("decision_file_v1", &[&new, "a"], &unbound)?;
     drop(r);
     let r = Repo::open(&path)?;
     r.take_stats();
@@ -104,14 +96,13 @@ fn old_unbound_proofs_are_not_upgraded_on_reopen() -> Result<()> {
     r.take_stats();
     assert_eq!(r.decision_file_id(&new, "a")?, current);
     assert_eq!(r.take_stats().commit_reads, 0);
-    let retained: String =
-        r.db.query_row("SELECT file_id FROM decision_file_v1", [], |row| row.get(0))?;
-    assert_eq!(retained, former);
+    let retained: (i64, Id, Id, u32) = r.db.required("decision_file_v1", &[&new, "a"])?;
+    assert_eq!(retained, unbound);
     Ok(())
 }
 
 #[test]
-fn replacement_by_rowid_cannot_preserve_cached_identity() -> Result<()> {
+fn replacement_by_id_cannot_preserve_cached_identity() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let r = Repo::init(tmp.path().join("repo"))?;
     let first = record(&r, "work", "create", put("a", 0))?;
@@ -120,15 +111,7 @@ fn replacement_by_rowid_cannot_preserve_cached_identity() -> Result<()> {
     r.require_complete(&head)?;
     compare(&r, &head, "a")?;
     let before = r.epoch()?;
-    r.db.execute_batch("PRAGMA recursive_triggers=OFF;")?;
-    assert_eq!(
-        r.db.execute(
-            "INSERT OR REPLACE INTO objects(rowid,id,kind,data)
-         SELECT rowid,'new-id','blob',x'00' FROM objects WHERE id=?",
-            [&old],
-        )?,
-        1
-    );
+    r.db.replace_object(&old, "blob", &[0])?;
     assert!(r.epoch()? > before);
     assert!(r.decision_file_id(&head, "a").is_err());
     assert!(r.file_identity(&head, "a").is_err());
@@ -149,7 +132,7 @@ fn ancestor_loss_restore_and_corruption_invalidate_even_the_same_head() -> Resul
     let epoch = r.epoch()?;
     let (proof, _) = r.ordinary_id(&head, "a", epoch)?.unwrap();
     tx.commit()?;
-    r.db.execute("DELETE FROM objects WHERE id=?", [&old])?;
+    assert!(r.db.remove_object(&old)?);
     let missing = r.decision_file_id(&head, "a").unwrap_err();
     assert!(missing.is::<crate::gap::Missing>());
     assert_eq!(
@@ -162,7 +145,7 @@ fn ancestor_loss_restore_and_corruption_invalidate_even_the_same_head() -> Resul
     r.take_stats();
     assert_eq!(r.decision_file_id(&head, "a")?, id);
     assert!(r.take_stats().commit_reads > 0);
-    r.db.execute("UPDATE objects SET data=x'00' WHERE id=?", [&old])?;
+    r.db.replace_object(&old, NODE, &[0])?;
     assert!(r.file_identity(&head, "a").is_err());
     assert!(r.decision_file_id(&head, "a").is_err());
     assert!(r.db.is_autocommit());
@@ -176,7 +159,7 @@ fn nested_lookup_cannot_publish_or_end_the_callers_transaction() -> Result<()> {
     let head = record(&r, "work", "create", put("a", 0))?.head;
     let id = compare(&r, &head, "a")?;
     let tx = r.write()?;
-    tx.execute("DELETE FROM objects WHERE id=?", [&head])?;
+    assert!(tx.remove_object(&head)?);
     assert!(r.file_identity(&head, "a").is_err());
     assert!(r.decision_file_id(&head, "a").is_err());
     assert!(!r.db.is_autocommit());
@@ -220,7 +203,9 @@ fn merges_recreation_moves_and_sparse_intents_match_full_trace() -> Result<()> {
     sparse.fetch_identity(&r, &rewritten.head, "b")?;
     assert_eq!(compare(&sparse, &rewritten.head, "b")?, replacement);
     let epoch = sparse.epoch()?;
-    sparse.db.execute("DELETE FROM identity_intents", [])?;
+    for (key, _) in sparse.db.scan::<String>("identity_intents", &[])? {
+        sparse.db.delete("identity_intents", &[&key[0]])?;
+    }
     assert_eq!(sparse.epoch()?, epoch);
     assert!(sparse.file_identity(&rewritten.head, "b").is_err());
     assert!(sparse.decision_file_id(&rewritten.head, "b").is_err());

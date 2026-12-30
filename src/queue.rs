@@ -4,7 +4,6 @@ use crate::{
     resolve::{Combination, Review, Ticket},
 };
 use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,7 +48,7 @@ pub struct Batch {
     #[serde(skip)]
     pub(crate) answer_stages: Vec<AnswerStage>,
     pub deferred: Vec<String>,
-    /// Pending payloads decoded by the inbox scan, not SQLite page visits.
+    /// Pending submission payloads decoded, not storage records scanned.
     #[serde(skip)]
     pub rows_decoded: usize,
     /// Submissions passed to the merge comparison (including ready work).
@@ -60,17 +59,26 @@ pub struct Batch {
     pub rows_suppressed: usize,
 }
 
+type Receipt = (String, Option<String>, i64);
+
+struct Pending {
+    request: String,
+    payload: String,
+    sequence: i64,
+}
+
+impl Pending {
+    fn decode(self) -> Result<Submission> {
+        let item: Submission = serde_json::from_str(&self.payload)?;
+        ensure!(item.request == self.request, "submission key mismatch");
+        Ok(item)
+    }
+}
+
 impl Repo {
     pub fn status(&self, target: &str, request: &str) -> Result<Option<SubmissionStatus>> {
-        let row: Option<(String, Option<String>)> = self
-            .db
-            .query_row(
-                "SELECT payload,adopted FROM submissions WHERE target=? AND request=?",
-                [target, request],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        row.map(|(data, published)| {
+        let row = self.db.get::<Receipt>("submissions", &[target, request])?;
+        row.map(|(data, published, _)| {
             Ok(SubmissionStatus {
                 target: target.into(),
                 submission: serde_json::from_str(&data)?,
@@ -132,10 +140,18 @@ impl Repo {
                 stack.extend(dep.submission.after);
             }
         }
-        self.db.execute(
-            "INSERT INTO submissions(target,request,payload) VALUES(?,?,?)",
-            params![target, request, serde_json::to_string(&entry)?],
+        let sequence = tx
+            .get::<i64>("meta", &["submission_seq"])?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("submission sequence exhausted"))?;
+        tx.put("meta", &["submission_seq"], &sequence)?;
+        tx.insert(
+            "submissions",
+            &[target, request],
+            &(serde_json::to_string(&entry)?, None::<String>, sequence),
         )?;
+        tx.insert("pending_submissions", &[target, request], &sequence)?;
         if self.hub_guard.get().is_some() {
             // Only a genuinely new receipt gets ownership. In particular, a
             // replay of a legacy local name can never be claimed remotely.
@@ -165,11 +181,12 @@ impl Repo {
     /// the target pinned even when another integrator wins during preparation.
     pub fn batch(&self, target: &str, limit: usize) -> Result<Batch> {
         ensure!((1..=256).contains(&limit), "batch size must be 1..256");
+        // Pin the index scan and primary lookups against concurrent adoption.
+        let tx = self.db.unchecked_transaction()?;
         let expected = self.tip(target)?;
-        let mut q = self.db.prepare(
-            "SELECT payload FROM submissions WHERE target=? AND adopted IS NULL ORDER BY rowid",
-        )?;
-        let todo = Self::decode_pending(q.query([target])?)?;
+        let pending = self.pending(target)?;
+        tx.commit()?;
+        let todo = Self::decode_pending(pending)?;
         self.pick_batch(target, limit, expected, todo, None)
     }
 
@@ -181,28 +198,31 @@ impl Repo {
         ensure!((1..=256).contains(&limit), "batch size must be 1..256");
         #[cfg(feature = "hub-trials")]
         let tickets = self.prepare.phase("tickets");
+        let tx = self.db.unchecked_transaction()?;
         let expected = self.tip("main")?;
-        let mut q = self.db.prepare(
-            "SELECT s.payload, h.owner FROM submissions s JOIN hub_owners h ON h.request=s.request AND h.payload=s.payload
-             WHERE s.target='main' AND s.adopted IS NULL ORDER BY s.rowid",
-        )?;
-        let mut rows = q.query([])?;
         let mut todo = Vec::new();
-        while let Some(row) = rows.next()? {
+        for row in self.pending("main")? {
+            let Some((owner, payload)) =
+                tx.get::<(String, String)>("hub_owners", &[&row.request])?
+            else {
+                continue;
+            };
+            if payload != row.payload {
+                continue;
+            }
             #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.rows += 1);
             #[cfg(feature = "hub-trials")]
             let auth = self.prepare.phase("authorization");
-            if session.allows(&row.get::<_, String>(1)?, "submit") {
+            if session.allows(&owner, "submit") {
                 #[cfg(feature = "hub-trials")]
                 drop(auth);
                 #[cfg(feature = "hub-trials")]
                 self.prepare.count(|c| c.authorized += 1);
-                todo.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+                todo.push(row.decode()?);
             }
         }
-        drop(rows);
-        drop(q);
+        tx.commit()?;
         #[cfg(feature = "hub-trials")]
         drop(tickets);
         self.pick_batch("main", limit, expected, todo, None)
@@ -212,12 +232,37 @@ impl Repo {
         self.pick_batch("main", 1, self.tip("main")?, vec![item], None)
     }
 
-    fn decode_pending(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Submission>> {
-        let mut todo = Vec::new();
-        while let Some(row) = rows.next()? {
-            todo.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    // Keep payloads opaque until ownership and ready-cache filtering are done.
+    fn pending(&self, target: &str) -> Result<Vec<Pending>> {
+        let mut pending = Vec::new();
+        for (mut key, indexed) in self.db.scan::<i64>("pending_submissions", &[target])? {
+            ensure!(key.len() == 2, "invalid pending submission key");
+            let request = key.remove(1);
+            let (payload, adopted, sequence) = self
+                .db
+                .required::<Receipt>("submissions", &[target, &request])?;
+            ensure!(
+                adopted.is_none() && sequence == indexed,
+                "inconsistent pending submission"
+            );
+            pending.push(Pending {
+                request,
+                payload,
+                sequence,
+            });
         }
-        Ok(todo)
+        pending.sort_unstable_by_key(|row| row.sequence);
+        ensure!(
+            pending
+                .windows(2)
+                .all(|pair| pair[0].sequence != pair[1].sequence),
+            "duplicate pending submission sequence"
+        );
+        Ok(pending)
+    }
+
+    fn decode_pending(rows: impl IntoIterator<Item = Pending>) -> Result<Vec<Submission>> {
+        rows.into_iter().map(Pending::decode).collect()
     }
 
     fn pick_batch(
@@ -370,8 +415,25 @@ impl Repo {
                     "unpublished dependency"
                 );
             }
-            let changed=self.db.execute("UPDATE submissions SET adopted=? WHERE target=? AND request=? AND payload=? AND adopted IS NULL",params![serde_json::to_string(tip)?,c.target,item.request,serde_json::to_string(item)?])?;
-            ensure!(changed == 1, "stale submission");
+            let key = [c.target.as_str(), item.request.as_str()];
+            let Some((payload, None, sequence)) = self.db.get::<Receipt>("submissions", &key)?
+            else {
+                anyhow::bail!("stale submission");
+            };
+            ensure!(payload == serde_json::to_string(item)?, "stale submission");
+            ensure!(
+                self.db.required::<i64>("pending_submissions", &key)? == sequence,
+                "inconsistent pending submission"
+            );
+            self.db.put(
+                "submissions",
+                &key,
+                &(payload, Some(serde_json::to_string(tip)?), sequence),
+            )?;
+            ensure!(
+                self.db.delete("pending_submissions", &key)?,
+                "missing pending submission"
+            );
         }
         Ok(())
     }
@@ -382,6 +444,63 @@ pub(crate) fn stop(stage: &str) {
     if std::env::var("TABULA_QUEUE_STOP").as_deref() == Ok(stage) {
         std::process::exit(82);
     }
+}
+
+#[test]
+fn receipt_order_survives_replay_rollback_and_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("repo");
+    let r = Repo::init(&path)?;
+    let head = r.tip("work")?.head;
+    r.submit("main", &head, "z", &[])?;
+    let first = r.db.required::<i64>("meta", &["submission_seq"])?;
+    r.submit("main", &head, "z", &[])?;
+    r.db.fail_next("pending_submissions");
+    assert!(r.submit("main", &head, "a", &[]).is_err());
+    drop(r);
+    let r = Repo::open(path)?;
+    assert!(r.status("main", "a")?.is_none());
+    assert_eq!(r.db.required::<i64>("meta", &["submission_seq"])?, first);
+    r.submit("main", &head, "a", &[])?;
+    assert_eq!(
+        r.db.required::<i64>("meta", &["submission_seq"])?,
+        first + 1
+    );
+    assert_eq!(r.batch("main", 2)?.included, ["z", "a"]);
+    assert_eq!(r.ready_batch("main", 2)?.included, ["z", "a"]);
+    Ok(())
+}
+
+#[test]
+fn pending_index_excludes_adopted_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("repo");
+    let r = Repo::init(&path)?;
+    let head = r.tip("work")?.head;
+    r.submit("main", &head, "old", &[])?;
+    r.submit("main", &head, "next", &[])?;
+    let proof = r.verify(
+        &r.batch("main", 1)?.candidate.unwrap(),
+        &[],
+        &["/usr/bin/true".into()],
+    )?;
+    r.db.fail_next("pending_submissions");
+    assert!(r.adopt(&proof, "publish").is_err());
+    assert_eq!(r.batch("main", 2)?.included, ["old", "next"]);
+    let tip = r.adopt(&proof, "publish")?;
+    drop(r);
+
+    let r = Repo::open(path)?;
+    assert_eq!(r.submit("main", &head, "old", &[])?.adopted, Some(tip));
+    let key = ["main", "old"];
+    assert!(!r.db.contains("pending_submissions", &key)?);
+    // A scan of primary history would try to deserialize this receipt.
+    r.db.put("submissions", &key, "not a receipt")?;
+    assert_eq!(r.batch("main", 2)?.included, ["next"]);
+    assert_eq!(r.ready_batch("main", 2)?.included, ["next"]);
+    r.db.put("pending_submissions", &["main", "next"], &0_i64)?;
+    assert!(r.batch("main", 2).is_err());
+    Ok(())
 }
 
 #[test]

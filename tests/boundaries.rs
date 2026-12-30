@@ -1,6 +1,5 @@
 use anyhow::Result;
 use std::{
-    io::Cursor,
     sync::{Arc, Barrier},
     time::Instant,
 };
@@ -93,28 +92,6 @@ fn confirmation_is_not_portable_across_replicas() -> Result<()> {
     let p = a.confirm("work", vec![Put("x".into(), file)])?;
     assert!(b.record(&p, &[], "r", "", |_| panic!()).is_err());
     assert_eq!(b.tip("work")?, p.expected);
-    Ok(())
-}
-
-#[test]
-fn reject_bad_formats_and_oversize_inputs() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let db = tmp.path().join("db");
-    let repo = Repo::init(&db)?;
-    let tip = repo.tip("work")?;
-    for header in [b"TABULA02\xff\xff\xff\xff", b"TABULA99\x00\x00\x00\x00"] {
-        assert!(repo.receive(Cursor::new(header), "bad").is_err());
-    }
-    let f = File::plain(vec![0; 16 * 1024 * 1024 + 1]);
-    assert!(repo.confirm("work", vec![Put("large".into(), f)]).is_err());
-    assert!(
-        repo.confirm("work", vec![Put("a".repeat(241), File::plain(vec![]))])
-            .is_err()
-    );
-    assert_eq!(repo.tip("work")?, tip);
-    drop(repo);
-    rusqlite::Connection::open(&db)?.pragma_update(None, "user_version", 999)?;
-    assert!(Repo::open(&db).is_err());
     Ok(())
 }
 

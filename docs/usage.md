@@ -4,7 +4,9 @@
 
 ## ビルドと準備
 
-Unix 環境で Rust stable、Cargo、SQLite と AWS-LC のビルドに必要な C コンパイラなどを用意します。インストールする場合はソースのルートで `cargo install --locked --path .` を実行し、Cargo の `bin` ディレクトリを `PATH` に加えます。
+macOS / Linux で Rust stable、Cargo、C/C++ コンパイラ、libclang、AWS-LC のビルド環境を用意します。libclang が自動検出されない場合は `LIBCLANG_PATH` にそのディレクトリを指定します。インストールする場合はソースのルートで `cargo install --locked --path .` を実行し、Cargo の `bin` ディレクトリを `PATH` に加えます。
+
+`--db` には単一ファイルではなく、ローカルの RocksDB ディレクトリを指定します。`init` は既存の親ディレクトリの下に未使用の名前で [v3（`sync-wal`）](rocksdb-format.md) の DB を作ります。SQLite ファイルはそのまま開けません。[SQLite v2 からの移行手順](migrate-v2.md)を参照してください。
 
 以下はインストールせずに試す手順です。JSON の読み取りに `jq` を使います。ソースのルートから同じ Bash セッションで順に実行し、エラーが出たらその段階で止めてください。実験用のデータだけを使います。
 
@@ -13,8 +15,8 @@ cargo build --locked --release --bin tabula-rasa
 trasa="$PWD/target/release/tabula-rasa"
 demo=$(mktemp -d) && cd "$demo"
 pwd
-hub() { "$trasa" --db hub.db "$@"; }
-dev() { "$trasa" --db dev.db "$@"; }
+hub() { "$trasa" --db hub.rocks "$@"; }
+dev() { "$trasa" --db dev.rocks "$@"; }
 hub init
 dev init --terminal
 ```
@@ -43,13 +45,13 @@ hub show "$base"
 `fetch-paths` は指定した版の対象パスに必要な索引と本文だけを取得します。`branch` でその版から作業を始め、`view` でまだ存在しないディレクトリに展開します。
 
 ```bash
-dev fetch-paths hub.db "$base" docs/guide.md docs/news.md
+dev fetch-paths hub.rocks "$base" docs/guide.md docs/news.md
 dev branch revise "$base"
 dev view revise edit docs/guide.md docs/news.md > view.json
 gen=$(jq -er .pinned.generation view.json)
 test ! -e edit/notes.txt
 
-# ここから記録と差分確認までは hub.db が不要
+# ここから記録と差分確認までは hub.rocks が不要
 printf 'Hello, world!\n' > edit/docs/guide.md
 printf 'Ready\n' > edit/docs/news.md
 dev work-status "$base" edit docs/guide.md docs/news.md --text
@@ -62,14 +64,14 @@ dev diff "$base" "$rev" docs/guide.md docs/news.md --text
 
 ## ファイルの履歴をたどる
 
-再び `hub.db` が読める場所で、基点以前の履歴を補います。編集後の版はすでに端末にあるので、そこから親をたどれます。
+再び `hub.rocks` が読める場所で、基点以前の履歴を補います。編集後の版はすでに端末にあるので、そこから親をたどれます。
 
 ```bash
-dev fetch-history hub.db "$base" docs/guide.md --depth 8
+dev fetch-history hub.rocks "$base" docs/guide.md --depth 8
 dev file-log "$rev" docs/guide.md --depth 8
 ```
 
-`events` の `parent.id` と `version.id` が変更前後の版です。`next` があれば、その `id` と `path` から続きを調べます。`fetch-history` は本文を取得しません。古い版の `diff --text` に本文が足りないときは、対象の版ごとに `dev fetch-body hub.db "$base" docs/guide.md` のように補います。
+`events` の `parent.id` と `version.id` が変更前後の版です。`next` があれば、その `id` と `path` から続きを調べます。`fetch-history` は本文を取得しません。古い版の `diff --text` に本文が足りないときは、対象の版ごとに `dev fetch-body hub.rocks "$base" docs/guide.md` のように補います。
 
 ## 差分を戻す・中断から再開する
 
@@ -77,7 +79,7 @@ dev file-log "$rev" docs/guide.md --depth 8
 
 ```bash
 # 新しい本文を 1 件に制限。この例では complete:false で非ゼロ終了する
-hub sync-since dev.db "$base" "$rev" pull-1 --max-blobs 1 > pause.json ||
+hub sync-since dev.rocks "$base" "$rev" pull-1 --max-blobs 1 > pause.json ||
   jq -e '.complete == false' pause.json
 cat pause.json
 ```
@@ -85,7 +87,7 @@ cat pause.json
 `complete: false` による中断なら、同じ DB・基点・版・要求 ID で上限を外して再開します。別のエラーなら原因を確認してから再試行します。
 
 ```bash
-hub sync-since dev.db "$base" "$rev" pull-1
+hub sync-since dev.rocks "$base" "$rev" pull-1
 hub tip main
 ```
 
@@ -126,7 +128,7 @@ published=$(hub tip main | jq -er .head)
 
 ```bash
 hub send "$published" release.bundle
-copydb() { "$trasa" --db copy.db "$@"; }
+copydb() { "$trasa" --db copy.rocks "$@"; }
 copydb init
 copydb receive release.bundle receive-1
 copydb audit "$published"
@@ -149,9 +151,9 @@ cat original/docs/guide.md
 
 | 目的 | 操作と注意点 |
 |---|---|
-| 参照先の文書も取得する | `dev discover hub.db HEAD docs docs/guide.md`。指定した版で `docs` の範囲内のリンクと `deps.list` を調べます。一般のビルド依存関係を解決する機能ではありません。 |
+| 参照先の文書も取得する | `dev discover hub.rocks HEAD docs docs/guide.md`。指定した版で `docs` の範囲内のリンクと `deps.list` を調べます。一般のビルド依存関係を解決する機能ではありません。 |
 | 確認と記録をまとめる | `dev record-fast TASK HEAD GENERATION edit REQUEST '説明' docs/guide.md`。確認票を別に保存せず、指定した変更をその場で記録します。 |
-| 同名ファイルの由来を区別する | `dev file-id HEAD docs/guide.md`。来歴が足りなければ、その版を持つ DB から `dev fetch-identity hub.db HEAD docs/guide.md` で補います。 |
+| 同名ファイルの由来を区別する | `dev file-id HEAD docs/guide.md`。来歴が足りなければ、その版を持つ DB から `dev fetch-identity hub.rocks HEAD docs/guide.md` で補います。 |
 | メッセージを直す | `dev rewrite TASK HEAD GENERATION REQUEST amend '新しい説明'`。旧版は残ります。`dev successors HEAD` で後継を確認します。 |
 | 一つの記録を分ける・まとめる | 同じ `rewrite` の末尾を `split docs/guide.md` または `squash '説明'` にします。対象は単一親の作業先端です。分割では移動の両端を分けず、両方の版に変更を残します。 |
 | 直前の履歴編集を取り消す | 新しい先端と世代を取得し、別の要求 ID で `dev rewrite TASK HEAD GENERATION REQUEST undo ORIGINAL_REQUEST` を実行します。他の作業の履歴は動きません。 |

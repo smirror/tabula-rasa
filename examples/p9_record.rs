@@ -4,14 +4,14 @@
 //! stdout: JSONL. W independent partial replicas, one closed loop per replica.
 //! Only the hub retains history. Each worker fetches K paths at its tip once.
 //! elapsed_us: first work::read through durable reply, excluding editor writes.
-//! record_us includes reread_us, lock_wait_us and SQLite VFS writes/syncs.
+//! record_us includes reread_us, lock_wait_us and synchronous storage writes.
 //! P9 fuses confirmation into record_us (see stats.record_prepare_us).
 #[path = "common/meters.rs"]
 mod meters;
 
 use anyhow::{Result, ensure};
 use clap::{Parser, ValueEnum};
-use meters::{cpu_ns, vfs};
+use meters::cpu_ns;
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -100,7 +100,6 @@ struct Sample {
     cpu_us: Option<u64>,
     stages: Stages,
     stats: Stats,
-    io: vfs::Io,
     reply: Result<Tip>,
 }
 
@@ -166,7 +165,6 @@ impl Worker {
             let edited = self.edit(i, &mut stages);
             stages.edit_us = edit.elapsed().as_micros();
             repo.take_stats();
-            vfs::take();
             // Even an editor error must not strand the other workers.
             if i == 0 {
                 gate.wait();
@@ -184,7 +182,6 @@ impl Worker {
                 cpu_us,
                 stages,
                 stats: repo.take_stats(),
-                io: vfs::take(),
                 reply,
             });
             if failed {
@@ -260,7 +257,7 @@ fn trial(cell: &Cell, trial: usize, root: &Path, source: &Repo, base: &str) -> R
             let gate = &gate;
             handles.push(scope.spawn(move || {
                 let rows = worker.run(&repo, cell, gate);
-                // Delay connection close (and checkpoint) until everyone finishes.
+                // Delay store close until everyone finishes.
                 (repo, worker, rows)
             }));
         }
@@ -290,7 +287,7 @@ fn trial(cell: &Cell, trial: usize, root: &Path, source: &Repo, base: &str) -> R
                 "worker_store":cell.worker_store,"request":row.request,
                 "trial":trial,"who":worker.who,"i":i,"first":i==0,"start_us":(row.begin-first).as_micros(),
                 "elapsed_us":(row.end-row.begin).as_micros(),"cpu_us":row.cpu_us,"cpu_scope":"thread",
-                "stages":row.stages,"stats":row.stats,"sqlite_vfs":row.io,"error":error})
+                "stages":row.stages,"stats":row.stats,"error":error})
             );
         }
         if let Err(e) = worker.verify(base, &rows) {
@@ -303,7 +300,7 @@ fn trial(cell: &Cell, trial: usize, root: &Path, source: &Repo, base: &str) -> R
         "hub_history":HISTORY,"fetched_versions":1,"setup_us":setup_us,
         "wall_us":(last-first).as_micros(),"completed":completed,"failed":failures,
         "skipped":cell.w*cell.rounds-completed-failures,"verification_errors":errors,
-        "io_scope":"work::read and editor payloads; SQLite xRead/xWrite requests and xSync, not OS calls or device IO"})
+        "io_scope":"work::read and editor payloads; storage engine IO not measured"})
     );
     ensure!(
         completed == cell.w * cell.rounds && errors.is_empty(),
@@ -322,7 +319,6 @@ fn main() -> Result<()> {
             && cell.trials > 0,
         "invalid cell or repetition count"
     );
-    vfs::install()?;
     fs::create_dir_all("target/p9")?;
     let tmp = tempfile::Builder::new()
         .prefix(&format!("record-{}-", std::process::id()))
@@ -344,7 +340,7 @@ fn main() -> Result<()> {
     println!(
         "{}",
         json!({"op":"seed","cell":cell,"worker_store":cell.worker_store,"base":base,
-            "hub_history":HISTORY,"elapsed_us":start.elapsed().as_micros(),"sqlite":rusqlite::version(),
+            "hub_history":HISTORY,"elapsed_us":start.elapsed().as_micros(),"storage":"rocksdb",
             "os":std::env::consts::OS,"arch":std::env::consts::ARCH,"revision_label":std::env::var("P9_REVISION").ok()})
     );
     for i in 1..=cell.trials {

@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
+use rocksdb::{DB, IteratorMode, Options};
 use serde_json::Value;
 use std::{path::Path, process::Command};
 use tabula_rasa::{Change, ContentDelta, Edit, File, Repo, Tip};
@@ -77,6 +77,8 @@ fn history_cli_fetches_no_blobs_and_offline_text_needs_only_two_bodies() -> Resu
     );
     assert!(local.commit(&first.head).is_err());
     assert!(local.file_log(&last.head, "b", 4).is_err());
+    drop(local);
+    drop(hub);
     let next = cli(
         root,
         &["fetch-history", "hub", &moved.head, "b", "--depth", "2"],
@@ -84,19 +86,30 @@ fn history_cli_fetches_no_blobs_and_offline_text_needs_only_two_bodies() -> Resu
     assert_eq!(next["events"][0]["parent"]["path"], "a");
     assert_eq!(next["events"][0]["version"]["path"], "b");
     assert_eq!(next["events"][1]["operation"], "seed");
-    let db = Connection::open(root.join("local"))?;
-    let count = || {
-        db.query_row("SELECT count(*) FROM objects WHERE kind='blob'", [], |r| {
-            r.get::<_, i64>(0)
-        })
+    let storage = || -> Result<(usize, usize)> {
+        let db = DB::open_for_read_only(&Options::default(), root.join("local"), false)?;
+        let (mut blobs, mut metadata) = (0, 0);
+        for entry in db.iterator(IteratorMode::Start) {
+            let (key, value) = entry?;
+            if !key.starts_with(b"objects\0") {
+                continue;
+            }
+            if value.starts_with(b"blob\0") {
+                blobs += 1;
+            }
+            if let Some(data) = value
+                .strip_prefix(b"commit\0")
+                .or_else(|| value.strip_prefix(b"node\0"))
+            {
+                metadata += data.len();
+            }
+        }
+        Ok((blobs, metadata))
     };
-    assert_eq!(count()?, 0);
-    let stored: i64 = db.query_row(
-        "SELECT sum(length(data)) FROM objects WHERE kind IN ('commit','node')",
-        [],
-        |r| r.get(0),
-    )?;
+    let (blobs, stored) = storage()?;
+    assert_eq!(blobs, 0);
     eprintln!("4k after both pages: {stored} bytes of metadata including init");
+    let local = Repo::open(root.join("local"))?;
     assert!(local.index(&last.head).is_err());
     assert!(local.diff(&first.head, &last.head, &[], false).is_err());
     assert!(
@@ -104,16 +117,16 @@ fn history_cli_fetches_no_blobs_and_offline_text_needs_only_two_bodies() -> Resu
             .diff(&moved.head, &edit.head, &["b".into()], true)
             .is_err()
     );
+    drop(local);
     let meta = cli(root, &["diff", &moved.head, &edit.head])?;
     assert!(meta["b"].get("content").is_none());
     assert_ne!(meta["b"]["before"], meta["b"]["after"]);
-    assert_eq!(count()?, 0);
+    assert_eq!(storage()?.0, 0);
     for id in [&moved.head, &edit.head] {
         cli(root, &["fetch-body", "hub", id, "b"])?;
     }
-    assert_eq!(count()?, 2);
-    drop(hub);
-    std::fs::remove_file(root.join("hub"))?;
+    assert_eq!(storage()?.0, 2);
+    std::fs::remove_dir_all(root.join("hub"))?;
     let log = cli(root, &["file-log", &last.head, "b"])?;
     assert_eq!(log["events"].as_array().unwrap().len(), 3);
     assert_eq!(log["events"][2]["version"]["id"], first.head);
@@ -122,6 +135,7 @@ fn history_cli_fetches_no_blobs_and_offline_text_needs_only_two_bodies() -> Resu
         diff["b"]["content"],
         serde_json::json!({"kind":"text","line":2,"removed":"旧\n","added":"新\n"})
     );
+    let local = Repo::open(root.join("local"))?;
     assert_eq!(local.tip("work")?, original);
     assert_eq!(local.tip("main")?, original);
     Ok(())
@@ -148,6 +162,7 @@ fn working_status_is_scoped_and_never_converts_an_omitted_file_to_a_delete() -> 
     for (p, s) in [("a", "aa"), ("b", "new"), ("d", "new")] {
         std::fs::write(view.join(p), s)?;
     }
+    drop(repo);
     let status = cli(
         root,
         &[
@@ -170,6 +185,7 @@ fn working_status_is_scoped_and_never_converts_an_omitted_file_to_a_delete() -> 
     assert_eq!(status["d"]["state"], "added");
     assert_eq!(status["unknown"]["state"], "absent");
     assert!(status.get("private").is_none());
+    let repo = Repo::open(root.join("local"))?;
     assert_eq!(repo.tip("work")?, before);
     assert_eq!(repo.read(&before.head, "c")?.data, b"cc");
     assert!(!view.join("c").exists());
@@ -293,36 +309,5 @@ fn merge_walk_keeps_both_parent_comparisons_and_visits_common_parent_once() -> R
             .submit("main", &edited.head, "not-complete", &[])
             .is_err()
     );
-    Ok(())
-}
-
-#[test]
-fn failed_fetch_never_leaves_partial_metadata_or_treats_damage_as_a_delete() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let hub = Repo::init(tmp.path().join("hub"))?;
-    let base = save(&hub, "work", "base", vec![put("x", "1")])?;
-    let tip = save(&hub, "work", "next", vec![put("x", "2")])?;
-    let local = Repo::init(tmp.path().join("local"))?;
-    let db = Connection::open(tmp.path().join("local"))?;
-    db.execute_batch("CREATE TRIGGER stop BEFORE INSERT ON objects WHEN NEW.kind='commit' BEGIN SELECT RAISE(ABORT,'stop'); END;")?;
-    assert!(local.fetch_history(&hub, &tip.head, "x", 2).is_err());
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM objects", [], |r| r.get::<_, i64>(0))?,
-        2
-    );
-    db.execute_batch("DROP TRIGGER stop")?;
-    local.fetch_history(&hub, &tip.head, "x", 2)?;
-    let root = local.commit(&base.head)?.snapshot;
-    assert_eq!(
-        db.execute("UPDATE objects SET data=x'ff' WHERE id=?", [&root])?,
-        1
-    );
-    assert!(local.file_log(&tip.head, "x", 2).is_err());
-    assert!(
-        local
-            .diff(&base.head, &tip.head, &["x".into()], false)
-            .is_err()
-    );
-    assert!(local.fetch_history(&hub, &tip.head, "x", 2).is_err());
     Ok(())
 }

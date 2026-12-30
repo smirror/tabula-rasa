@@ -6,16 +6,17 @@
 mod fixture;
 #[path = "common/meters.rs"]
 mod meters;
+#[path = "common/size.rs"]
+mod size;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use fixture::{Fixture, Replies};
-use meters::{cpu_ns, vfs};
+use meters::cpu_ns;
 use serde::Serialize;
 use serde_json::json;
 use std::{
     fs,
-    io::ErrorKind,
     path::Path,
     sync::mpsc::{self, Sender},
     thread,
@@ -39,7 +40,6 @@ struct Stage {
     start_ns: u64,
     wall_ns: u64,
     cpu_ns: Option<u64>,
-    sqlite_vfs: vfs::Io,
     // Logical calls, not device I/O: reads, read bytes, writes, write bytes, syncs.
     append_io: [u64; 5],
 }
@@ -56,7 +56,6 @@ impl Trace {
         rev: u64,
         work: impl FnOnce() -> Result<T>,
     ) -> Result<(T, &mut Stage)> {
-        vfs::take();
         let cpu = cpu_ns();
         let start = Instant::now();
         let value = work().with_context(|| format!("{op} at {rev}"))?;
@@ -68,7 +67,6 @@ impl Trace {
             start_ns: (start - self.epoch).as_nanos() as u64,
             wall_ns,
             cpu_ns,
-            sqlite_vfs: vfs::take(),
             append_io: [0; 5],
         });
         Ok((value, self.stages.last_mut().unwrap()))
@@ -121,29 +119,21 @@ impl Trace {
 
 #[derive(Serialize)]
 struct Sizes {
-    db: u64,
-    wal: u64,
-    shm: u64,
+    rocksdb: u64,
     append: u64,
 }
 
 fn sizes(path: &Path, mode: &str) -> Result<Sizes> {
-    let sidecar = |suffix: &str| -> Result<u64> {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        match fs::metadata(name) {
-            Ok(meta) => Ok(meta.len()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
-            Err(e) => Err(e.into()),
+    Ok(if mode == "append" {
+        Sizes {
+            rocksdb: 0,
+            append: fs::metadata(path)?.len(),
         }
-    };
-    let len = fs::metadata(path)?.len();
-    let (db, append) = if mode == "append" { (0, len) } else { (len, 0) };
-    Ok(Sizes {
-        db,
-        wal: sidecar("-wal")?,
-        shm: sidecar("-shm")?,
-        append,
+    } else {
+        Sizes {
+            rocksdb: size::size(path)?,
+            append: 0,
+        }
     })
 }
 
@@ -297,7 +287,6 @@ fn main() -> Result<()> {
             && (1..=16).contains(&cell.width),
         "expected N=3..4000, HISTORY=1..128, WIDTH=1..16"
     );
-    vfs::install()?;
     let tmp = tempfile::tempdir()?;
     let fixture = &Fixture::new(cell.n, cell.history);
     let epoch = Instant::now();

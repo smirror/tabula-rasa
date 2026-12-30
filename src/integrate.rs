@@ -5,7 +5,6 @@ use crate::{
     work,
 };
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -32,12 +31,9 @@ pub struct Candidate {
     pub submissions: Vec<crate::Submission>,
 }
 
-const CHECK_ATTEMPTS: &str = "CREATE TABLE IF NOT EXISTS check_attempts(candidate TEXT PRIMARY KEY, attempt INTEGER NOT NULL) WITHOUT ROWID;";
-
-// Local bookkeeping only, never a grant. A NULL binding remembers loss of
+// Local bookkeeping only, never a grant. An empty binding remembers loss of
 // an older proof whose bytes were already unavailable on the first read.
-const PROOF_ATTEMPTS: &str = "CREATE TABLE IF NOT EXISTS proof_attempts(
-    proof TEXT PRIMARY KEY, candidate TEXT, attempt INTEGER) WITHOUT ROWID;";
+type ProofAttempt = (Option<Id>, Option<i64>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verification {
@@ -66,10 +62,7 @@ fn unversioned_proof_is_readable_but_cannot_start_a_new_publication() -> Result<
     let candidate = repo.propose("main", &initial.head)?;
     let snapshot = repo.commit(&initial.head)?.snapshot;
     let legacy=repo.put_json(VERIFIED,&serde_json::json!({"candidate":candidate,"snapshot":snapshot,"inputs":[],"absent":[],"command":["/usr/bin/true"]}))?;
-    repo.db
-        .execute_batch("CREATE TABLE failed_checks(candidate TEXT PRIMARY KEY,inputs TEXT)")?;
-    repo.db
-        .execute("INSERT INTO failed_checks VALUES(?,'[]')", [&candidate])?;
+    repo.db.insert("failed_checks", &[&candidate], &"[]")?;
     assert_eq!(repo.verification(&legacy)?.attempt, 0);
     let error = repo.adopt(&legacy, "publish").unwrap_err();
     assert!(
@@ -383,60 +376,45 @@ impl Repo {
     pub(crate) fn save_verification(&self, v: &Verification) -> Result<Id> {
         ensure!(!self.db.is_autocommit(), "missing transaction");
         let id = self.put_json(VERIFIED, v)?;
-        self.db.execute_batch(PROOF_ATTEMPTS)?;
         // Only actual verification may replace an earlier miss for a not-yet
         // issued ID. Restoring object bytes cannot do so.
-        self.db.execute(
-            "INSERT OR REPLACE INTO proof_attempts VALUES(?,?,?)",
-            params![id, v.candidate, v.attempt],
-        )?;
+        self.db
+            .put("proof_attempts", &[&id], &(&v.candidate, v.attempt))?;
         Ok(id)
     }
     // Backfill pre-index successes under the caller's evidence read lock.
     // Return false if this exact proof was already observed unreadable.
     pub(crate) fn bind_verification(&self, id: &str, v: &Verification) -> Result<bool> {
-        self.db.execute_batch(PROOF_ATTEMPTS)?;
-        self.db.execute(
-            "INSERT OR IGNORE INTO proof_attempts VALUES(?,?,?)",
-            params![id, v.candidate, v.attempt],
-        )?;
-        Ok(self.db.query_row(
-            "SELECT candidate IS NOT NULL FROM proof_attempts WHERE proof=?",
-            [id],
-            |r| r.get(0),
-        )?)
+        if let Some((candidate, _)) = self.db.get::<ProofAttempt>("proof_attempts", &[id])? {
+            return Ok(candidate.is_some());
+        }
+        self.db
+            .insert("proof_attempts", &[id], &(&v.candidate, v.attempt))?;
+        Ok(true)
     }
     fn retire_attempt(&self, candidate: &str, attempt: i64) -> Result<()> {
-        if self.db.table_exists(None, "check_attempts")? {
-            self.db.execute(
-                "UPDATE check_attempts SET attempt=attempt+1 WHERE candidate=? AND attempt=?",
-                (candidate, attempt),
-            )?;
+        if self.db.get::<i64>("check_attempts", &[candidate])? == Some(attempt) {
+            let next = attempt
+                .checked_add(1)
+                .context("verification attempts exhausted")?;
+            self.db.put("check_attempts", &[candidate], &next)?;
         }
         Ok(())
     }
     pub(crate) fn retire_proof(&self, id: &str) -> Result<()> {
         ensure!(!self.db.is_autocommit(), "missing transaction");
-        self.db.execute_batch(PROOF_ATTEMPTS)?;
-        let mut bound: Option<(Id, i64)> = self.db.query_row(
-            "SELECT candidate,attempt FROM proof_attempts WHERE proof=? AND candidate IS NOT NULL",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?;
-        if bound.is_none() && self.db.table_exists(None, "hub_attempts")? {
-            bound = self.db.query_row(
-                "SELECT candidate,attempt FROM hub_attempts WHERE proof=? AND attempt IS NOT NULL",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            ).optional()?;
-        }
+        let local = self.db.get::<ProofAttempt>("proof_attempts", &[id])?;
+        let bound = match &local {
+            Some((Some(candidate), attempt)) => {
+                Some((candidate.clone(), attempt.context("missing proof attempt")?))
+            }
+            _ => self.hub_proof_attempt(id)?,
+        };
         if let Some((candidate, attempt)) = bound {
             self.retire_attempt(&candidate, attempt)?;
-        } else if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            self.db.execute(
-                "INSERT OR IGNORE INTO proof_attempts(proof) VALUES(?)",
-                [id],
-            )?;
+        } else if local.is_none() && id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.db
+                .insert("proof_attempts", &[id], &ProofAttempt::default())?;
         }
         Ok(())
     }
@@ -471,19 +449,21 @@ impl Repo {
         // Persist invalidation *before* invoking the command. No writer lock
         // spans execution. A later check may supersede a slow earlier one.
         let tx = self.write()?;
-        self.db.execute_batch(CHECK_ATTEMPTS)?;
-        let attempt=self.db.query_row(
-            "INSERT INTO check_attempts VALUES(?,1) ON CONFLICT(candidate) DO UPDATE SET attempt=attempt+1 RETURNING attempt",
-            [id],|r|r.get(0),
-        )?;
+        let previous = tx.get::<i64>("check_attempts", &[id])?.unwrap_or_default();
+        let attempt = previous
+            .checked_add(1)
+            .context("verification attempts exhausted")?;
+        tx.put("check_attempts", &[id], &attempt)?;
         // A legacy gap before the first managed check had no attempt number.
         // Both local and managed starts fence every preceding attempt here.
         // Bound only that unknown gap; never clear a numbered invalidation.
-        if tx.table_exists(None, "hub_attempts")? {
-            tx.execute(
-                "UPDATE hub_attempts SET attempt=?-1 WHERE candidate=? AND incomplete=1
-                 AND proof IS NULL AND attempt IS NULL",
-                (attempt, id),
+        if let Some((None, None, generation, true)) =
+            tx.get::<crate::hub::HubAttempt>("hub_attempts", &[id])?
+        {
+            tx.put(
+                "hub_attempts",
+                &[id],
+                &(None::<Id>, Some(previous), generation, true),
             )?;
         }
         tx.commit()?;
@@ -505,11 +485,10 @@ impl Repo {
         // readable and adopted requests replayable, but demand a fresh proof
         // for any new publication, even if no attempt row exists yet.
         ensure!(expected > 0, "legacy verification; verify again");
-        let current: i64 = self.db.query_row(
-            "SELECT COALESCE((SELECT attempt FROM check_attempts WHERE candidate=?),0)",
-            [id],
-            |r| r.get(0),
-        )?;
+        let current = self
+            .db
+            .get::<i64>("check_attempts", &[id])?
+            .unwrap_or_default();
         ensure!(current == expected, "superseded verification; verify again");
         Ok(())
     }
@@ -647,10 +626,9 @@ impl Repo {
     ) -> Result<Tip> {
         let payload = format!("adopt:{proof}");
         let actor = self.publication_actor();
+        // An exact, already committed request returns its original result.
+        // Proof availability governs new publications, not receipt recovery.
         if let Some(t) = self.replay(actor, request, &payload)? {
-            if session.is_none() {
-                self.verification(proof)?;
-            }
             return Ok(t);
         }
         let (c, verification) = self.proof_evidence(session, "publish", proof)?;

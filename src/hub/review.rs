@@ -5,7 +5,6 @@ use super::{Policy, Session, parts};
 use crate::queue::AnswerStage;
 use crate::{Answer, Batch, Id, Repo, Submission, Verification, resolve::Ticket, store::digest};
 use anyhow::{Context, Result, ensure};
-use rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,11 +35,8 @@ pub(super) fn decode_answers(raw: &str) -> Result<(Vec<String>, Vec<AnswerStage>
 impl Repo {
     fn active_policy(&self) -> Result<Policy> {
         let revision = self.hub_guard.get().context("expected managed session")?;
-        let data: String = self.db.query_row(
-            "SELECT data FROM hub_policy WHERE target='main' AND revision=?",
-            [revision],
-            |r| r.get(0),
-        )?;
+        let (current, data): (i64, String) = self.db.required("hub_policy", &["main"])?;
+        ensure!(current == revision, "hub policy changed");
         Ok(serde_json::from_str(&data)?)
     }
     pub(crate) fn may_reuse_answer(&self, request: &str) -> Result<bool> {
@@ -250,12 +246,12 @@ impl Repo {
                 let [parent] = step.parents.as_slice() else {
                     break;
                 };
-                let owned: bool = self
+                let owned = self
                     .db
-                    .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM hub_deliveries WHERE version=? AND sender=?)",
-                    )?
-                    .query_row(params![version, sender], |row| row.get(0))?;
+                    .get::<Option<String>>("hub_deliveries", &[&version])?
+                    .flatten()
+                    .as_ref()
+                    == Some(&sender);
                 if !owned || step.origin != crate::Origin::Ordinary {
                     break;
                 }
@@ -297,9 +293,10 @@ impl Repo {
         for (request, mut scope) in scopes {
             scope.retain(|p| !ambiguous.contains(p));
             let scope = serde_json::to_string(&scope)?;
-            self.db.execute(
-                "INSERT OR REPLACE INTO hub_failures VALUES(?,?,?,?,?)",
-                params![id, rev, attempt, request, scope],
+            tx.put(
+                "hub_failures",
+                &[id, &rev.to_string(), request],
+                &(attempt, scope),
             )?;
         }
         tx.commit()?;
@@ -313,15 +310,23 @@ impl Repo {
     ) -> Result<Vec<(Id, BTreeSet<String>, i64)>> {
         let mut failures = Vec::new();
         let main = self.tip("main")?;
-        let mut q=self.db.prepare("SELECT candidate,scope,attempt FROM hub_failures WHERE request=? AND revision=? AND (?3 IS NULL OR candidate=?3) ORDER BY candidate")?;
-        let mut rows = q.query(params![request, s.revision, correction.map(|(id, _)| id)])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let attempt: i64 = row.get(2)?;
-            if self.check_attempt(&id, attempt).is_err() {
+        let revision = s.revision.to_string();
+        let prefix = correction.map(|(id, _)| id);
+        let mut rows = self
+            .db
+            .scan::<(i64, String)>("hub_failures", prefix.as_slice())?;
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, (attempt, scope)) in rows {
+            let [id, rev, owner_request] = key.as_slice() else {
+                anyhow::bail!("invalid failure key")
+            };
+            if rev != &revision || owner_request != request {
                 continue;
             }
-            let scope: BTreeSet<String> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            if self.check_attempt(id, attempt).is_err() {
+                continue;
+            }
+            let scope: BTreeSet<String> = serde_json::from_str(&scope)?;
             // A missing object must not turn an invalid correction into a
             // disclosure. Only the owner's current failure row binds scope.
             if let Some((_, answer)) = correction {
@@ -330,18 +335,16 @@ impl Repo {
                     "outside owner correction scope"
                 );
             }
-            match self.candidate(&id) {
-                Ok(c) if c.expected == main => failures.push((id, scope, attempt)),
+            match self.candidate(id) {
+                Ok(c) if c.expected == main => failures.push((id.clone(), scope, attempt)),
                 Ok(_) => continue,
                 Err(e) if e.is::<crate::gap::Missing>() => {
                     // Fence the policy, failed attempt and generation again
                     // before disclosing the owner's missing candidate ID.
                     let _tx = self.write()?;
-                    self.check_attempt(&id, attempt)?;
-                    self.candidate_answers(&id, s.revision)?;
-                    let generation = self
-                        .registered_generation(&id)?
-                        .context("unbound failure")?;
+                    self.check_attempt(id, attempt)?;
+                    self.candidate_answers(id, s.revision)?;
+                    let generation = self.registered_generation(id)?.context("unbound failure")?;
                     if generation != main.generation {
                         continue;
                     }
@@ -351,7 +354,7 @@ impl Repo {
                     } else {
                         "inspect"
                     };
-                    return Err(crate::gap::Need::for_operation(e, op, &id));
+                    return Err(crate::gap::Need::for_operation(e, op, id));
                 }
                 Err(e) => return Err(e),
             }

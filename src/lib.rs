@@ -1,8 +1,17 @@
 //! Contracts shared by the reference model and the persistent implementation.
+#[cfg(test)]
+extern crate self as tabula_rasa;
 mod cert;
 mod closed;
+mod diagnostics;
 mod diff;
 mod discovery;
+mod kv;
+mod migration;
+mod pins;
+#[cfg(test)]
+#[path = "../tests/internal/mod.rs"]
+mod storage_tests;
 pub use closed::{Checked, Rule};
 mod file_log;
 mod gap;

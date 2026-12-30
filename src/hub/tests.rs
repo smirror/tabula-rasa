@@ -141,7 +141,7 @@ fn overtaken_managed_rereads_cannot_retire_a_newer_success() -> Result<()> {
     let pending = r.start_check(id)?;
     let fresh = rpc('c', check)?;
     let saved = r.candidate(id)?;
-    r.db.execute("DELETE FROM objects WHERE id=?", [id])?;
+    assert!(r.db.remove_object(id)?);
     assert!(r.check_candidate(&op, id, pending).is_err());
     for action in ["retry", "reuse"] {
         let err = r
@@ -176,10 +176,8 @@ fn managed_start_scopes_only_an_unbound_legacy_gap() -> Result<()> {
         let batch = call(&path, 'c', json!({"op":"prepare","limit":1}))?;
         let id = batch["candidate"].as_str().unwrap();
         let old = r.verify_rule(id, &settings.rule, None)?.proof;
-        r.db.execute(
-            "UPDATE hub_attempts SET incomplete=1, attempt=? WHERE candidate=?",
-            params![marker, id],
-        )?;
+        let (proof, _, generation, _) = r.db.required::<HubAttempt>("hub_attempts", &[id])?;
+        r.db.put("hub_attempts", &[id], &(proof, marker, generation, true))?;
         if marker.is_none() {
             assert!(r.adopt(&old, "local").is_err());
         }
@@ -188,12 +186,9 @@ fn managed_start_scopes_only_an_unbound_legacy_gap() -> Result<()> {
         let managed = Repo::open(&path)?;
         let _session = Session::open(&managed, &"c".repeat(64))?;
         assert_eq!(managed.start_check(id)?, 2);
-        let retired: i64 = r.db.query_row(
-            "SELECT attempt FROM hub_attempts WHERE candidate=? AND incomplete=1 AND proof IS NULL",
-            [id],
-            |row| row.get(0),
-        )?;
-        assert_eq!(retired, expected);
+        let (proof, retired, _, incomplete) = r.db.required::<HubAttempt>("hub_attempts", &[id])?;
+        assert!(incomplete && proof.is_none());
+        assert_eq!(retired, Some(expected));
         assert!(r.adopt(&old, "local").is_err());
         r.require_intact_attempt(id, 2)?;
     }
@@ -216,36 +211,26 @@ fn invalidated_same_attempt_cannot_register_or_adopt_until_next_attempt() -> Res
         .unwrap()
         .to_owned();
     let saved = r.verify_rule(&cid, &settings.rule, None)?.proof;
-    let raw: Vec<u8> = r.db.query_row(
-        "SELECT data FROM objects WHERE id=? AND kind='candidate'",
-        [&cid],
-        |row| row.get(0),
-    )?;
-    r.db.execute(
-        "DELETE FROM objects WHERE id=? AND kind='candidate'",
-        [&cid],
-    )?;
+    let raw = r.get("candidate", &cid)?;
+    assert!(r.db.remove_object(&cid)?);
     assert!(rpc('c', json!({"op":"check","candidate":cid})).is_err());
-    r.db.execute(
-        "INSERT INTO objects VALUES(?,'candidate',?)",
-        params![cid, raw],
-    )?;
+    r.db.replace_object(&cid, "candidate", &raw)?;
     assert!(r.require_intact_attempt(&cid, 1).is_err());
     assert!(r.adopt(&saved, "local").is_err());
     let operator = Session::open(&r, &"c".repeat(64))?;
-    let rows = r.db.execute(
-        "INSERT INTO hub_attempts VALUES(?,?,?,?,0) ON CONFLICT(candidate) DO UPDATE SET
-         proof=excluded.proof, attempt=excluded.attempt, generation=excluded.generation, incomplete=0
-         WHERE hub_attempts.incomplete=0
-            OR (hub_attempts.attempt IS NOT NULL AND hub_attempts.attempt<excluded.attempt)",
-        params![cid, saved, 1_i64, r.tip("main")?.generation],
-    )?;
-    assert_eq!(rows, 0);
+    let tx = r.write()?;
+    assert!(
+        r.register_proof(&tx, &cid, &saved, 1, r.tip("main")?.generation, &operator)
+            .is_err()
+    );
+    tx.rollback()?;
     // Also verify local save fences if an in-flight attempt N is marked incomplete
     // without mutating objects (integrity_epoch unchanged).
-    r.db.execute(
-        "UPDATE hub_attempts SET attempt=3, incomplete=1 WHERE candidate=?",
-        [&cid],
+    let (proof, _, generation, _) = r.db.required::<HubAttempt>("hub_attempts", &[&cid])?;
+    r.db.put(
+        "hub_attempts",
+        &[&cid],
+        &(proof, Some(3_i64), generation, true),
     )?;
     assert!(r.verify_rule(&cid, &settings.rule, None).is_err());
     assert!(

@@ -1,5 +1,4 @@
 use anyhow::Result;
-use rusqlite::Connection;
 use tabula_rasa::{Change, File, Repo, Tip};
 
 fn seed(r: &Repo) -> Result<Tip> {
@@ -70,25 +69,29 @@ fn interrupted_sync_and_sparse_proofs_survive_compaction() -> Result<()> {
 }
 
 #[test]
-fn missing_data_or_unexpected_mutation_fails_closed() -> Result<()> {
+fn missing_data_or_interrupted_eviction_fails_closed() -> Result<()> {
     let d = tempfile::tempdir()?;
     let path = d.path().join("r");
     let r = Repo::init(&path)?;
     let head = seed(&r)?.head;
     r.submit("main", &head, "s", &[])?;
     let plan = r.gc_plan()?;
-    let db = Connection::open(&path)?;
-    db.execute_batch(
-        "CREATE TRIGGER gc_fault AFTER DELETE ON certified BEGIN DELETE FROM operations; END",
-    )?;
+    let operations = r.db.scan::<serde_json::Value>("operations", &[])?;
+    assert!(plan.certificates > 1);
+    r.db.fail_after("certified", 1);
     assert!(r.gc_apply(&plan.token).is_err());
     assert_eq!(r.gc_plan()?, plan);
-    db.execute_batch("DROP TRIGGER gc_fault; DELETE FROM objects WHERE kind='blob'")?;
+    assert_eq!(
+        r.db.scan::<serde_json::Value>("operations", &[])?,
+        operations
+    );
+    let blobs = r.db.object_ids(Some("blob"))?;
+    assert_eq!(blobs.len(), 1);
+    assert!(r.db.remove_object(&blobs[0])?);
     assert!(r.gc_plan().is_err());
     assert!(r.gc_apply(&plan.token).is_err());
     assert_eq!(
-        db.query_row("SELECT count(*) FROM certified", [], |row| row
-            .get::<_, i64>(0))?,
+        r.db.scan::<serde_json::Value>("certified", &[])?.len() as i64,
         plan.certificates
     );
     assert_eq!(r.tip("work")?.head, head);

@@ -2,11 +2,12 @@
 //! Nothing here certifies a blob, a rule, a presentation or an answer.
 use super::{COMMIT, Commit, FileCursor, Id, Origin, Repo, Walk, digest};
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
 
 // Keep in sync with file_log::Metadata::read.
 const MAX_METADATA: usize = 64 * 1024 * 1024;
+
+type CachedProof = (i64, Id, Id, u32, Id);
 
 struct Proof {
     file_id: Id,
@@ -54,23 +55,17 @@ impl Repo {
     fn publish_file_id(&self, head: &str, path: &str, epoch: i64, proof: &Proof) -> Result<()> {
         let writer = self.write()?;
         self.check_epoch(epoch)?;
-        writer.execute_batch(
-            "CREATE TABLE IF NOT EXISTS decision_file_v2(
-                version TEXT NOT NULL, path TEXT NOT NULL, epoch INTEGER NOT NULL,
-                file_id TEXT NOT NULL, birth TEXT NOT NULL, bytes INTEGER NOT NULL,
-                binding TEXT NOT NULL, PRIMARY KEY(version,path)) WITHOUT ROWID;",
-        )?;
-        writer
-            .prepare_cached("INSERT OR REPLACE INTO decision_file_v2 VALUES(?,?,?,?,?,?,?)")?
-            .execute(params![
-                head,
-                path,
+        writer.put(
+            "decision_file_v2",
+            &[head, path],
+            &(
                 epoch,
-                proof.file_id,
-                proof.birth,
+                &proof.file_id,
+                &proof.birth,
                 u32::try_from(proof.bytes)?,
-                proof.binding(head, path, epoch)?
-            ])?;
+                proof.binding(head, path, epoch)?,
+            ),
+        )?;
         writer.commit()?;
         Ok(())
     }
@@ -80,29 +75,9 @@ impl Repo {
     fn ordinary_id(&self, head: &str, path: &str, epoch: i64) -> Result<Option<(Proof, bool)>> {
         // One cursor per commit only for a same-path proof. Never substitute
         // the (larger) closure limit for the identity graph limit.
-        let bounded = self
-            .db
-            .prepare_cached("SELECT n BETWEEN 0 AND 65536 FROM object_bound WHERE singleton=1")?
-            .query_row([], |row| row.get::<_, bool>(0))
-            .optional()?;
-        if bounded != Some(true) {
+        if !matches!(self.db.get::<i64>("meta", &["bound"])?, Some(0..=65536)) {
             return Ok(None);
         }
-        let installed: bool = self
-            .db
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-             WHERE type='table' AND name='decision_file_v2')",
-            )?
-            .query_row([], |row| row.get(0))?;
-        let mut lookup = if installed {
-            Some(self.db.prepare_cached(
-                "SELECT file_id,birth,bytes,binding FROM decision_file_v2
-                 WHERE version=? AND path=? AND epoch=?",
-            )?)
-        } else {
-            None
-        };
         let mut walk = Walk::default();
         let mut active = HashSet::new();
         let mut done = HashSet::new();
@@ -118,20 +93,17 @@ impl Repo {
             if done.contains(&id) {
                 continue;
             }
-            let cached = if let Some(q) = &mut lookup {
-                q.query_row(params![id, path, epoch], |row| {
-                    let proof = Proof {
-                        file_id: row.get(0)?,
-                        birth: row.get(1)?,
-                        bytes: row.get::<_, u32>(2)? as usize,
-                    };
-                    Ok((proof, row.get::<_, String>(3)?))
-                })
-                .optional()?
-            } else {
-                None
-            };
-            let leaf = if let Some((proof, binding)) = cached {
+            let cached = self
+                .db
+                .get::<CachedProof>("decision_file_v2", &[&id, path])?;
+            let leaf = if let Some((saved_epoch, file_id, birth, size, binding)) = cached
+                && saved_epoch == epoch
+            {
+                let proof = Proof {
+                    file_id,
+                    birth,
+                    bytes: size as usize,
+                };
                 let birth = serde_json::to_vec(&(&proof.birth, path))?;
                 if !(1..=MAX_METADATA).contains(&proof.bytes)
                     || digest("file-id-v1", &birth) != proof.file_id

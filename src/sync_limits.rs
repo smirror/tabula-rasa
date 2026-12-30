@@ -28,20 +28,10 @@ fn admission_counts_the_whole_history_at_the_limit() -> Result<()> {
             let proof = r.verify(&c, &paths, &args)?;
             r.closure_limit = (count as i64 + offset) as usize;
             assert!(r.audit_full(&first.head).is_ok());
-            let other = rusqlite::Connection::open(&db)?;
+            let other = Repo::open(&db)?;
             match mutation {
-                "missing" => {
-                    assert_eq!(other.execute("DELETE FROM objects WHERE id=?", [old])?, 1);
-                }
-                "corrupt" => {
-                    assert_eq!(
-                        other.execute(
-                            "INSERT OR REPLACE INTO objects VALUES(?,'blob',x'fe')",
-                            [old]
-                        )?,
-                        1
-                    );
-                }
+                "missing" => assert!(other.db.remove_object(&old)?),
+                "corrupt" => other.db.replace_object(&old, "blob", &[0xfe])?,
                 _ => {}
             }
             let ok = mutation == "valid" && offset >= 0;

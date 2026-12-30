@@ -1,9 +1,9 @@
 //! Managed tickets pin the conditions shown to the owner. Only the decision
 //! keys (not the ticket, candidate or verification) can survive a new tip.
 use super::{Answer, ConflictPath, File, Id, Patch, Repo, Review, Ticket};
+use crate::kv::Transaction;
 use crate::store::{BLOB, digest};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -196,10 +196,6 @@ impl Repo {
                 "stale submission"
             );
         }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS hub_decisions(
-            comparison TEXT PRIMARY KEY, decision TEXT NOT NULL) WITHOUT ROWID;",
-        )?;
         Ok(tx)
     }
 
@@ -318,14 +314,7 @@ impl Repo {
     }
 
     fn decision_id(&self, key: &str) -> Result<Option<Id>> {
-        Ok(self
-            .db
-            .query_row(
-                "SELECT decision FROM hub_decisions WHERE comparison=?",
-                [key],
-                |r| r.get(0),
-            )
-            .optional()?)
+        self.db.get("hub_decisions", &[key])
     }
 
     fn group_answer(&self, key: &str, group: &Group) -> Result<Option<Patch>> {
@@ -434,16 +423,11 @@ impl Repo {
                 .map(|p| (p.clone(), patch[&p].clone()))
                 .collect();
             let id = self.put_json(DECISION, &(&key, &part))?;
-            self.db.execute(
-                "INSERT OR IGNORE INTO hub_decisions VALUES(?,?)",
-                params![key, id],
-            )?;
-            let old: Id = self.db.query_row(
-                "SELECT decision FROM hub_decisions WHERE comparison=?",
-                [&key],
-                |r| r.get(0),
-            )?;
-            ensure!(old == id, "conflict already answered differently");
+            if let Some(old) = self.decision_id(&key)? {
+                ensure!(old == id, "conflict already answered differently");
+            } else {
+                tx.insert("hub_decisions", &[&key], &id)?;
+            }
         }
         // A contradictory file/directory choice must not poison an immutable
         // key. Validate the proposed tree without creating a merge or candidate.
@@ -585,12 +569,19 @@ fn independent_path_and_move_into_a_directory_are_separate_decisions() -> Result
     );
     // Misplace the previous proof's payload in the new row. The old
     // answer must still be ineligible, even for identical file contents.
-    assert_eq!(admin.db.execute(
-        "UPDATE decision_file_v2 SET (file_id,birth,bytes) =
-        (SELECT file_id,birth,bytes FROM decision_file_v2 WHERE version=?1 AND path='x')
-        WHERE version=?2 AND path='x' AND epoch=(SELECT epoch FROM decision_file_v2 WHERE version=?1 AND path='x')",
-        [&left.head, &recreated.head],
-    )?, 1);
+    type FileProof = (i64, Id, Id, usize, Id);
+    let (epoch, file_id, birth, bytes, _) = admin
+        .db
+        .required::<FileProof>("decision_file_v2", &[&left.head, "x"])?;
+    let (current, _, _, _, binding) = admin
+        .db
+        .required::<FileProof>("decision_file_v2", &[&recreated.head, "x"])?;
+    assert_eq!(epoch, current);
+    admin.db.put(
+        "decision_file_v2",
+        &[&recreated.head, "x"],
+        &(epoch, file_id, birth, bytes, binding),
+    )?;
     let mut after_damage = prepare()?;
     assert!(after_damage.reused.is_empty());
     let still_pending = after_damage.details.remove(request).unwrap();
