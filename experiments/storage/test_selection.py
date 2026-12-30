@@ -13,6 +13,48 @@ else:
     import selection as s
 
 
+class StagedMatrixTest(unittest.TestCase):
+    def test_confirmed_phases(self):
+        groups = {"log-group", "fjall-group"}
+        base = {"sqlite", "sqlite-full", "rocksdb"}
+        self.assertEqual(set(s.phase_modes("sync")), set(s.MODES))
+        self.assertEqual(set(s.phase_modes("tune")), groups)
+        for phase in ("common", "scale"):
+            self.assertEqual(set(s.phase_modes(phase)), base | groups)
+            for mode in ("redb", "lmdb", "log", "fjall", "p20"):
+                with self.assertRaises(ValueError):
+                    s.phase_modes(phase, [mode])
+        for group in groups:
+            self.assertEqual(set(s.phase_modes("long", None, group)), base | {group})
+            with self.assertRaises(ValueError):
+                s.phase_modes("long", list(groups), group)
+        with self.assertRaises(ValueError):
+            s.phase_modes("long")
+        with self.assertRaises(ValueError):
+            s.phase_modes("scale", strong_finalist="log-group")
+
+    def test_cells_per_drive(self):
+        settings = {"fjall-group": [32, 100], "log-group": [16, 0]}
+        for phase, count in (("common", 150), ("scale", 120), ("long", 12)):
+            long = phase == "long"
+            args = SimpleNamespace(
+                phase=phase,
+                modes=s.phase_modes(phase, None, "fjall-group" if long else None),
+                layout=[False] if long else [False, True],
+                settings=Path("settings.json"),
+                width=None,
+            )
+            with patch.object(Path, "read_text", return_value=json.dumps(settings)):
+                cases = [spec for batch in s.trials(args) for spec in batch]
+            self.assertEqual(len(cases) * 3, count)
+            self.assertEqual(len({tuple(sorted(c.items())) for c in cases}), len(cases))
+            for spec in cases:
+                self.assertEqual(spec["steps"], 4096 if long else 448)
+                self.assertEqual(
+                    [spec["limit"], spec["wait_us"]], settings.get(spec["mode"], [1, 0])
+                )
+
+
 class SelectionTest(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(

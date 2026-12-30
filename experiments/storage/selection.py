@@ -32,6 +32,7 @@ MODES = [
     "lmdb",
 ]
 GROUPS = ("fjall-group", "log-group")
+FINALISTS = ("sqlite", "sqlite-full", *GROUPS, "rocksdb")
 WIDTHS = (1, 4, 8, 16, 32)
 ACTION_TIMEOUT = 3600  # Allow a full W32 stress cell, but bound stalled writers.
 LOCK = Path(__file__).with_name("Cargo.lock")
@@ -287,6 +288,29 @@ def collect(args, save):
     save({"event": "end", "finished": time.time()})
 
 
+def phase_modes(phase, modes=None, strong_finalist=None):
+    """Keep short controls intact. Only reduce the approved high-cost phases."""
+    if phase != "long" and strong_finalist is not None:
+        raise ValueError("--strong-finalist is only for long trials")
+    if phase == "long":
+        if strong_finalist not in GROUPS:
+            raise ValueError(
+                "select --strong-finalist from this device's common results"
+            )
+        allowed = ("sqlite", "sqlite-full", strong_finalist, "rocksdb")
+    elif phase in ("common", "scale"):
+        allowed = FINALISTS
+    elif phase == "tune":
+        allowed = GROUPS
+    else:
+        allowed = MODES
+    if modes is None:
+        return allowed
+    if not modes or len(set(modes)) != len(modes) or set(modes) - set(allowed):
+        raise ValueError(f"invalid {phase} slice; allowed modes: {', '.join(allowed)}")
+    return modes
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("bin", type=Path)
@@ -300,15 +324,27 @@ def main():
     p.add_argument(
         "--settings", type=Path, help="selected group settings: mode -> [limit,wait_us]"
     )
+    p.add_argument(
+        "--strong-finalist",
+        choices=GROUPS,
+        help="long only: this device's strong-sync candidate",
+    )
     args = p.parse_args()
-    args.modes = args.modes or (GROUPS if args.phase == "tune" else MODES)
+    try:
+        args.modes = phase_modes(args.phase, args.modes, args.strong_finalist)
+    except ValueError as error:
+        p.error(str(error))
+    if (
+        args.phase in ("common", "scale", "long")
+        and set(args.modes) & set(GROUPS)
+        and not args.settings
+    ):
+        p.error("group trials require this device's --settings")
     args.layout = {"both": [False, True], "shared": [False], "independent": [True]}[
         args.layout or ("shared" if args.phase in ("tune", "long") else "both")
     ]
-    if args.phase == "tune" and (
-        args.layout != [False] or set(args.modes) - set(GROUPS)
-    ):
-        p.error("tuning requires shared group writers")
+    if args.phase in ("tune", "long") and args.layout != [False]:
+        p.error(f"{args.phase} requires shared writers")
     if not list(trials(args)):
         p.error("no matching cells")
     with args.output.open("x") as f:
