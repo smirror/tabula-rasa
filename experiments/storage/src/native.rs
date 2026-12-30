@@ -34,6 +34,11 @@ impl Native {
                 let mut options = Options::default();
                 options.create_if_missing(true);
                 options.enable_statistics();
+                // Separate maintenance probe, never a replacement for default trials.
+                if option_env!("SELECTION_ROCKS_MAINTENANCE") == Some("1") {
+                    options.set_write_buffer_size(2 * 1024 * 1024);
+                    options.set_level_zero_file_num_compaction_trigger(4);
+                }
                 Engine::Rocks(DB::open(&options, path)?, options)
             }
             "lmdb" => {
