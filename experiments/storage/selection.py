@@ -215,7 +215,38 @@ def run(args, save, context):
                     context.update(action="measure")
                     with scratch() as cell:
                         os.link(Path(fixture) / "input", Path(cell) / "input")
-                        record = execute(args.bin, spec, "measure", cell)
+                        try:
+                            record = execute(args.bin, spec, "measure", cell)
+                        except subprocess.CalledProcessError as exc:
+                            # A contended SQLite control can hit its existing 15s
+                            # busy timeout. Preserve the failed attempt, never a rate.
+                            if not (
+                                args.phase in ("common", "long")
+                                and spec["mode"] in ("sqlite", "sqlite-full")
+                                and not spec["independent"]
+                                and spec["w"] > 1
+                                and exc.returncode == 1
+                                and isinstance(exc.stderr, str)
+                                and exc.stderr.strip().splitlines()
+                                == [
+                                    "Error: database is locked",
+                                    "",
+                                    "Caused by:",
+                                    "    Error code 5: database is locked",
+                                ]
+                            ):
+                                raise
+                            save(
+                                dict(
+                                    event="busy",
+                                    **context,
+                                    code=exc.returncode,
+                                    stderr=exc.stderr,
+                                    sha256=meta["sha256"],
+                                    wall_s=time.monotonic() - t,
+                                )
+                            )
+                            continue
                         context.update(action="audit", measure=record)
                         audit = execute(args.bin, spec, "audit", cell)
                         context.update(action="verify", audit=audit)

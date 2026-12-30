@@ -120,6 +120,29 @@ class SelectionTest(unittest.TestCase):
         json.dumps(row)
         return row
 
+    def test_measured_busy_is_missing_not_a_rate(self):
+        self.args.phase = "common"
+        self.args.width = 4
+        self.args.modes = ["sqlite-full"]
+        error = subprocess.CalledProcessError(
+            1,
+            ["measure"],
+            stderr="Error: database is locked\n\nCaused by:\n    Error code 5: database is locked\n",
+        )
+        self.responses["measure"] = error
+        s.collect(self.args, self.rows.append)
+        busy = [r for r in self.rows if r["event"] == "busy"]
+        self.assertEqual([r["round"] for r in busy], [1, 2, 3])
+        self.assertFalse(any(r["event"] == "cell" for r in self.rows))
+        self.assertTrue(
+            all("per_s" not in r and r["stderr"] == error.stderr for r in busy)
+        )
+        self.args.layout = [True]
+        self.failure("measure")
+        self.args.layout = [False]
+        error.stderr += "I/O failure"
+        self.failure("measure")
+
     def test_normal(self):
         s.collect(self.args, self.rows.append)
         self.assertEqual(
