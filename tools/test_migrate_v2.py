@@ -78,6 +78,8 @@ class Reader(unittest.TestCase):
                 self.assertEqual(
                     digest, hashlib.sha256(data).hexdigest().encode() + b"\n"
                 )
+                with self.assertRaisesRegex(ValueError, "legacy header mismatch"):
+                    v2.checked_stream(db, header, io.BytesIO(b" " + data), io.BytesIO())
                 for broken in [
                     data[:-1],
                     data + b"extra",
@@ -138,6 +140,22 @@ class Reader(unittest.TestCase):
             before = (src.read_bytes(), wal.read_bytes())
             with self.assertRaisesRegex(ValueError, "missing legacy export header"):
                 v2.migrate(src, dest, importer, "/usr/bin/true")
+            self.assertFalse(dest.exists())
+            self.assertEqual((src.read_bytes(), wal.read_bytes()), before)
+            # Simulate a legacy open changing a same-length blob. Neither the
+            # original nor the independent comparison snapshot may see the edit.
+            mutator = root / "mutating-reader"
+            mutator.write_text("""#!/usr/bin/env python3
+import os, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DROP TRIGGER invalidate_update")
+    db.execute("UPDATE objects SET data = zeroblob(length(data))")
+reader = os.environ["TABULA_V2_READER"]
+os.execl(reader, reader, sys.argv[1])
+""")
+            mutator.chmod(0o700)
+            with self.assertRaisesRegex(ValueError, "legacy export mismatch: objects"):
+                v2.migrate(src, dest, importer, mutator)
             self.assertFalse(dest.exists())
             self.assertEqual((src.read_bytes(), wal.read_bytes()), before)
             v2.migrate(src, dest, importer, reader)

@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from contextlib import closing
@@ -233,8 +234,11 @@ def checked_stream(db, header, stream, output):
     line = stream.readline(65536)
     require(line.endswith(b"\n"), "missing legacy export header")
     require(
-        json.dumps(json.loads(line), sort_keys=True)
-        == json.dumps(header, sort_keys=True),
+        line
+        == json.dumps(
+            header, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode()
+        + b"\n",
         "legacy header mismatch",
     )
     checksum.update(line)
@@ -281,6 +285,20 @@ def migrate(source, dest, importer, reader):
         "expected offline database without journal",
     )
     with tempfile.TemporaryDirectory() as tmp:
+        if reader is None:
+            reader = Path(tmp) / "tabula-v2-export"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    Path(__file__).resolve().with_name("build_v2_reader.py"),
+                    "--scratch",
+                    tmp,
+                    "--output",
+                    reader,
+                ],
+                check=True,
+            )
         copy = Path(tmp) / "snapshot"
         shutil.copyfile(source, copy)
         wal_bytes = 0
@@ -311,11 +329,12 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("dest", type=Path)
     parser.add_argument(
-        "--reader", required=True, help="isolated b9f5377 tabula-v2-export binary"
+        "--reader",
+        help="reuse a trusted b9f5377 tabula-v2-export (default: build the pinned archive privately)",
     )
     parser.add_argument("--importer", default="tabula-import")
     args = parser.parse_args()
     try:
         migrate(args.source, args.dest, args.importer, args.reader)
-    except (ValueError, OSError, sqlite3.Error) as error:
+    except (ValueError, OSError, sqlite3.Error, subprocess.CalledProcessError) as error:
         parser.exit(1, f"migration failed: {error}\n")

@@ -21,9 +21,9 @@ def expect(actual, expected, label):
         raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
 
 
-def run(*args, failure=None, data=None):
+def run(*args, failure=None, data=None, timeout=90):
     result = subprocess.run(
-        args, input=data, capture_output=True, check=False, timeout=90
+        args, input=data, capture_output=True, check=False, timeout=timeout
     )
     if failure is None:
         if result.returncode:
@@ -50,7 +50,8 @@ def migrate(root, importer, exporter):
     source, dest = root / "source", root / "new"
     dest.mkdir()
     before = hashes(source)
-    reader = [sys.executable, "-I", ROOT / "tools/migrate_v2.py", "--reader", exporter]
+    converter = [sys.executable, "-I", ROOT / "tools/migrate_v2.py"]
+    reader = [*converter, "--reader", exporter]
     for name in ("hub", "terminal"):
         db = dest / name
         args = [*reader, source / name, db, "--importer"]
@@ -62,7 +63,12 @@ def migrate(root, importer, exporter):
             )
             run(importer, db, data=stream[:-65], failure="failed to fill whole buffer")
             expect(list(dest.iterdir()), [], "interrupted publication")
-        run(*args, importer)
+        if name == "hub":
+            # Exercise the public default: build from the pinned archive inside
+            # the converter. The terminal reuses a separately built exporter.
+            run(*converter, source / name, db, "--importer", importer, timeout=480)
+        else:
+            run(*args, importer)
         published = hashes(db)
         run(*args, importer, failure="destination must be a new")
         if name == "hub":
