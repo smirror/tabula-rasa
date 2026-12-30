@@ -152,7 +152,17 @@ def install(output, meter, cleanup):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new P20 executable path")
-    output = parser.parse_args().output.absolute()
+    parser.add_argument("--scratch", type=Path, help="existing dedicated scratch root")
+    parser.add_argument(
+        "--rocks-maintenance",
+        action="store_true",
+        help="separate 2 MiB write-buffer probe",
+    )
+    args = parser.parse_args()
+    output = args.output.absolute()
+    scratch = args.scratch.resolve(strict=True) if args.scratch else ROOT / "target/p9"
+    if args.scratch and not scratch.is_dir():
+        parser.error("scratch is not a directory")
     meter = Path(f"{output}.meter.dylib")
     record = Path(f"{output}.build.json")
     if not output.parent.is_dir() or any(
@@ -171,7 +181,8 @@ def main():
         env = dict(
             os.environ,
             SELECTION_P20="1",
-            SELECTION_SCRATCH=str(ROOT / "target/p9"),
+            SELECTION_SCRATCH=str(scratch),
+            SELECTION_ROCKS_MAINTENANCE="1" if args.rocks_maintenance else "0",
             CARGO_TARGET_DIR=str(TARGET),
             LIBCLANG_PATH="/opt/homebrew/opt/llvm/lib",
         )
@@ -201,6 +212,8 @@ def main():
                 "root": PIN,
                 "archive_sha256": archive_sha256,
                 "source_commit": source_commit,
+                "scratch": str(scratch),
+                "rocks_maintenance": args.rocks_maintenance,
                 "source_sha256": source_sha256,
                 "output": str(output),
                 "sha256": digest(output),
