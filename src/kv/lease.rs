@@ -2,12 +2,12 @@
 //! yield between transactions to another CLI process (e.g. policy revocation
 //! while a hub worker waits on TLS or a checker). Locks carry no user data
 //! and disappear on process death. Never steal an active transaction.
-use super::{OPEN, READY, WAIT};
+use super::{Format, OPEN, READY, WAIT};
 use anyhow::{Context, Result, bail, ensure};
-use rocksdb::{DB, Options};
+use rocksdb::{DB, Options, WriteBatch};
 use std::{
     fs::{self, File, TryLockError},
-    io::Write,
+    io::{Read, Write},
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, OnceLock},
@@ -16,13 +16,13 @@ use std::{
 };
 
 pub(super) const REQUEST: &str = "TABULA-REQUEST";
-// Private engine bookkeeping, not part of the logical repository digest.
+// Legacy sync-floor bookkeeping. A checkpoint may carry this private key
+// forward, but new stores neither advance it nor include it in logical state.
 pub(super) const CLOCK: &[u8] = b"\0batch";
 const WATERMARK: &str = "TABULA-SYNC";
 
-// AbsoluteConsistency catches damaged records but cannot distinguish clean
-// EOF from an active WAL truncated at a complete batch boundary. Keep an
-// independent, atomically replaced lower bound on acknowledged batches.
+// Existing sync-floor stores promised to detect active WAL truncation even
+// at a complete batch boundary. Preserve that extra protection in place.
 pub(super) fn persist_floor(path: &Path, batch: u64) -> Result<()> {
     let mut file = tempfile::Builder::new()
         .prefix(".tabula-sync-")
@@ -35,7 +35,7 @@ pub(super) fn persist_floor(path: &Path, batch: u64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn clock(db: &DB) -> Result<u64> {
+fn clock(db: &DB) -> Result<u64> {
     let bytes = db.get(CLOCK)?.context("missing batch counter")?;
     Ok(u64::from_be_bytes(bytes.as_slice().try_into()?))
 }
@@ -68,6 +68,7 @@ struct Owner {
 }
 
 pub(super) struct Lease {
+    pub(super) format: Format,
     path: PathBuf,
     request: Option<File>,
     current: Mutex<Option<Owner>>,
@@ -81,7 +82,7 @@ impl Deref for Engine<'_> {
     }
 }
 
-fn open(path: &Path, create: bool) -> Result<DB> {
+fn open(path: &Path, create: bool, format: Format) -> Result<DB> {
     let mut options = Options::default();
     options.create_if_missing(create);
     options.set_error_if_exists(create);
@@ -93,7 +94,7 @@ fn open(path: &Path, create: bool) -> Result<DB> {
     options.set_max_open_files(256);
     let db = DB::open(&options, path)?;
     db.flush_wal(true)?;
-    if !create {
+    if format == Format::LegacyFloor {
         check_floor(path, &db)?;
     }
     Ok(db)
@@ -147,30 +148,47 @@ impl Lease {
         }
         Ok(())
     }
-    pub(super) fn new(path: &Path, create: bool, published: bool) -> Result<Self> {
-        // A private staging DB is never handed to another process.
-        let (request, current) = if published {
+    pub(super) fn new(path: &Path, create: bool, published: Option<Format>) -> Result<Self> {
+        // Staging and import verification always use the current format.
+        let format = published.unwrap_or(Format::Wal);
+        let (request, current) = if published.is_some() {
             monitor()?;
             (Some(File::open(path.join(REQUEST))?), None)
         } else {
             (
                 None,
                 Some(Owner {
-                    db: open(path, create)?,
+                    db: open(path, create, format)?,
                     _owner: None,
                 }),
             )
         };
         Ok(Self {
+            format,
             path: path.to_owned(),
             request,
             current: Mutex::new(current),
         })
     }
 
-    pub(super) fn acknowledge(&self, batch: u64) -> Result<()> {
+    pub(super) fn legacy_token(&self, db: &DB, batch: &mut WriteBatch) -> Result<Option<u64>> {
+        if self.format == Format::Wal {
+            return Ok(None);
+        }
+        let token = db
+            .latest_sequence_number()
+            .checked_add(1)
+            .context("sequence exhausted")?;
+        batch.put(CLOCK, token.to_be_bytes());
+        Ok(Some(token))
+    }
+
+    pub(super) fn acknowledge(&self, token: Option<u64>) -> Result<()> {
         self.check_path()?;
-        persist_floor(&self.path, batch)
+        if let Some(token) = token {
+            persist_floor(&self.path, token)?;
+        }
+        Ok(())
     }
 
     pub(super) fn acquire(&self) -> Result<Engine<'_>> {
@@ -181,15 +199,22 @@ impl Lease {
         if current.is_none() {
             let start = Instant::now();
             let signal = File::open(self.path.join(REQUEST))?;
-            let owner = File::open(self.path.join(READY))?;
+            let mut owner = File::open(self.path.join(READY))?;
             // A waiting process holds a shared request lock. The current owner
             // detects this by trying (never waiting for) the exclusive lock.
             lock_until(start, WAIT, || signal.try_lock_shared())?;
             lock_until(start, WAIT, || owner.try_lock())?;
             drop(signal);
             self.check_path()?;
+            // Recheck the locked marker after waiting for another process.
+            let mut marker = Vec::new();
+            owner.read_to_end(&mut marker)?;
+            ensure!(
+                Format::parse(&marker)? == self.format,
+                "store format changed"
+            );
             *current = Some(Owner {
-                db: open(&self.path, false)?,
+                db: open(&self.path, false, self.format)?,
                 _owner: Some(owner),
             });
         }
@@ -211,6 +236,26 @@ impl Lease {
             }
         }
     }
+}
+
+#[test]
+fn handoff_cannot_silently_switch_recovery_contracts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let repo = crate::Repo::init(&path)?;
+    // Hold the same gate as the monitor so the handoff is deterministic.
+    {
+        let _gate = repo.db.shared.writer.lock().unwrap();
+        let signal = File::open(path.join(REQUEST))?;
+        signal.try_lock_shared()?;
+        let lease = &repo.db.shared.lease;
+        lease.yield_if_requested();
+        assert!(lease.current.lock().unwrap().is_none());
+        fs::write(path.join(READY), super::LEGACY_MAGIC)?;
+    }
+    let err = repo.tip("work").unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "store format changed");
+    Ok(())
 }
 
 // One monitor per process, irrespective of the number of repositories. Weak

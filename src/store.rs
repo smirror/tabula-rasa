@@ -192,7 +192,9 @@ impl Repo {
         );
         Ok(Self::load(db, actor))
     }
-    /// Publish a consistent copy at a new path, never a live directory copy.
+    /// Publish a consistent copy at a new path using the current synchronous
+    /// WAL format. The source keeps its format; the copy does not maintain
+    /// the older sync-floor sidecar or detect whole-batch tail loss via it.
     pub fn checkpoint(&self, path: &Path) -> Result<()> {
         self.db.checkpoint(path)
     }

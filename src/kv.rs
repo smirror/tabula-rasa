@@ -22,8 +22,27 @@ use std::{
 };
 
 const READY: &str = "TABULA";
-const MAGIC: &[u8] = b"Tabula Rasa 3; pending-index; sync-floor\n";
+const MAGIC: &[u8] = b"Tabula Rasa 3; pending-index; sync-wal\n";
+const LEGACY_MAGIC: &[u8] = b"Tabula Rasa 3; pending-index; sync-floor\n";
 const WAIT: Duration = Duration::from_secs(15);
+
+// The marker, never the presence/absence of a sidecar, fixes the recovery
+// contract. An old store with a missing watermark must still fail closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Wal,
+    LegacyFloor,
+}
+
+impl Format {
+    fn parse(marker: &[u8]) -> Result<Self> {
+        match marker {
+            MAGIC => Ok(Self::Wal),
+            LEGACY_MAGIC => Ok(Self::LegacyFloor),
+            _ => bail!("unsupported store format"),
+        }
+    }
+}
 
 // Never replace even an empty directory created concurrently at the destination.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -204,13 +223,9 @@ impl Transaction<'_> {
         options.set_sync(true);
         self.shared.lease.check_path()?;
         let engine = self.shared.lease.acquire()?;
-        // Include an increasing token in the batch itself: a MANIFEST sequence
-        // number on its own does not establish that the data was recovered.
-        let token = engine
-            .latest_sequence_number()
-            .checked_add(1)
-            .context("sequence exhausted")?;
-        batch.put(lease::CLOCK, token.to_be_bytes());
+        // New repositories acknowledge the synchronous WriteBatch itself.
+        // Only an existing sync-floor store needs the extra recovery record.
+        let token = self.shared.lease.legacy_token(&engine, &mut batch)?;
         let write = || -> Result<()> { Ok(engine.write_opt(batch, &options)?) };
         #[cfg(not(test))]
         let result = write();
@@ -234,10 +249,10 @@ impl Transaction<'_> {
 
 impl Db {
     pub(crate) fn create(path: &Path) -> Result<Self> {
-        Self::connect(path, true, false)
+        Self::connect(path, true, None)
     }
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let db = Self::connect(path, false, false)?;
+        let db = Self::connect(path, false, None)?;
         ensure!(
             db.required::<u64>("meta", &["format"])? == 3,
             "unsupported store format"
@@ -251,18 +266,16 @@ impl Db {
                 "expected a RocksDB directory; migrate legacy v2 with tools/migrate_v2.py into a new path"
             )
         }
-        ensure!(
-            meta.is_dir() && fs::read(path.join(READY)).context("not a published store")? == MAGIC,
-            "unsupported store format"
-        );
-        let db = Self::connect(path, false, true)?;
+        ensure!(meta.is_dir(), "unsupported store format");
+        let marker = fs::read(path.join(READY)).context("not a published store")?;
+        let db = Self::connect(path, false, Some(Format::parse(&marker)?))?;
         ensure!(
             db.required::<u64>("meta", &["format"])? == 3,
             "unsupported store format"
         );
         Ok(db)
     }
-    fn connect(path: &Path, create: bool, published: bool) -> Result<Self> {
+    fn connect(path: &Path, create: bool, published: Option<Format>) -> Result<Self> {
         let path = path.canonicalize()?;
         let make = || -> Result<Arc<Shared>> {
             Ok(Arc::new(Shared {
@@ -271,12 +284,13 @@ impl Db {
                 fenced: AtomicBool::new(false),
             }))
         };
-        let shared = if published {
+        let shared = if let Some(format) = published {
             let mut map = OPEN
                 .lock()
                 .map_err(|_| anyhow::anyhow!("store registry poisoned"))?;
             map.retain(|_, v| v.strong_count() != 0);
             if let Some(shared) = map.get(&path).and_then(Weak::upgrade) {
+                ensure!(shared.lease.format == format, "store format changed");
                 shared
             } else {
                 let shared = make()?;
@@ -601,8 +615,10 @@ impl Db {
                 let file = file?;
                 fs::rename(file.path(), stage.join(file.file_name()))?;
             }
+            // publish() gives the new copy the current WAL-only contract.
+            // A legacy private clock in the checkpoint is inert (see state_digest).
             fs::remove_dir(copy)?;
-            lease::persist_floor(stage, lease::clock(&engine)?)
+            Ok(())
         })
     }
 }

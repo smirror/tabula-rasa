@@ -43,14 +43,22 @@
 
 ## 同期・並行利用と復旧
 
-`rocksdb` 0.25.0、WAL有効、`set_use_fsync(true)`、`WriteOptions::set_sync(true)` を使う。WALをMANIFESTで追跡し、復旧設定は `AbsoluteConsistency` とする。破損したログの途中までを正常な状態として開かない。障害時にログを捨てたり修復を自動実行したりせず、原本を保全して復旧方針を確認する。プロセス内でエンジンを共有し、各 `Repo` は別々の未確定変更と認可セッションを持つ。複数キーを一貫して読む処理も、更新と同じゲートを取る。書込エラーなら共有中の全ハンドルで処理を止める。全ハンドルを閉じて再度開き、同一要求ID・同一内容で結果を確認する。タイムアウトは成功の証拠ではない。機器の電源断耐性は未検証。
+`init`、`init_terminal`、[v2 からの移行](migrate-v2.md)、`Repo::checkpoint` は、`TABULA` に `Tabula Rasa 3; pending-index; sync-wal`（末尾LF）を記して公開する。初回のディレクトリ公開時には引き続き `sync_all` を行う。
 
-アクティブWALがレコード境界で欠落した場合も検知するため、各バッチに専用キー `\0batch` と単調増加する番号（書込前の最新シーケンス番号+1、big endian u64）を含める。論理状態のダイジェストには含めない。WAL同期後、この番号とビット反転値を一時ファイルに書き、ファイル同期・`TABULA-SYNC` への原子的な置換・ディレクトリ同期を終えてから成功を返す。バッチごとに追加の同期コストがかかる。再開時、DBがこの下限より古ければ利用を拒否する。DBだけが先行していた場合は復旧・同期後の番号を下限に反映してから再送を受け付ける。DBと下限の両方が過去の状態に置き換わった場合までは検知できない。
+`rocksdb` 0.25.0、WAL有効、`set_use_fsync(true)`、`WriteOptions::set_sync(true)` を使う。WALをMANIFESTで追跡し、復旧設定は `AbsoluteConsistency` とする。破損したログの途中までを正常な状態として開かない。障害時にログを捨てたり修復を自動実行したりせず、原本を保全して復旧方針を確認する。
 
-公開形式の識別子は `Tabula Rasa 3; pending-index; sync-floor`（末尾LF）。開発中の未公開試作形式は誤って保留を無視しないよう拒否する。旧版v2の保全コピーから新規パスへ再変換すること。識別子の手動変更は禁止。
+プロセス内でエンジンを共有し、各 `Repo` は別々の未確定変更と認可セッションを持つ。複数キーを一貫して読む処理も、更新と同じゲートを取る。書込エラーなら共有中の全ハンドルで処理を止める。全ハンドルを閉じて再度開き、同一要求ID・同一内容で結果を確認する。タイムアウトは成功の証拠ではない。再送時の受理票の照合と障害試験用のフックは両形式で共通。電源断や媒体故障に対する耐久性は保証しない。
+
+**新規の `sync-wal`** では、変更を単一の原子的な `WriteBatch` にまとめ、RocksDB の WAL を `fsync` して成功を返す。バッチごとの `TABULA-SYNC` や `CLOCK` の更新、macOS での `F_FULLFSYNC` は行わない。アクティブな WAL の末尾が完全なバッチの境界で失われた場合、欠落を検出できないことがある。
+
+**既存の `sync-floor`**（`e371c2d` の `TABULA` は `Tabula Rasa 3; pending-index; sync-floor`、末尾LF）は自動変換せず、従来の下限の検査・更新を続ける。各バッチに専用キー `CLOCK`（`\0batch`）と単調増加する番号（書込前の最新シーケンス番号+1、big endian u64）を含める。論理状態のダイジェストには含めない。WAL同期後、この番号とビット反転値を一時ファイルに書き、ファイル同期・`TABULA-SYNC` への原子的な置換・ディレクトリ同期を終えてから成功を返す。バッチごとに追加の同期コストがかかる。再開時、DBがこの下限より古ければ利用を拒否する。DBだけが先行していた場合は復旧・同期後の番号を下限に反映してから再送を受け付ける。DBと下限の両方が過去の状態に置き換わった場合までは検知できない。
+
+新形式に切り替えるには、書込を停止し、現行版の `Repo::checkpoint(&new_path)` で未使用のパスに複製する。既存先は上書きしない。専用の CLI オプションはない。原本の論理状態は変わらず、複製に旧 `CLOCK` が残っても新形式では無視する。複製を開いて先端・履歴・受理票を原本と照合してから切り替える。`e371c2d` のバイナリでは新形式を開けない。`TABULA-SYNC` を手動で削除したり、`TABULA` を書き換えたりしない。
+
+開発中の未公開試作形式は誤って保留を無視しないよう拒否する。旧版v2の保全コピーから新規パスへ再変換すること。
 
 RocksDBを直接開くプロセスは同時に1つだけ。公開ディレクトリには形式と所有権ロック用の `TABULA`、他プロセスの待機通知用の `TABULA-REQUEST` がある。所有者は通知を確認し、処理中のトランザクションを終えてからDBを閉じて次に渡す。要求ロックと所有権ロックの取得には合計15秒の待ち上限がある。通信中や外部検査中にも別プロセスから権限を更新できる。改訂は確定時にも再確認する。ローカルのファイルロック・置換禁止renameを提供するファイルシステムが前提。DBの使用中は移動、コピー、内部ファイルの編集・削除をしない。
 
 ## 内部インターフェイス
 
-`Repo.db` と `crate::kv::Transaction<'_>`（DBにDeref）で共通の操作を提供。すべて `anyhow::Result`。引数の先頭は `table: &str, keys: &[&str]`、`scan` はキーの先頭部分で検索、全件は `&[]`。`get::<T>` は `Option<T>`、`required::<T>` は `T`、`contains` はbool、`put`（置換）、`insert`（既存なら失敗）は末尾に `&impl Serialize` を渡して `()`、`delete` はbool。`scan::<T>` は `Vec<(Vec<String>,T)>`（完全なキーと値）。`is_autocommit()`、`unchecked_transaction()`、`commit()`、`rollback()` は既存と同じ。トランザクション外の書込も同期する。`object(id)` は `Option<(String,Vec<u8>)>`、`object_ids(kind: Option<&str>)` は `Vec<String>`、`remove_object(id)` はbool、`replace_object(id,kind,bytes)` は `()`（破損試験用）。物理保管とオブジェクトの派生索引・epochは保存層の責任。`checkpoint(path: &Path)` は試験用の複製。通常の更新は `Repo::write` で囲み、読み出した世代と受理票を検査してから、変更を単一の同期WAL付きWriteBatchで公開する。
+`Repo.db` と `crate::kv::Transaction<'_>`（DBにDeref）で共通の操作を提供。すべて `anyhow::Result`。引数の先頭は `table: &str, keys: &[&str]`、`scan` はキーの先頭部分で検索、全件は `&[]`。`get::<T>` は `Option<T>`、`required::<T>` は `T`、`contains` はbool、`put`（置換）、`insert`（既存なら失敗）は末尾に `&impl Serialize` を渡して `()`、`delete` はbool。`scan::<T>` は `Vec<(Vec<String>,T)>`（完全なキーと値）。`is_autocommit()`、`unchecked_transaction()`、`commit()`、`rollback()` は既存と同じ。トランザクション外の書込も同期する。`object(id)` は `Option<(String,Vec<u8>)>`、`object_ids(kind: Option<&str>)` は `Vec<String>`、`remove_object(id)` はbool、`replace_object(id,kind,bytes)` は `()`（破損試験用）。物理保管とオブジェクトの派生索引・epochは保存層の責任。`checkpoint(path: &Path)` は新規パスへの複製。通常の更新は `Repo::write` で囲み、読み出した世代と受理票を検査してから、変更を単一の同期WAL付きWriteBatchで公開する。

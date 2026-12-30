@@ -69,6 +69,12 @@ def migrate(root, importer, exporter):
             run(*converter, source / name, db, "--importer", importer, timeout=480)
         else:
             run(*args, importer)
+        expect(
+            (db / "TABULA").read_bytes(),
+            b"Tabula Rasa 3; pending-index; sync-wal\n",
+            "migrated WAL format",
+        )
+        expect((db / "TABULA-SYNC").exists(), False, "no legacy sync floor")
         published = hashes(db)
         run(*args, importer, failure="destination must be a new")
         if name == "hub":

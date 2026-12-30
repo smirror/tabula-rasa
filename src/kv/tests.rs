@@ -21,7 +21,6 @@ fn ambiguous_sync_fences_all_handles_and_replay_recovers_once() -> Result<()> {
     let repo = Repo::open(&path)?;
     let other = Repo::open(&path)?;
     assert_eq!(repo.db.state_digest()?, before);
-    let previous = fs::read(path.join("TABULA-SYNC"))?;
     repo.db.fail_sync.set(Some(SyncFault::After));
     assert!(record(&repo).unwrap_err().to_string().contains("uncertain"));
     assert!(other.tip("work").is_err());
@@ -30,7 +29,7 @@ fn ambiguous_sync_fences_all_handles_and_replay_recovers_once() -> Result<()> {
     drop(other);
     drop(repo);
     let reopened = Repo::open(&path)?;
-    assert_ne!(fs::read(path.join("TABULA-SYNC"))?, previous);
+    assert_eq!(reopened.tip("work")?.generation, 1);
     let tip = record(&reopened)?;
     assert_eq!(tip.generation, 1);
     assert_eq!(tip, reopened.tip("work")?);
@@ -90,11 +89,125 @@ fn pre_index_prototype_is_not_a_published_format() -> Result<()> {
     Ok(())
 }
 
+fn assert_wal_format(path: &Path) -> Result<()> {
+    assert_eq!(fs::read(path.join(READY))?, MAGIC);
+    for entry in fs::read_dir(path)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("TABULA") {
+            assert!(
+                name == READY || name == lease::REQUEST,
+                "unexpected marker: {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
-fn complete_batch_truncation_cannot_hide_acknowledged_writes() -> Result<()> {
+fn default_writes_and_checkpoint_need_no_sync_floor_or_clock() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("db");
-    let r = Repo::init(&path)?;
+    let copy = tmp.path().join("copy");
+    let repo = Repo::init(&path)?;
+    let tip = repo.branch("saved", &repo.tip("main")?.head)?;
+    repo.checkpoint(&copy)?;
+    drop(repo);
+    for dir in [&path, &copy] {
+        let reopened = Repo::open(dir)?;
+        assert_wal_format(dir)?;
+        assert_eq!(reopened.tip("saved")?, tip);
+        assert_eq!(reopened.db.read(lease::CLOCK)?, None);
+    }
+    Ok(())
+}
+
+fn init_legacy(path: &Path) -> Result<()> {
+    // Use the existing lease instead of racing a second raw DB::open
+    // against the handoff monitor's last reference.
+    let repo = Repo::init(path)?;
+    let batch = 1u64;
+    let mut options = WriteOptions::default();
+    options.set_sync(true);
+    repo.db
+        .shared
+        .lease
+        .acquire()?
+        .put_opt(lease::CLOCK, batch.to_be_bytes(), &options)?;
+    drop(repo);
+    lease::persist_floor(path, batch)?;
+    fs::write(path.join(READY), LEGACY_MAGIC)?;
+    Ok(())
+}
+
+#[test]
+fn legacy_floor_advances_on_write_and_recovers_after_sync_gap() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    init_legacy(&path)?;
+    let floor = path.join("TABULA-SYNC");
+    let initial = fs::read(&floor)?;
+    let repo = Repo::open(&path)?;
+    let head = repo.tip("main")?.head;
+    repo.branch("first", &head)?;
+    let acknowledged = fs::read(&floor)?;
+    assert_ne!(acknowledged, initial);
+    repo.db.fail_sync.set(Some(SyncFault::After));
+    assert!(
+        repo.branch("second", &head)
+            .unwrap_err()
+            .to_string()
+            .contains("uncertain")
+    );
+    drop(repo);
+    assert_eq!(fs::read(&floor)?, acknowledged);
+    let reopened = Repo::open(&path)?;
+    assert_eq!(reopened.tip("second")?.head, head);
+    assert_ne!(fs::read(&floor)?, acknowledged);
+    Ok(())
+}
+
+#[test]
+fn legacy_store_refuses_tampered_or_missing_floor() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    init_legacy(&path)?;
+    let floor = path.join("TABULA-SYNC");
+    let mut bytes = fs::read(&floor)?;
+    bytes[15] ^= 1;
+    fs::write(&floor, bytes)?;
+    assert!(Repo::open(&path).is_err());
+    fs::remove_file(floor)?;
+    assert!(Repo::open(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_checkpoint_uses_wal_only_without_changing_source() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    let copy = tmp.path().join("copy");
+    init_legacy(&path)?;
+    let repo = Repo::open(&path)?;
+    let floor = fs::read(path.join("TABULA-SYNC"))?;
+    repo.checkpoint(&copy)?;
+    let checkpoint = Repo::open(&copy)?;
+    assert_eq!(checkpoint.db.state_digest()?, repo.db.state_digest()?);
+    let clock = checkpoint.db.read(lease::CLOCK)?;
+    checkpoint.branch("new", &checkpoint.tip("main")?.head)?;
+    assert_eq!(checkpoint.db.read(lease::CLOCK)?, clock);
+    assert_wal_format(&copy)?;
+    assert_eq!(fs::read(path.join(READY))?, LEGACY_MAGIC);
+    assert_eq!(fs::read(path.join("TABULA-SYNC"))?, floor);
+    Ok(())
+}
+
+#[test]
+fn legacy_complete_batch_truncation_cannot_hide_acknowledged_writes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    init_legacy(&path)?;
+    let r = Repo::open(&path)?;
     let head = r.tip("main")?.head;
     r.branch("earlier", &head)?;
     let log = fs::read_dir(&path)?
