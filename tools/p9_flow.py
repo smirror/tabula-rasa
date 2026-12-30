@@ -1,4 +1,7 @@
-"""Run the release example copied to target/p9; see docs/p9-flow.md."""
+"""Run the release example copied to target/p9.
+
+https://github.com/smirror/tabula-rasa/issues/28#issuecomment-8211246313
+"""
 
 import hashlib
 import json

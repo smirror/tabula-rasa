@@ -1,4 +1,7 @@
-"""Validate each trial and choose Group Commit settings per SELECTION-PLAN.md."""
+"""Validate each trial and choose Group Commit settings per the archived plan.
+
+https://github.com/smirror/tabula-rasa/issues/28#issuecomment-8211249433
+"""
 
 import argparse
 import itertools
