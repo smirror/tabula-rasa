@@ -67,6 +67,14 @@ struct Pending {
     sequence: i64,
 }
 
+impl Pending {
+    fn decode(self) -> Result<Submission> {
+        let item: Submission = serde_json::from_str(&self.payload)?;
+        ensure!(item.request == self.request, "submission key mismatch");
+        Ok(item)
+    }
+}
+
 impl Repo {
     pub fn status(&self, target: &str, request: &str) -> Result<Option<SubmissionStatus>> {
         let row = self.db.get::<Receipt>("submissions", &[target, request])?;
@@ -143,6 +151,7 @@ impl Repo {
             &[target, request],
             &(serde_json::to_string(&entry)?, None::<String>, sequence),
         )?;
+        tx.insert("pending_submissions", &[target, request], &sequence)?;
         if self.hub_guard.get().is_some() {
             // Only a genuinely new receipt gets ownership. In particular, a
             // replay of a legacy local name can never be claimed remotely.
@@ -172,8 +181,12 @@ impl Repo {
     /// the target pinned even when another integrator wins during preparation.
     pub fn batch(&self, target: &str, limit: usize) -> Result<Batch> {
         ensure!((1..=256).contains(&limit), "batch size must be 1..256");
+        // Pin the index scan and primary lookups against concurrent adoption.
+        let tx = self.db.unchecked_transaction()?;
         let expected = self.tip(target)?;
-        let todo = Self::decode_pending(self.pending(target)?)?;
+        let pending = self.pending(target)?;
+        tx.commit()?;
+        let todo = Self::decode_pending(pending)?;
         self.pick_batch(target, limit, expected, todo, None)
     }
 
@@ -206,7 +219,7 @@ impl Repo {
                 drop(auth);
                 #[cfg(feature = "hub-trials")]
                 self.prepare.count(|c| c.authorized += 1);
-                todo.push(serde_json::from_str(&row.payload)?);
+                todo.push(row.decode()?);
             }
         }
         tx.commit()?;
@@ -222,26 +235,34 @@ impl Repo {
     // Keep payloads opaque until ownership and ready-cache filtering are done.
     fn pending(&self, target: &str) -> Result<Vec<Pending>> {
         let mut pending = Vec::new();
-        for (mut key, (payload, adopted, sequence)) in
-            self.db.scan::<Receipt>("submissions", &[target])?
-        {
-            if adopted.is_none() {
-                ensure!(key.len() == 2, "invalid submission key");
-                pending.push(Pending {
-                    request: key.remove(1),
-                    payload,
-                    sequence,
-                });
-            }
+        for (mut key, indexed) in self.db.scan::<i64>("pending_submissions", &[target])? {
+            ensure!(key.len() == 2, "invalid pending submission key");
+            let request = key.remove(1);
+            let (payload, adopted, sequence) = self
+                .db
+                .required::<Receipt>("submissions", &[target, &request])?;
+            ensure!(
+                adopted.is_none() && sequence == indexed,
+                "inconsistent pending submission"
+            );
+            pending.push(Pending {
+                request,
+                payload,
+                sequence,
+            });
         }
         pending.sort_unstable_by_key(|row| row.sequence);
+        ensure!(
+            pending
+                .windows(2)
+                .all(|pair| pair[0].sequence != pair[1].sequence),
+            "duplicate pending submission sequence"
+        );
         Ok(pending)
     }
 
     fn decode_pending(rows: impl IntoIterator<Item = Pending>) -> Result<Vec<Submission>> {
-        rows.into_iter()
-            .map(|row| Ok(serde_json::from_str(&row.payload)?))
-            .collect()
+        rows.into_iter().map(Pending::decode).collect()
     }
 
     fn pick_batch(
@@ -400,11 +421,19 @@ impl Repo {
                 anyhow::bail!("stale submission");
             };
             ensure!(payload == serde_json::to_string(item)?, "stale submission");
+            ensure!(
+                self.db.required::<i64>("pending_submissions", &key)? == sequence,
+                "inconsistent pending submission"
+            );
             self.db.put(
                 "submissions",
                 &key,
                 &(payload, Some(serde_json::to_string(tip)?), sequence),
             )?;
+            ensure!(
+                self.db.delete("pending_submissions", &key)?,
+                "missing pending submission"
+            );
         }
         Ok(())
     }
@@ -426,7 +455,7 @@ fn receipt_order_survives_replay_rollback_and_restart() -> Result<()> {
     r.submit("main", &head, "z", &[])?;
     let first = r.db.required::<i64>("meta", &["submission_seq"])?;
     r.submit("main", &head, "z", &[])?;
-    r.db.fail_next("submissions");
+    r.db.fail_next("pending_submissions");
     assert!(r.submit("main", &head, "a", &[]).is_err());
     drop(r);
     let r = Repo::open(path)?;
@@ -439,6 +468,38 @@ fn receipt_order_survives_replay_rollback_and_restart() -> Result<()> {
     );
     assert_eq!(r.batch("main", 2)?.included, ["z", "a"]);
     assert_eq!(r.ready_batch("main", 2)?.included, ["z", "a"]);
+    Ok(())
+}
+
+#[test]
+fn pending_index_excludes_adopted_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("repo");
+    let r = Repo::init(&path)?;
+    let head = r.tip("work")?.head;
+    r.submit("main", &head, "old", &[])?;
+    r.submit("main", &head, "next", &[])?;
+    let proof = r.verify(
+        &r.batch("main", 1)?.candidate.unwrap(),
+        &[],
+        &["/usr/bin/true".into()],
+    )?;
+    r.db.fail_next("pending_submissions");
+    assert!(r.adopt(&proof, "publish").is_err());
+    assert_eq!(r.batch("main", 2)?.included, ["old", "next"]);
+    let tip = r.adopt(&proof, "publish")?;
+    drop(r);
+
+    let r = Repo::open(path)?;
+    assert_eq!(r.submit("main", &head, "old", &[])?.adopted, Some(tip));
+    let key = ["main", "old"];
+    assert!(!r.db.contains("pending_submissions", &key)?);
+    // A scan of primary history would try to deserialize this receipt.
+    r.db.put("submissions", &key, "not a receipt")?;
+    assert_eq!(r.batch("main", 2)?.included, ["next"]);
+    assert_eq!(r.ready_batch("main", 2)?.included, ["next"]);
+    r.db.put("pending_submissions", &["main", "next"], &0_i64)?;
+    assert!(r.batch("main", 2).is_err());
     Ok(())
 }
 

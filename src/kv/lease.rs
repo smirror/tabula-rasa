@@ -41,6 +41,10 @@ fn open(path: &Path, create: bool) -> Result<DB> {
     options.create_if_missing(create);
     options.set_error_if_exists(create);
     options.set_use_fsync(true);
+    // The default point-in-time policy can silently discard later receipts
+    // and revocations. A damaged log must prevent the store from opening.
+    options.set_wal_recovery_mode(rocksdb::DBRecoveryMode::AbsoluteConsistency);
+    options.set_track_and_verify_wals_in_manifest(true);
     options.set_max_open_files(256);
     let db = DB::open(&options, path)?;
     db.flush_wal(true)?;

@@ -96,38 +96,117 @@ fn validate_object(kind: &str, data: &[u8]) -> Result<()> {
     }
 }
 
-// Mirror model_lab::Revision::check even when the optional lab is not built.
-// Deserialize for validation only; the original bytes remain the stored frame.
-#[derive(Deserialize)]
-struct LabRevision {
-    seq: u64,
-    parents: Vec<u64>,
-    depth: u64,
-    root: Option<String>,
-    #[serde(default, rename = "changes")]
-    _changes: crate::tree::Patch,
-    #[serde(default)]
-    needs: BTreeMap<String, u64>,
-    #[serde(default, rename = "frontier")]
-    _frontier: BTreeSet<u64>,
-}
+// The importer must replay patch history exactly as Lab::open does, even
+// when the optional model-lab feature is disabled.
+pub(crate) mod lab {
+    use crate::{Id, tree::Patch};
+    use anyhow::{Context, Result, ensure};
+    use serde::{Deserialize, Serialize};
+    use std::collections::{BTreeMap, BTreeSet};
 
-impl LabRevision {
-    fn check(&self, seq: u64, depth: u64, mode: &str) -> Result<()> {
-        ensure!(
-            self.seq == seq
-                && self.parents.len() <= 2
-                && self.parents.is_empty() == (seq == 1)
-                && self.parents.iter().all(|p| *p > 0 && *p < seq),
-            "invalid lab parent/sequence"
-        );
-        ensure!(
-            self.needs.values().all(|p| *p < seq),
-            "invalid lab dependency"
-        );
-        ensure!(self.depth == depth, "wrong revision depth");
-        ensure!(mode != "tree" || self.root.is_some(), "missing tree root");
-        Ok(())
+    // A revision number is the durable request key in this single-writer trial.
+    // For a merge, the after-images apply to parent 0, never to both parents.
+    #[derive(Default, Serialize, Deserialize)]
+    pub(crate) struct Revision {
+        pub(crate) seq: u64,
+        pub(crate) parents: Vec<u64>,
+        pub(crate) depth: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(crate) root: Option<Id>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub(crate) changes: Patch,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub(crate) needs: BTreeMap<String, u64>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        pub(crate) frontier: BTreeSet<u64>,
+    }
+
+    impl Revision {
+        pub(crate) fn check(&self, seq: u64) -> Result<()> {
+            ensure!(
+                self.seq == seq
+                    && self.parents.len() <= 2
+                    && self.parents.is_empty() == (seq == 1)
+                    && self.parents.iter().all(|p| *p > 0 && *p < seq),
+                "invalid lab parent/sequence"
+            );
+            ensure!(
+                self.needs.values().all(|p| *p < seq),
+                "invalid lab dependency"
+            );
+            Ok(())
+        }
+    }
+
+    // Disposable projection. The causal model does not use physical parent
+    // traversal for reads. A revision names a frontier of atomic patches. Each
+    // touched path requires its exact last writer (including tombstones).
+    #[derive(Default)]
+    pub(crate) struct Graph {
+        pub(crate) patches: BTreeMap<u64, Revision>,
+        #[cfg(feature = "model-lab")]
+        pub(crate) bodies: BTreeMap<Id, u64>,
+    }
+    impl Graph {
+        pub(crate) fn closure(&self, seq: u64) -> Result<BTreeSet<u64>> {
+            let mut todo: Vec<_> = self
+                .patches
+                .get(&seq)
+                .context("missing version")?
+                .frontier
+                .iter()
+                .copied()
+                .collect();
+            let mut seen = BTreeSet::new();
+            while let Some(i) = todo.pop() {
+                if i == 0 || !seen.insert(i) {
+                    continue;
+                }
+                let step = self.patches.get(&i).context("missing patch")?;
+                todo.extend(step.needs.values().copied());
+            }
+            Ok(seen)
+        }
+        pub(crate) fn dependencies(&self, r: &mut Revision) -> Result<()> {
+            let active = if let Some(base) = r.parents.first() {
+                r.frontier = self
+                    .patches
+                    .get(base)
+                    .context("missing first parent")?
+                    .frontier
+                    .clone();
+                self.closure(*base)?
+            } else {
+                BTreeSet::new()
+            };
+            for p in r.changes.keys() {
+                let last = active
+                    .iter()
+                    .rev()
+                    .find(|i| self.patches[i].changes.contains_key(p))
+                    .copied()
+                    .unwrap_or(0);
+                r.needs.insert(p.clone(), last);
+                r.frontier.remove(&last);
+            }
+            r.frontier.insert(r.seq);
+            Ok(())
+        }
+        pub(crate) fn recover(&mut self, r: Revision) -> Result<()> {
+            let mut expected = Revision {
+                seq: r.seq,
+                parents: r.parents.clone(),
+                changes: r.changes.clone(),
+                ..Default::default()
+            };
+            self.dependencies(&mut expected)?;
+            ensure!(
+                r.needs == expected.needs && r.frontier == expected.frontier,
+                "damaged dependencies"
+            );
+            self.patches.insert(r.seq, r);
+            Ok(())
+        }
     }
 }
 
@@ -188,6 +267,7 @@ struct Import {
     rows: Vec<Expected>,
     lab_count: u64,
     lab_mode: Option<String>,
+    patches: BTreeMap<u64, lab::Revision>,
     rewrites: usize,
     submissions: BTreeSet<i64>,
     failures: BTreeMap<String, BTreeSet<String>>,
@@ -284,12 +364,19 @@ impl Import {
                     digest("revision", &raw) == text(&values[0]),
                     "wrong revision digest"
                 );
-                let revision: LabRevision = serde_json::from_slice(&raw)?;
-                revision.check(
-                    key[0].parse()?,
-                    values[2].as_u64().unwrap(),
-                    self.lab_mode.as_deref().context("missing lab mode")?,
-                )?;
+                let revision: lab::Revision = serde_json::from_slice(&raw)?;
+                revision.check(key[0].parse()?)?;
+                ensure!(
+                    revision.depth == values[2].as_u64().unwrap(),
+                    "wrong revision depth"
+                );
+                match self.lab_mode.as_deref().context("missing lab mode")? {
+                    "tree" => ensure!(revision.root.is_some(), "missing tree root"),
+                    "patch" => {
+                        self.patches.insert(revision.seq, revision);
+                    }
+                    _ => {}
+                }
                 values[1] = json!(raw);
             }
             "identity_intents" => ensure!(
@@ -308,6 +395,9 @@ impl Import {
                     seq > 0 && self.submissions.insert(seq),
                     "invalid submission order"
                 );
+                if values[1].is_null() {
+                    db.insert("pending_submissions", &parts, &seq)?;
+                }
             }
             "operations" => {
                 let tip: Tip = serde_json::from_str(text(&values[1]))?;
@@ -373,6 +463,7 @@ impl Import {
     }
 
     fn verify(self, db: &Db) -> Result<()> {
+        let mut pending = 0;
         for Expected { table, key, hash } in self.rows {
             if table == "objects" {
                 let (kind, data) = db.object(&key[0])?.context("lost object")?;
@@ -387,6 +478,14 @@ impl Import {
                 let parts: Vec<_> = key.iter().map(String::as_str).collect();
                 let value = db.required::<Value>(table, &parts)?;
                 ensure!(fingerprint(&value)? == hash, "{table} changed");
+                if table == "submissions" && value[1].is_null() {
+                    pending += 1;
+                    ensure!(
+                        db.required::<i64>("pending_submissions", &parts)?
+                            == value[2].as_i64().unwrap(),
+                        "wrong pending submission sequence"
+                    );
+                }
                 if table == "refs" {
                     let tip: Tip = serde_json::from_value(value)?;
                     let (kind, _) = db.object(&tip.head)?.context("missing ref head")?;
@@ -394,6 +493,10 @@ impl Import {
                 }
             }
         }
+        ensure!(
+            db.scan::<i64>("pending_submissions", &[])?.len() == pending,
+            "pending_submissions count changed"
+        );
         for name in ["main", "work"] {
             db.required::<Tip>("refs", &[name])?;
         }
@@ -471,6 +574,12 @@ impl Repo {
                 }
             }
             stream.finish()?;
+            // Neither stream nor decimal key order is necessarily causal order.
+            let mut graph = lab::Graph::default();
+            for revision in std::mem::take(&mut import.patches).into_values() {
+                graph.recover(revision)?;
+            }
+            drop(graph);
             counts.insert("meta", metadata.len());
             counts.insert("rewrites", import.rewrites);
             counts.insert("failed_checks", import.failures.len());

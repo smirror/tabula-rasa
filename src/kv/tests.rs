@@ -76,6 +76,39 @@ fn conflicting_writers_share_one_generation_and_one_receipt() -> Result<()> {
 }
 
 #[test]
+fn damaged_wal_cannot_reopen_at_an_earlier_generation() -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    let r = Repo::init(&path)?;
+    let head = r.tip("main")?.head;
+    r.branch("earlier", &head)?;
+    r.branch("later", &head)?;
+    drop(r);
+    let mut logs = Vec::new();
+    for item in fs::read_dir(&path)? {
+        let entry = item?;
+        if entry.path().extension().is_some_and(|ext| ext == "log") && entry.metadata()?.len() > 8 {
+            logs.push(entry.path());
+        }
+    }
+    logs.sort();
+    let mut log = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(logs.last().context("expected a WAL")?)?;
+    let mut b = [0];
+    log.seek(SeekFrom::End(-1))?;
+    log.read_exact(&mut b)?;
+    log.seek(SeekFrom::End(-1))?;
+    log.write_all(&[b[0] ^ 1])?;
+    log.sync_all()?;
+    drop(log);
+    assert!(Repo::open(&path).is_err(), "corrupt WAL silently accepted");
+    Ok(())
+}
+
+#[test]
 fn replaced_directory_cannot_reuse_a_cached_handle() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("db");

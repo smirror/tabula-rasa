@@ -6,15 +6,13 @@ mod log;
 mod tests;
 use crate::{
     File, Id, Repo,
+    migration::lab::{Graph, Revision},
     store::{BLOB, NODE, digest},
     tree::{Index, Patch},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
@@ -50,108 +48,7 @@ impl Mode {
     }
 }
 
-// A revision number is the durable request key in this single-writer trial.
-// For a merge, the after-images apply to parent 0, never to both parents.
-#[derive(Default, Serialize, Deserialize)]
-struct Revision {
-    seq: u64,
-    parents: Vec<u64>,
-    depth: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    root: Option<Id>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    changes: Patch,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    needs: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    frontier: BTreeSet<u64>,
-}
-
-impl Revision {
-    fn check(&self, seq: u64) -> Result<()> {
-        ensure!(
-            self.seq == seq
-                && self.parents.len() <= 2
-                && self.parents.is_empty() == (seq == 1)
-                && self.parents.iter().all(|p| *p > 0 && *p < seq),
-            "invalid parent/sequence"
-        );
-        ensure!(
-            self.needs.values().all(|p| *p < seq),
-            "dependency is not prior"
-        );
-        Ok(())
-    }
-}
-
-// Disposable projection. The causal model does not use physical parent
-// traversal for reads. A revision names a frontier of atomic patches. Each
-// touched path requires its exact last writer (including tombstones).
-#[derive(Default)]
-struct Graph {
-    patches: BTreeMap<u64, Revision>,
-    bodies: BTreeMap<Id, u64>,
-}
 impl Graph {
-    fn closure(&self, seq: u64) -> Result<BTreeSet<u64>> {
-        let mut todo: Vec<_> = self
-            .patches
-            .get(&seq)
-            .context("missing version")?
-            .frontier
-            .iter()
-            .copied()
-            .collect();
-        let mut seen = BTreeSet::new();
-        while let Some(i) = todo.pop() {
-            if i == 0 || !seen.insert(i) {
-                continue;
-            }
-            let step = self.patches.get(&i).context("missing patch")?;
-            todo.extend(step.needs.values().copied());
-        }
-        Ok(seen)
-    }
-    fn dependencies(&self, r: &mut Revision) -> Result<()> {
-        let active = if let Some(base) = r.parents.first() {
-            r.frontier = self
-                .patches
-                .get(base)
-                .context("missing first parent")?
-                .frontier
-                .clone();
-            self.closure(*base)?
-        } else {
-            BTreeSet::new()
-        };
-        for p in r.changes.keys() {
-            let last = active
-                .iter()
-                .rev()
-                .find(|i| self.patches[i].changes.contains_key(p))
-                .copied()
-                .unwrap_or(0);
-            r.needs.insert(p.clone(), last);
-            r.frontier.remove(&last);
-        }
-        r.frontier.insert(r.seq);
-        Ok(())
-    }
-    fn recover(&mut self, r: Revision) -> Result<()> {
-        let mut expected = Revision {
-            seq: r.seq,
-            parents: r.parents.clone(),
-            changes: r.changes.clone(),
-            ..Default::default()
-        };
-        self.dependencies(&mut expected)?;
-        ensure!(
-            r.needs == expected.needs && r.frontier == expected.frontier,
-            "damaged dependencies"
-        );
-        self.patches.insert(r.seq, r);
-        Ok(())
-    }
     fn project(&self, order: impl IntoIterator<Item = u64>) -> Result<Index> {
         let mut state = Index::new();
         let mut last = BTreeMap::new();

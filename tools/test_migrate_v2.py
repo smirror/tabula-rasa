@@ -175,18 +175,58 @@ class Importer(unittest.TestCase):
                     error, hub_policy=[([["main"], [1, json.dumps(policy)]], b"")]
                 )
 
-    def test_lab(self):
-        def frame(key, stored_depth=0, **fields):
-            data = {
-                "seq": key,
-                "parents": [] if key == 1 else [1],
-                "depth": stored_depth,
-                "root": self.root,
-            }
-            body = json.dumps({**data, **fields}).encode()
-            address = hashlib.sha256(b"revision\0" + body).hexdigest()
-            return [[key], [address, len(body), stored_depth]], body
+    def test_pending_submissions(self):
+        [_, [payload, _, _]], _ = self.rows["submissions"][0]
+        tip = json.dumps({"head": json.loads(payload)["source"], "generation": 1})
+        self.check_import(
+            submissions=[
+                *self.rows["submissions"],
+                ([["work", "r"], [payload, None, 7]], b""),
+                ([["done", "r"], [payload, tip, 12]], b""),
+            ]
+        )
 
+    def frame(self, key, stored_depth=0, **fields):
+        data = {
+            "seq": key,
+            "parents": [] if key == 1 else [1],
+            "depth": stored_depth,
+            "root": self.root,
+        }
+        body = json.dumps({**data, **fields}).encode()
+        address = hashlib.sha256(b"revision\0" + body).hexdigest()
+        return [[key], [address, len(body), stored_depth]], body
+
+    def test_patch_recovery(self):
+        self.rows["lab_mode"] = [([[], ["patch"]], b"")]
+        first = self.frame(
+            1, root=None, changes={"x": None}, needs={"x": 0}, frontier=[1]
+        )
+        second = self.frame(
+            2, root=None, changes={"y": None}, needs={"y": 0}, frontier=[1, 2]
+        )
+
+        def merge(writer, frontier):
+            return self.frame(
+                3,
+                root=None,
+                parents=[2, 1],
+                changes={"x": None},
+                needs={"x": writer},
+                frontier=frontier,
+            )
+
+        self.check_import(lab_revisions=[merge(1, [2, 3]), first, second])
+        for revisions in (
+            [self.frame(1, root=None, frontier=[])],
+            [first, second, merge(0, [2, 3])],
+            [first, second, merge(1, [3])],
+        ):
+            with self.subTest(revisions=revisions):
+                self.check_import("damaged dependencies", lab_revisions=revisions)
+
+    def test_lab(self):
+        frame = self.frame
         first, second = frame(1), frame(2)
         self.check_import(lab_revisions=[second, first])
         self.check_import(

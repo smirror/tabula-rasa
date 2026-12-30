@@ -36,7 +36,10 @@ fn publish_dir(src: &Path, dest: &Path) -> Result<()> {
     let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
     #[cfg(target_os = "linux")]
     let rc = unsafe {
-        libc::renameat2(
+        // libc::renameat2 is not exposed on musl. Use the Linux syscall;
+        // kernels without it fail closed rather than falling back to rename.
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,

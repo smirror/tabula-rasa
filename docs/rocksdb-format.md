@@ -10,6 +10,8 @@
 |operations|actor,request|[payload,result]|
 |certified|id|[kind,epoch,prefix?]|
 |submissions|target,request|[payload,adopted?,rowid]|
+|pending_submissions|target,request|未採用の提出だけのrowid。旧版の部分索引に相当し、受理・採用と同じ書込単位で更新|
+|rewrites|id|書換えオブジェクトに限りtrue。旧版のby_kind索引に相当|
 |queue_blocked|target,request|[payload,context]|
 |identity_intents|id|data|
 |decision_file_v2|version,path|[epoch,file_id,birth,bytes,binding]|
@@ -41,7 +43,7 @@
 
 ## 同期・並行利用と復旧
 
-`rocksdb` 0.25.0、WAL有効、`set_use_fsync(true)`、`WriteOptions::set_sync(true)` を使う。プロセス内でエンジンを共有し、各 `Repo` は別々の未確定変更と認可セッションを持つ。複数キーを一貫して読む処理も、更新と同じゲートを取る。書込エラーなら共有中の全ハンドルで処理を止める。全ハンドルを閉じて再度開き、同一要求ID・同一内容で結果を確認する。タイムアウトは成功の証拠ではない。機器の電源断耐性は未検証。
+`rocksdb` 0.25.0、WAL有効、`set_use_fsync(true)`、`WriteOptions::set_sync(true)` を使う。WALをMANIFESTで追跡し、復旧設定は `AbsoluteConsistency` とする。破損したログの途中までを正常な状態として開かない。障害時にログを捨てたり修復を自動実行したりせず、原本を保全して復旧方針を確認する。プロセス内でエンジンを共有し、各 `Repo` は別々の未確定変更と認可セッションを持つ。複数キーを一貫して読む処理も、更新と同じゲートを取る。書込エラーなら共有中の全ハンドルで処理を止める。全ハンドルを閉じて再度開き、同一要求ID・同一内容で結果を確認する。タイムアウトは成功の証拠ではない。機器の電源断耐性は未検証。
 
 RocksDBを直接開くプロセスは同時に1つだけ。公開ディレクトリには形式と所有権ロック用の `TABULA`、他プロセスの待機通知用の `TABULA-REQUEST` がある。所有者は通知を確認し、処理中のトランザクションを終えてからDBを閉じて次に渡す。要求ロックと所有権ロックの取得には合計15秒の待ち上限がある。通信中や外部検査中にも別プロセスから権限を更新できる。改訂は確定時にも再確認する。ローカルのファイルロック・置換禁止renameを提供するファイルシステムが前提。DBの使用中は移動、コピー、内部ファイルの編集・削除をしない。
 
