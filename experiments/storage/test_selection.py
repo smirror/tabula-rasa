@@ -2,10 +2,9 @@ import hashlib
 import json
 import subprocess
 import unittest
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import mock_open, patch
+from unittest.mock import MagicMock, call, mock_open, patch
 
 if __package__:
     from . import selection as s
@@ -22,6 +21,30 @@ class StagedMatrixTest(unittest.TestCase):
                     s.phase_modes(phase, [mode])
         with self.assertRaises(ValueError):
             s.phase_modes("tune")
+
+    def test_rocksdb_only_cli(self):
+        for phase, count in (("common", 10), ("scale", 8), ("long", 1)):
+            argv = [
+                "selection.py",
+                "bin",
+                phase,
+                "out",
+                "--scratch",
+                ".",
+                "--modes",
+                "rocksdb",
+            ]
+            with (
+                patch("sys.argv", argv),
+                patch.object(Path, "open", mock_open()),
+                patch.object(s, "collect") as collect,
+            ):
+                s.main()
+            args = collect.call_args.args[0]
+            self.assertEqual(args.scratch, Path("."))
+            cases = [spec for batch in s.trials(args) for spec in batch]
+            self.assertEqual(len(cases), count)
+            self.assertEqual({spec["mode"] for spec in cases}, {"rocksdb"})
 
     def test_prefix_is_scoped_to_verified_device_cells(self):
         spec = {"mode": "rocksdb", "w": 1, "steps": 2}
@@ -99,13 +122,12 @@ class SelectionTest(unittest.TestCase):
             patch.object(s.subprocess, "run", side_effect=self.respond)
         )
         self.enterContext(patch.object(s.platform, "platform", return_value="test"))
-        self.enterContext(patch.object(Path, "mkdir"))
+        self.mkdir = self.enterContext(patch.object(Path, "mkdir"))
         self.enterContext(patch.object(s, "digest", side_effect=lambda p: p.name))
         self.space = self.enterContext(patch.object(s.shutil, "disk_usage"))
         self.space.return_value.free = 50 * 1024**3
-        self.scratch = self.enterContext(
-            patch.object(s, "scratch", return_value=nullcontext("unused"))
-        )
+        self.scratch = self.enterContext(patch.object(s.tempfile, "TemporaryDirectory"))
+        self.scratch.return_value.__enter__.return_value = "unused"
         self.link = self.enterContext(patch.object(s.os, "link"))
 
     def respond(self, command, **kwargs):
@@ -175,6 +197,40 @@ class SelectionTest(unittest.TestCase):
             self.process.call_args_list[0].args[0], [self.args.bin, "--selection-info"]
         )
 
+        self.mkdir.assert_called_once_with(parents=True, exist_ok=True)
+        self.space.assert_called_with(s.TMP)
+        self.scratch.assert_called_with(prefix="storage-tmp-", dir=s.TMP)
+
+    def test_external_scratch(self):
+        root = self.args.bin.parent
+        self.args.scratch = root / ".." / root.name
+        fixture, cell = MagicMock(), MagicMock()
+        fixture.__enter__.return_value = str(root / "storage-tmp-fixture")
+        cell.__enter__.return_value = str(root / "storage-tmp-cell")
+        self.scratch.side_effect = [fixture, cell]
+        self.responses["measure"] = subprocess.TimeoutExpired(
+            "measure", s.ACTION_TIMEOUT
+        )
+        self.failure("measure")
+        self.mkdir.assert_not_called()
+        self.assertEqual(self.rows[0]["scratch"], str(root))
+        self.assertEqual(self.space.call_args_list, [call(root)] * 2)
+        self.assertEqual(
+            self.scratch.call_args_list, [call(prefix="storage-tmp-", dir=root)] * 2
+        )
+        child = self.process.call_args.kwargs
+        self.assertEqual(child["env"]["TMPDIR"], str(root / "storage-tmp-cell"))
+        self.assertEqual(child["cwd"], child["env"]["TMPDIR"])
+        cell.__exit__.assert_called_once()
+        fixture.__exit__.assert_called_once()
+
+    def test_missing_or_non_directory_scratch(self):
+        for root in (self.args.bin, self.args.bin.with_name("missing-scratch")):
+            self.args.scratch = root
+            self.failure("provenance")
+        self.mkdir.assert_not_called()
+        self.scratch.assert_not_called()
+
     def test_capability_before_fixture(self):
         self.args.modes = ["p20"]
         for self.info in ({"p20_archive": False}, {}, {"p20_archive": 1}, []):
@@ -215,6 +271,17 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual(
                     self.rows[0]["bin_sha256" if key == "sha256" else key], value
                 )
+
+            root = self.args.bin.parent
+            read.return_value = json.dumps(
+                build | {"scratch": str(root / ".." / root.name)}
+            )
+            self.failure("provenance")
+            self.args.scratch = root.parent
+            self.failure("provenance")
+            self.args.scratch = root
+            s.collect(self.args, self.rows.append)
+            self.assertEqual(self.rows[-1]["event"], "end")
 
     def test_space_before_fixture(self):
         self.space.return_value.free = 0

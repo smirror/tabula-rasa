@@ -44,9 +44,15 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def output(command, cwd=ROOT, timeout=30):
+def output(command, cwd=ROOT, timeout=30, env=None):
     return subprocess.run(
-        command, cwd=cwd, capture_output=True, text=True, check=True, timeout=timeout
+        command,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=timeout,
+        env=env,
     ).stdout
 
 
@@ -119,7 +125,9 @@ def provenance(args):
 
 def execute(exe, spec, action, cwd):
     command = [exe, "--selection", json.dumps(dict(spec, action=action))]
-    row = object_row(output(command, cwd, ACTION_TIMEOUT))
+    # The cell context removes child temporaries even on timeout.
+    env = dict(os.environ, TMPDIR=str(cwd)) if action == "measure" else None
+    row = object_row(output(command, cwd, ACTION_TIMEOUT, env=env))
     if not isinstance(row.get("sha256"), str) or not row["sha256"]:
         raise ValueError("missing input hash")
     return row
@@ -173,12 +181,12 @@ def trials(args):
         yield cases
 
 
-def scratch():
-    return tempfile.TemporaryDirectory(prefix="storage-tmp-", dir=TMP)
+def scratch(root):
+    return tempfile.TemporaryDirectory(prefix="storage-tmp-", dir=root)
 
 
-def check_space():
-    if shutil.disk_usage(TMP).free < 20 * 1024**3:
+def check_space(root):
+    if shutil.disk_usage(root).free < 20 * 1024**3:
         raise OSError("low scratch space")
 
 
@@ -220,15 +228,16 @@ def verified_prefix(paths, phase, binary):
 
 
 def run(args, save, context):
+    root = getattr(args, "scratch", None) or TMP
     previous = getattr(args, "previous", {})
     for cases in trials(args):
         if all(trial_key(s, r) in previous for s in cases for r in (1, 2, 3)):
             continue
         context.clear()
         context.update(action="preflight", spec=cases[0])
-        check_space()
+        check_space(root)
         context.update(action="prepare")
-        with scratch() as fixture:
+        with scratch(root) as fixture:
             meta = execute(args.bin, cases[0], "prepare", fixture)
             save(dict(event="fixture", spec=cases[0], **meta))
             for rnd in range(1, 2 if args.phase == "pilot" else 4):
@@ -247,7 +256,7 @@ def run(args, save, context):
                         continue
                     context.clear()
                     context.update(action="preflight", spec=spec, round=rnd)
-                    check_space()
+                    check_space(root)
                     t = time.monotonic()
                     save(
                         {
@@ -258,7 +267,7 @@ def run(args, save, context):
                         }
                     )
                     context.update(action="measure")
-                    with scratch() as cell:
+                    with scratch(root) as cell:
                         os.link(Path(fixture) / "input", Path(cell) / "input")
                         try:
                             record = execute(args.bin, spec, "measure", cell)
@@ -324,7 +333,14 @@ def collect(args, save):
     context = {"action": "provenance"}
     try:
         args.bin = args.bin.resolve(strict=True)
+        external = getattr(args, "scratch", None) is not None
+        root = args.scratch.resolve(strict=True) if external else TMP.resolve()
+        if external and not root.is_dir():
+            raise NotADirectoryError(f"not a scratch directory: {root}")
         identity = provenance(args)
+        build = identity.get("build", {})
+        if "scratch" in build and Path(build["scratch"]).resolve() != root:
+            raise ValueError("P20 build scratch mismatch")
         sources = getattr(args, "resume_from", [])
         args.previous = verified_prefix(sources, args.phase, identity["bin_sha256"])
         save(
@@ -332,6 +348,7 @@ def collect(args, save):
                 "event": "run",
                 "os": platform.platform(),
                 "phase": args.phase,
+                "scratch": str(root),
                 **identity,
                 "commit": output(["git", "rev-parse", "HEAD"]).strip(),
                 "timeout_s": ACTION_TIMEOUT,
@@ -340,7 +357,10 @@ def collect(args, save):
             }
         )
         context.update(action="preflight")
-        TMP.mkdir(parents=True, exist_ok=True)
+        if not external:
+            TMP.mkdir(parents=True, exist_ok=True)
+        else:
+            args.scratch = root
         run(args, save, context)
     except (
         OSError,
@@ -386,8 +406,9 @@ def main():
         "phase", choices=["pilot", "sync", "tune", "common", "long", "scale"]
     )
     p.add_argument("output", type=Path)
+    p.add_argument("--scratch", type=Path, help="existing dedicated scratch root")
     p.add_argument("--width", type=int, choices=WIDTHS)
-    p.add_argument("--modes", nargs="+", choices=MODES)
+    p.add_argument("--modes", nargs="+", choices=FINALISTS)
     p.add_argument("--layout", choices=["shared", "independent", "both"])
     p.add_argument(
         "--settings", type=Path, help="selected group settings: mode -> [limit,wait_us]"

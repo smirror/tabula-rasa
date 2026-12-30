@@ -1,6 +1,6 @@
 # P9 追加比較：ローカルの記録を永続化する層
 
-**外付けSSDの2候補**：[RocksDB・Fjall集約の実測と再集計](SSD-FINALISTS.md)・[予選と対象変更](SCREEN.md)。採用先は未決定。
+**選定結果：[常駐型の同期WAL RocksDB](DECISION.md)**（本体移行は対象外）。[外付けSSDの実測と再集計](SSD-FINALISTS.md)・[予選と対象変更](SCREEN.md)。
 
 **次世代ストレージ選定**：[事前計画](SELECTION-PLAN.md)・[同期条件と保存方式の診断](SELECTION.md)・[通信](TRANSPORT.md)・[ハイブリッド](HYBRID.md)・[障害復旧](RECOVERY.md)。以下のP9実験とは条件を区別する。
 

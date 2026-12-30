@@ -1,9 +1,11 @@
 """Collect verified RocksDB/Fjall cells, preserving each original, not a cross-tier rank."""
 
 import argparse
+import csv
 import hashlib
 import itertools
 import json
+import sys
 from pathlib import Path
 from statistics import median
 
@@ -12,8 +14,8 @@ from paired_report import percentile, require
 from selection import FINALISTS, WIDTHS
 
 
-def expected():
-    for mode in FINALISTS:
+def expected(modes=FINALISTS):
+    for mode in modes:
         for w, independent in itertools.product(WIDTHS, (False, True)):
             yield "common", mode, 40000, 2, w, independent
         for n, k, independent in itertools.product(
@@ -48,9 +50,16 @@ def observe(row, phase):
     grouped = spec["mode"] == "fjall-group"
     sync = meter["fullfsync" if grouped else "fsync"]
     require(sync["calls"] > 0 and not any(x["errors"] for x in meter.values()), spec)
-    if grouped:
-        stores = w if spec["independent"] else 1
-        require(len(row["after"]) == stores, spec)
+    stores = w if spec["independent"] else 1
+    require(len(row["after"]) == len(row["before"]) == stores, spec)
+    if not grouped:
+        wal = [
+            end["wal_syncs"] - start["wal_syncs"]
+            for start, end in zip(row["before"], row["after"])
+        ]
+        require(wal == [w * steps // stores] * stores, "WAL coverage mismatch")
+        require(sync["calls"] >= sum(wal), "insufficient fsync calls")
+    else:
         for stat in row["after"]:
             hist = stat["batch_sizes"]
             require(
@@ -95,15 +104,17 @@ def observe(row, phase):
     if steps == 4096:
         detail = long_report.details(row)
         field = "compactions_completed" if grouped else "compactions"
-        result["compactions"] = (
+        result["worker_passes" if grouped else "compactions"] = (
             detail["maintenance_after"][field] - detail["maintenance_before"][field]
         )
+    if not grouped:
+        result["wal_syncs"] = sum(wal)
     return result
 
 
-def collect(paths, settings):
+def collect(paths, settings, modes=FINALISTS):
     data, fixtures, bins, manifest = {}, {}, {}, {}
-    valid = set(expected())
+    valid = set(expected(modes))
     for path in paths:
         with path.open("rb") as stream:
             manifest[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -121,7 +132,7 @@ def collect(paths, settings):
             )
             require(bins.setdefault(probe, ident) == ident, "mixed builds")
             for row in map(json.loads, stream):
-                if row["event"] != "cell" or row["spec"]["mode"] not in FINALISTS:
+                if row["event"] != "cell" or row["spec"]["mode"] not in modes:
                     continue
                 spec = row["spec"]
                 key = (
@@ -155,27 +166,45 @@ def collect(paths, settings):
                     k: median(r[k] for r in data[key].values()) for k in data[key][1]
                 },
             }
-            for key in expected()
+            for key in expected(modes)
         ],
     }
+
+
+def write_csv(result, output):
+    # Allowlist only numeric metrics and public conditions, never local paths.
+    keys = sorted({name for cell in result["cells"] for name in cell["median"]})
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(
+        ["phase", "mode", "files", "changes", "writers", "independent", "round", *keys]
+    )
+    for cell in result["cells"]:
+        for rnd, metrics in sorted(cell["rounds"].items()):
+            writer.writerow([*cell["key"], rnd, *(metrics.get(k) for k in keys)])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
-    folder = parser.parse_args().folder
+    parser.add_argument("--rocks-only", action="store_true", help="HDD follow-up")
+    parser.add_argument("--csv", action="store_true")
+    args = parser.parse_args()
+    folder = args.folder
     paths = sorted(
         p
         for pattern in ("common-w*", "scale*", "long*")
         for p in folder.glob(pattern + ".jsonl")
         if not p.name.endswith(".guard.jsonl")
     )
-    print(
-        json.dumps(
-            collect(paths, json.loads((folder / "settings.json").read_text())),
-            allow_nan=False,
-        )
+    modes = ("rocksdb",) if args.rocks_only else FINALISTS
+    settings = (
+        {} if args.rocks_only else json.loads((folder / "settings.json").read_text())
     )
+    result = collect(paths, settings, modes)
+    if args.csv:
+        write_csv(result, sys.stdout)
+    else:
+        print(json.dumps(result, allow_nan=False))
 
 
 if __name__ == "__main__":
