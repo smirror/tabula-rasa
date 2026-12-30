@@ -21,6 +21,7 @@ fn ambiguous_sync_fences_all_handles_and_replay_recovers_once() -> Result<()> {
     let repo = Repo::open(&path)?;
     let other = Repo::open(&path)?;
     assert_eq!(repo.db.state_digest()?, before);
+    let previous = fs::read(path.join("TABULA-SYNC"))?;
     repo.db.fail_sync.set(Some(SyncFault::After));
     assert!(record(&repo).unwrap_err().to_string().contains("uncertain"));
     assert!(other.tip("work").is_err());
@@ -29,6 +30,7 @@ fn ambiguous_sync_fences_all_handles_and_replay_recovers_once() -> Result<()> {
     drop(other);
     drop(repo);
     let reopened = Repo::open(&path)?;
+    assert_ne!(fs::read(path.join("TABULA-SYNC"))?, previous);
     let tip = record(&reopened)?;
     assert_eq!(tip.generation, 1);
     assert_eq!(tip, reopened.tip("work")?);
@@ -72,6 +74,52 @@ fn conflicting_writers_share_one_generation_and_one_receipt() -> Result<()> {
         repo.db.scan::<(String, String)>("operations", &[])?.len(),
         1
     );
+    Ok(())
+}
+
+#[test]
+fn pre_index_prototype_is_not_a_published_format() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    let r = Repo::init(&path)?;
+    r.submit("main", &r.tip("work")?.head, "waiting", &[])?;
+    drop(r);
+    fs::write(path.join(READY), b"Tabula Rasa 3\n")?;
+    let error = Repo::open(&path).err().context("prototype accepted")?;
+    assert!(error.to_string().contains("unsupported store format"));
+    Ok(())
+}
+
+#[test]
+fn complete_batch_truncation_cannot_hide_acknowledged_writes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    let r = Repo::init(&path)?;
+    let head = r.tip("main")?.head;
+    r.branch("earlier", &head)?;
+    let log = fs::read_dir(&path)?
+        .filter_map(|f| f.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "log"))
+        .max()
+        .context("no active log")?;
+    let boundary = fs::metadata(&log)?.len();
+    assert!(boundary > 0);
+    r.branch("later", &head)?;
+    drop(r);
+    assert!(fs::metadata(&log)?.len() > boundary);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(log)?
+        .set_len(boundary)?;
+    for _ in 0..2 {
+        let error = Repo::open(&path)
+            .err()
+            .context("truncated WAL was accepted")?;
+        assert!(
+            error.to_string().contains("lost acknowledged batches"),
+            "{error:#}"
+        );
+    }
     Ok(())
 }
 

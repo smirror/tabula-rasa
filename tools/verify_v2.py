@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -216,9 +217,38 @@ def verify(root, old, new, importer):
         )
     compare("audit", head, db="terminal")
     compare("file-id", head, "src/c", db="terminal")
+
+    # Race two CLI processes at the same imported generation. Apply only the
+    # winner to the old copy, then compare replays and stale writes on both.
+    (work / "cfg").write_bytes(b"different\n")
+    write = ("record-fast", "work", head, str(rewritten["generation"]), work)
+    requests = [(*write, key, key, "cfg") for key in ("race-a", "race-b")]
+    converted = root / "new" / "hub"
+
+    def compete(args):
+        return subprocess.run(
+            [new, "--db", converted, *args],
+            capture_output=True,
+            check=False,
+            timeout=90,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(compete, requests))
+    winners = [i for i, result in enumerate(results) if result.returncode == 0]
+    expect(len(winners), 1, "single successful writer")
+    won = winners[0]
+    expect(b"stale tip" in results[1 - won].stderr, True, "conflict")
+    result = json.loads(results[won].stdout)
+    expect(result["generation"], rewritten["generation"] + 1, "single advance")
+    expect(compare(*requests[won]), result, "winner replay")
+    for db, binary in [(converted, new), (oracle / "hub", old)]:
+        cli(binary, db, *requests[1 - won], failure="stale tip")
+    expect(compare("tip", "work"), result, "stable after conflict")
+    compare("audit", result["head"])
     expect(hashes(source), before, "source unchanged")
     print(
-        "Verified b9f5377 migration, interruption/retry, receipts, identity, queue and terminal sync:",
+        "Verified b9f5377 migration, interruption/retry, receipts, identity, queue, terminal sync and racing writers:",
         before,
     )
 

@@ -3,10 +3,11 @@
 //! while a hub worker waits on TLS or a checker). Locks carry no user data
 //! and disappear on process death. Never steal an active transaction.
 use super::{OPEN, READY, WAIT};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rocksdb::{DB, Options};
 use std::{
-    fs::{File, TryLockError},
+    fs::{self, File, TryLockError},
+    io::Write,
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, OnceLock},
@@ -15,6 +16,50 @@ use std::{
 };
 
 pub(super) const REQUEST: &str = "TABULA-REQUEST";
+// Private engine bookkeeping, not part of the logical repository digest.
+pub(super) const CLOCK: &[u8] = b"\0batch";
+const WATERMARK: &str = "TABULA-SYNC";
+
+// AbsoluteConsistency catches damaged records but cannot distinguish clean
+// EOF from an active WAL truncated at a complete batch boundary. Keep an
+// independent, atomically replaced lower bound on acknowledged batches.
+pub(super) fn persist_floor(path: &Path, batch: u64) -> Result<()> {
+    let mut file = tempfile::Builder::new()
+        .prefix(".tabula-sync-")
+        .tempfile_in(path)?;
+    file.write_all(&batch.to_be_bytes())?;
+    file.write_all(&(!batch).to_be_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path.join(WATERMARK))?;
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn clock(db: &DB) -> Result<u64> {
+    let bytes = db.get(CLOCK)?.context("missing batch counter")?;
+    Ok(u64::from_be_bytes(bytes.as_slice().try_into()?))
+}
+
+fn check_floor(path: &Path, db: &DB) -> Result<()> {
+    let bytes = fs::read(path.join(WATERMARK)).context("missing sync watermark")?;
+    ensure!(bytes.len() == 16, "invalid sync watermark");
+    let floor = u64::from_be_bytes(bytes[..8].try_into()?);
+    ensure!(
+        floor != 0 && !floor == u64::from_be_bytes(bytes[8..].try_into()?),
+        "invalid sync watermark"
+    );
+    let recovered = clock(db)?;
+    ensure!(recovered >= floor, "WAL recovery lost acknowledged batches");
+    // A crash or uncertain I/O result after WAL sync but before updating the
+    // floor may leave the DB ahead. Fence that result before serving replays.
+    if recovered > floor {
+        persist_floor(path, recovered)?;
+    } else {
+        // The prior owner may have failed after rename but before dir sync.
+        File::open(path)?.sync_all()?;
+    }
+    Ok(())
+}
 
 struct Owner {
     // Drop RocksDB (including its LOCK) before releasing the ownership lock.
@@ -48,6 +93,9 @@ fn open(path: &Path, create: bool) -> Result<DB> {
     options.set_max_open_files(256);
     let db = DB::open(&options, path)?;
     db.flush_wal(true)?;
+    if !create {
+        check_floor(path, &db)?;
+    }
     Ok(db)
 }
 
@@ -118,6 +166,11 @@ impl Lease {
             request,
             current: Mutex::new(current),
         })
+    }
+
+    pub(super) fn acknowledge(&self, batch: u64) -> Result<()> {
+        self.check_path()?;
+        persist_floor(&self.path, batch)
     }
 
     pub(super) fn acquire(&self) -> Result<Engine<'_>> {

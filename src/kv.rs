@@ -22,7 +22,7 @@ use std::{
 };
 
 const READY: &str = "TABULA";
-const MAGIC: &[u8] = b"Tabula Rasa 3\n";
+const MAGIC: &[u8] = b"Tabula Rasa 3; pending-index; sync-floor\n";
 const WAIT: Duration = Duration::from_secs(15);
 
 // Never replace even an empty directory created concurrently at the destination.
@@ -204,6 +204,13 @@ impl Transaction<'_> {
         options.set_sync(true);
         self.shared.lease.check_path()?;
         let engine = self.shared.lease.acquire()?;
+        // Include an increasing token in the batch itself: a MANIFEST sequence
+        // number on its own does not establish that the data was recovered.
+        let token = engine
+            .latest_sequence_number()
+            .checked_add(1)
+            .context("sequence exhausted")?;
+        batch.put(lease::CLOCK, token.to_be_bytes());
         let write = || -> Result<()> { Ok(engine.write_opt(batch, &options)?) };
         #[cfg(not(test))]
         let result = write();
@@ -215,7 +222,7 @@ impl Transaction<'_> {
             }
             None => write(),
         };
-        if let Err(e) = result {
+        if let Err(e) = result.and_then(|()| self.shared.lease.acknowledge(token)) {
             // The batch may have reached the WAL. No handle may acknowledge a
             // replay until the last handle closes and recovery succeeds.
             self.shared.fenced.store(true, Ordering::Release);
@@ -494,6 +501,9 @@ impl Db {
     pub(crate) fn state_digest(&self) -> Result<String> {
         let mut hash = Sha256::new();
         self.visit(&[], |k, v| {
+            if k == lease::CLOCK {
+                return Ok(());
+            }
             for data in [k, v] {
                 hash.update((data.len() as u64).to_le_bytes());
                 hash.update(data);
@@ -592,7 +602,7 @@ impl Db {
                 fs::rename(file.path(), stage.join(file.file_name()))?;
             }
             fs::remove_dir(copy)?;
-            Ok(())
+            lease::persist_floor(stage, lease::clock(&engine)?)
         })
     }
 }
