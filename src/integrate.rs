@@ -122,7 +122,7 @@ impl Repo {
             return Ok(c.clone());
         }
         let bytes = self.get(crate::store::COMMIT, id)?;
-        let c = std::sync::Arc::new(serde_json::from_slice::<Commit>(&bytes)?);
+        let c = std::sync::Arc::new(crate::store::decode_record::<Commit>(&bytes)?);
         if cache.entries.len() >= HISTORY_CAPACITY {
             #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.capacity_clears += 1);

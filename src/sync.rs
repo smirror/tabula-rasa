@@ -28,10 +28,12 @@ mod limits;
 const MAX_TRANSFER: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Header {
     actor: Id,
     head: Id,
     // Lengths also make the transfer self-delimiting. The object ID includes the kind.
+    #[serde(deserialize_with = "manifest::inventory")]
     objects: BTreeMap<Id, (String, usize)>,
 }
 
@@ -121,7 +123,7 @@ impl Repo {
             };
             match kind {
                 COMMIT => {
-                    let c: Commit = serde_json::from_slice(&body)?;
+                    let c: Commit = crate::store::decode_record(&body)?;
                     ensure!(c.parents.len() <= 2, "unsupported parents");
                     // A false move can silently distort later three-way comparisons.
                     // Check ordinary edges on full transfer/audit as well as on

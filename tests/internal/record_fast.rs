@@ -46,7 +46,9 @@ fn concurrent_change_or_late_receipt_failure_cannot_publish() -> Result<()> {
         other.record_fast("work", &tip, edits(), "r", "", |_| Ok(file("x")))?;
         Ok(file("x"))
     });
-    assert!(race.unwrap_err().to_string().contains("stale tip"));
+    let race = race.unwrap_err();
+    assert!(race.to_string().contains("stale tip"));
+    assert_eq!(crate::classify_error(&race), crate::ErrorCode::Conflict);
     let replay = r.record_fast("work", &tip, edits(), "r", "", |_| panic!())?;
     assert_eq!(replay.generation, 1);
     assert_eq!(r.tip("work")?, replay);

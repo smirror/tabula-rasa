@@ -85,7 +85,7 @@ fn validate_object(kind: &str, data: &[u8]) -> Result<()> {
     match kind {
         "blob" => Ok(()),
         "node" => decode::<crate::tree::Node>(data),
-        "commit" => decode::<Commit>(data),
+        "commit" => crate::store::decode_record::<Commit>(data).map(drop),
         "rewrite" => decode::<crate::Rewrite>(data),
         "candidate" => decode::<crate::Candidate>(data),
         "verified" => decode::<crate::Verification>(data),
@@ -384,8 +384,7 @@ impl Import {
                 "wrong intent digest"
             ),
             "submissions" => {
-                let item: crate::Submission = serde_json::from_str(text(&values[0]))?;
-                ensure!(item.request == key[1], "wrong submission key");
+                crate::Submission::decode_receipt(&key[1], text(&values[0]))?;
                 if let Some(adopted) = values[1].as_str() {
                     let tip: Tip = serde_json::from_str(adopted)?;
                     ensure!(tip.generation >= 0, "invalid adoption generation");

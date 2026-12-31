@@ -135,3 +135,36 @@ jobs:
                   '--importer', importer, '--scratch', tmp)
           if scratch.exists():
               raise SystemExit('Scratch cleanup failed')
+      - name: Verify P22 compatibility with the pinned CLI
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          old = 'bd2d54ab8f20a852e1da88abb672769355890a9a'
+          new = subprocess.run(['git', 'rev-parse', 'HEAD'], check=True,
+                               capture_output=True, text=True).stdout.strip()
+          # Only the default build runs in this fresh target. Never guess between archives.
+          libs = list(Path('target/debug/build').glob('librocksdb-sys*/**/out/librocksdb.a'))
+          if len(libs) != 1 or not libs[0].is_file():
+              raise SystemExit(f'Expected one RocksDB static archive, found {libs}')
+
+          with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+              root = Path(tmp)
+              archive = root / 'old.tar'
+              env = dict(os.environ, TMPDIR=tmp, GIT_NO_REPLACE_OBJECTS='1',
+                         CARGO_TARGET_DIR=str(root / 'target'), CARGO_BUILD_BUILD_DIR=str(root / 'build'),
+                         ROCKSDB_LIB_DIR=str(libs[0].resolve().parent), ROCKSDB_STATIC='1')
+              subprocess.run(['git', 'archive', '-o', archive, old,
+                              'Cargo.lock', 'Cargo.toml', 'src', 'examples'], env=env, check=True)
+              subprocess.run(['tar', '-xf', archive], cwd=root, env=env, check=True)
+              for name in ('Cargo.lock', 'Cargo.toml'):
+                  if (root / name).read_bytes() != Path(name).read_bytes():
+                      raise SystemExit(f'{name} changed; review RocksDB reuse before linking')
+              subprocess.run(['cargo', 'build', '--offline', '--locked', '-j2', '--bin', 'tabula-rasa'],
+                             cwd=root, env=env, check=True)
+              subprocess.run(['python3', '-B', 'tools/verify_p22.py',
+                              '--old', root / 'target/debug/tabula-rasa', '--new', 'target/debug/tabula-rasa',
+                              '--old-revision', old, '--new-revision', new], env=env, check=True)

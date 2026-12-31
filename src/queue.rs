@@ -8,10 +8,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
+mod compatibility;
+#[cfg(test)]
 mod differential;
 mod ready;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Submission {
     pub request: String,
     pub source: Id,
@@ -73,11 +76,33 @@ struct Pending {
     sequence: i64,
 }
 
+impl Submission {
+    // The key and the full, immutable value must agree. The original writer
+    // sorted dependencies and rejected duplicates before writing. Do not fix
+    // up malformed stored evidence or silently accept future fields.
+    pub(crate) fn decode_receipt(request: &str, payload: &str) -> Result<Self> {
+        let item: Self = crate::store::decode_record(payload.as_bytes())?;
+        if item.request != request
+            || crate::check_path(request).is_err()
+            || !crate::store::valid_id(&item.source)
+            || !item.after.windows(2).all(|pair| pair[0] < pair[1])
+            || item
+                .after
+                .iter()
+                .any(|key| key == request || crate::check_path(key).is_err())
+        {
+            return Err(crate::error::failure(
+                crate::ErrorCode::InvalidData,
+                "invalid submission receipt",
+            ));
+        }
+        Ok(item)
+    }
+}
+
 impl Pending {
     fn decode(self) -> Result<Submission> {
-        let item: Submission = serde_json::from_str(&self.payload)?;
-        ensure!(item.request == self.request, "submission key mismatch");
-        Ok(item)
+        Submission::decode_receipt(&self.request, &self.payload)
     }
 }
 
@@ -87,7 +112,7 @@ impl Repo {
         row.map(|(data, published, _)| {
             Ok(SubmissionStatus {
                 target: target.into(),
-                submission: serde_json::from_str(&data)?,
+                submission: Submission::decode_receipt(request, &data)?,
                 adopted: published.as_deref().map(serde_json::from_str).transpose()?,
             })
         })
@@ -115,11 +140,13 @@ impl Repo {
         };
         let replay = || -> Result<Option<SubmissionStatus>> {
             let old = self.status(target, request)?;
-            if let Some(s) = &old {
-                ensure!(
-                    s.submission == entry,
-                    "submission ID reused with another payload"
-                );
+            if let Some(s) = &old
+                && s.submission != entry
+            {
+                return Err(crate::error::failure(
+                    crate::ErrorCode::Conflict,
+                    "submission ID reused with another payload",
+                ));
             }
             Ok(old)
         };
@@ -473,9 +500,19 @@ impl Repo {
             let key = [c.target.as_str(), item.request.as_str()];
             let Some((payload, None, sequence)) = self.db.get::<Receipt>("submissions", &key)?
             else {
-                anyhow::bail!("stale submission");
+                return Err(crate::error::failure(
+                    crate::ErrorCode::Conflict,
+                    "stale submission",
+                ));
             };
-            ensure!(payload == serde_json::to_string(item)?, "stale submission");
+            // Compare the same value as submit replay, not a new encoding of
+            // it. Keep the exact payload while filling in the adoption tip.
+            if Submission::decode_receipt(&item.request, &payload)? != *item {
+                return Err(crate::error::failure(
+                    crate::ErrorCode::Conflict,
+                    "stale submission",
+                ));
+            }
             ensure!(
                 self.db.required::<i64>("pending_submissions", &key)? == sequence,
                 "inconsistent pending submission"

@@ -7,7 +7,8 @@ use super::{
     series::{Delivery, Series},
 };
 use crate::{
-    Commit, Id, Repo,
+    Commit, ErrorCode, Id, Repo,
+    error::failure,
     hub::Session,
     store::{BLOB, COMMIT, MAX_BYTES, NODE, digest},
     tree::Node,
@@ -180,11 +181,27 @@ impl Credentials {
         Ok(config)
     }
 }
-fn leaf(state: &rustls::CommonState) -> Result<&CertificateDer<'static>> {
+fn check_protocol(alpn: Option<&[u8]>) -> Result<()> {
     ensure!(
-        !state.is_handshaking() && state.alpn_protocol() == Some(PROTOCOL),
-        "unrecognized repository peer"
+        alpn == Some(PROTOCOL),
+        failure(ErrorCode::UnsupportedFormat, "unrecognized repository peer")
     );
+    Ok(())
+}
+
+#[test]
+fn compatibility_requires_exact_repository_protocol() -> Result<()> {
+    check_protocol(Some(b"tabula/1"))?;
+    for protocol in [None, Some(b"tabula/2".as_slice()), Some(b"tabula/10")] {
+        let error = check_protocol(protocol).unwrap_err();
+        assert_eq!(crate::classify_error(&error), ErrorCode::UnsupportedFormat);
+    }
+    Ok(())
+}
+
+fn leaf(state: &rustls::CommonState) -> Result<&CertificateDer<'static>> {
+    ensure!(!state.is_handshaking(), "unrecognized repository peer");
+    check_protocol(state.alpn_protocol())?;
     state
         .peer_certificates()
         .and_then(|chain| chain.first())
@@ -325,6 +342,9 @@ fn read_gap_is_bound_to_the_requested_operation_and_selection() {
             panic!("diagnostic became data")
         };
         assert_eq!(e.is::<crate::gap::Need>(), ok, "{op} {kind} {prefix}");
+        if ok {
+            assert_eq!(crate::classify_error(&e), ErrorCode::Need);
+        }
         for (wrong_op, wrong_boundary) in [("pull", &head), (op, &other)] {
             let mut input = bytes.as_slice();
             let Err(e) = read_start(&mut input, wrong_op, wrong_boundary, &paths) else {
@@ -367,7 +387,7 @@ fn sparse(
     };
     load(&mut objects, COMMIT, head)?;
     let mut seen = BTreeSet::new();
-    let commit: Commit = serde_json::from_slice(&objects[head].1)?;
+    let commit: Commit = crate::store::decode_record(&objects[head].1)?;
     for path in paths {
         let file = repo.lookup_with(&commit.snapshot, path, true, |id, prefix| {
             if !objects.contains_key(id) {
@@ -684,7 +704,9 @@ impl Repo {
             Remote::Hub { .. } => match take(&mut io, HUB_REPLY)? {
                 HubReply::Success(value) => value,
                 HubReply::Need(need) => return Err(need.into()),
-                HubReply::Refused => anyhow::bail!("hub request refused"),
+                HubReply::Refused => {
+                    return Err(failure(ErrorCode::Refused, "hub request refused"));
+                }
             },
         };
         Ok(Exchange {

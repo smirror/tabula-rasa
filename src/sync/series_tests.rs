@@ -8,6 +8,29 @@ pub(super) fn stop(stage: &str) {
 }
 
 #[test]
+fn compatibility_series_requires_lossless_encoding() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let r = Repo::init(tmp.path().join("repo"))?;
+    let base = r.tip("work")?.head;
+    let mut child = r.commit(&base)?;
+    child.parents = vec![base.clone()];
+    child.operation = "legacy".into();
+    let raw = serde_json::to_vec_pretty(&child)?;
+    let head = r.put(COMMIT, &raw)?;
+    let error = r.describe_series(&base, &head).err().expect("lossy series");
+    assert_eq!(
+        crate::classify_error(&error),
+        crate::ErrorCode::UnsupportedFormat
+    );
+    let mut bytes = Vec::new();
+    r.send(&head, &mut bytes)?;
+    let target = Repo::init(tmp.path().join("target"))?;
+    assert_eq!(target.receive(&bytes[..], "legacy")?, head);
+    assert_eq!(target.get(COMMIT, &head)?, raw);
+    Ok(())
+}
+
+#[test]
 fn admission_crash_and_lost_response() -> Result<()> {
     if let Some(root) = std::env::var_os("P9_SERIES_CHILD") {
         let root = std::path::Path::new(&root);

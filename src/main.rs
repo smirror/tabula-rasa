@@ -3,8 +3,14 @@ mod resolve_cli;
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
-use tabula_rasa::{Change, Edit, Plan, Repo, Tip, work};
+use std::{
+    fs::File,
+    io::Write,
+    os::fd::{AsFd, AsRawFd},
+    path::PathBuf,
+    process::ExitCode,
+};
+use tabula_rasa::{Change, Edit, Plan, Repo, Tip, classify_error, work};
 
 #[derive(Parser)]
 #[command(about = "Scoped snapshot VCS (Unix prototype)")]
@@ -12,6 +18,9 @@ struct Cli {
     /// Keep this store outside the working directory.
     #[arg(long)]
     db: PathBuf,
+    /// Report operation failures as code/retry JSON on stderr instead of diagnostics.
+    #[arg(long)]
+    json_errors: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -318,8 +327,35 @@ fn read_edits(
     }
     Ok(edits)
 }
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
+    if !cli.json_errors {
+        return run(cli).map(|()| ExitCode::SUCCESS);
+    }
+
+    // Checkers inherit stderr for both output streams. Reserve a private,
+    // close-on-exec copy for the JSON result before starting any workers.
+    let mut report = File::from(std::io::stderr().as_fd().try_clone_to_owned()?);
+    let sink = File::options().write(true).open("/dev/null")?;
+    // SAFETY: both descriptors are live; stderr stays open for the process lifetime.
+    if unsafe { libc::dup2(sink.as_raw_fd(), libc::STDERR_FILENO) } == -1 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    match run(cli) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) => {
+            let code = classify_error(&error);
+            writeln!(
+                report,
+                "{}",
+                serde_json::json!({"code":code,"retry":code.retry()})
+            )?;
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
     if let Cmd::Init { terminal } = cli.cmd {
         let repo = if terminal {
             Repo::init_terminal(cli.db)?

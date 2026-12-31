@@ -2,6 +2,8 @@
 
 3 ファイルを記録し、別の端末でそのうち 2 ファイルだけを編集します。変更を元の DB に戻し、内容を確認して `main` に採用した後、別の場所に復元します。**記録・同期・採用のいずれも、編集中のファイルを書き換えません。**
 
+旧版で作ったDBの扱いと、`--json-errors` で返るエラーの読み方は[互換性とエラー分類](p22-compatibility.md)にまとめています。
+
 ## ビルドと準備
 
 macOS / Linux で Rust stable、Cargo、C/C++ コンパイラ、libclang、AWS-LC のビルド環境を用意します。libclang が自動検出されない場合は `LIBCLANG_PATH` にそのディレクトリを指定します。インストールする場合はソースのルートで `cargo install --locked --path .` を実行し、Cargo の `bin` ディレクトリを `PATH` に加えます。

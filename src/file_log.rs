@@ -66,6 +66,9 @@ impl Metadata {
         }
         let (saved, raw) = &self.objects[id];
         ensure!(*saved == kind, "history type mismatch");
+        if kind == COMMIT {
+            return crate::store::decode_record(raw);
+        }
         Ok(serde_json::from_slice(raw)?)
     }
 
