@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod decision;
+#[cfg(test)]
+mod lineage;
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct IdentityStep {
@@ -45,6 +47,8 @@ struct Witness {
 
 #[derive(Default)]
 struct Walk {
+    #[cfg(test)]
+    graph_limit: Option<usize>,
     meta: Metadata,
     intents: BTreeMap<Id, String>,
     local: Option<BTreeMap<Id, String>>,
@@ -203,7 +207,10 @@ impl Walk {
             if graph.contains_key(&id) {
                 continue;
             }
-            ensure!(graph.len() < 65536, "comparison graph too large");
+            let limit = 65536;
+            #[cfg(test)]
+            let limit = self.graph_limit.unwrap_or(limit);
+            ensure!(graph.len() < limit, "comparison graph too large");
             let c: Commit = self.meta.read(r, COMMIT, &id)?;
             ensure!(c.parents.len() <= 2, "invalid parent count");
             let parents = match &c.origin {
@@ -255,8 +262,11 @@ impl Walk {
             }
             let Some((mut relation, via)) = finish else {
                 ensure!(active.insert(at.clone()), "cyclic identity proof");
+                let limit = 65536;
+                #[cfg(test)]
+                let limit = self.graph_limit.unwrap_or(limit);
                 ensure!(
-                    active.len() + done.len() <= 65536,
+                    active.len() + done.len() <= limit,
                     "identity graph too large"
                 );
                 let inputs = self.inputs(r, &at)?;

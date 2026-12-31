@@ -63,6 +63,8 @@ impl Repo {
         mut read: impl FnMut(&str, &str) -> Result<Vec<u8>>,
     ) -> Result<SyncReport> {
         crate::check_path(request)?;
+        // A local sync bypasses Header::read. Apply the receiver's cap too.
+        header.validate(self.transfer_limit)?;
         ensure!(self.actor != header.actor, "expected independent stores");
         let head = header.head.as_str();
         let limit = max_objects.unwrap_or(usize::MAX);
@@ -155,7 +157,7 @@ impl Repo {
             }
         }
         ensure!(
-            self.closure(head, &relations, None)? == header.objects,
+            self.closure(head, &relations, super::Walk::Inventory)? == header.objects,
             "incomplete or inconsistent delivery"
         );
         for (id, bytes) in staged {

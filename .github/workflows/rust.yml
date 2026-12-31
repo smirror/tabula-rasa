@@ -29,9 +29,30 @@ jobs:
         with:
           features: default-and-all
       - name: Run tests
-        run: time cargo test --locked
+        shell: bash
+        run: time cargo test --locked | tee "$RUNNER_TEMP/default.log"
       - name: Test all targets and features
-        run: time cargo test --locked --all-targets --all-features
+        shell: bash
+        run: time cargo test --locked --all-targets --all-features | tee "$RUNNER_TEMP/full.log"
+      - name: Require P23 boundary checks in both suites
+        shell: bash
+        run: |
+          for suite in default full; do
+            for case in \
+              admission_checks_integrity_independently_of_the_inventory_limit \
+              segmented_history_can_cross_the_inventory_limit \
+              cold_base_can_be_rechecked_in_segments \
+              state_budget_counts_aliases_and_never_certifies_a_partial_walk \
+              series_limit_counts_steps_edits_and_distinct_outputs_on_each_side \
+              push_deadline_before_and_after_admission \
+              scaled_lineage_and_comparison_limits_count_different_graphs \
+              merge_history_reads_and_evidence; do
+              grep -Fq "::$case ... ok" "$RUNNER_TEMP/$suite.log" || {
+                echo "Missing successful P23 test: $suite / $case" >&2
+                exit 1
+              }
+            done
+          done
       - name: Native cache statistics
         run: ccache -s
 

@@ -5,7 +5,7 @@
 #[path = "series_tests.rs"]
 mod tests;
 
-use super::{MAX_OBJECTS, MAX_TRANSFER};
+use super::MAX_TRANSFER;
 use crate::{
     Commit, Edit, Id, Origin, Repo, Rewrite,
     history::{Producers, REWRITE},
@@ -61,6 +61,14 @@ impl Series {
             .values()
             .flat_map(|s| s.after.values().map(|f| f.data.as_str()))
             .collect()
+    }
+
+    fn check_limit(&self, limit: usize) -> Result<()> {
+        ensure!(
+            self.steps.len() + self.edits.len() + self.outputs().len() <= limit,
+            "too many objects in series"
+        );
+        Ok(())
     }
 
     // Verify exact membership independently of the sender's walk. Even a
@@ -200,7 +208,7 @@ impl Repo {
             };
             bytes += serde_json::to_vec(&step)?.len();
             ensure!(
-                bytes <= MAX_BYTES && series.steps.len() < MAX_OBJECTS,
+                bytes <= MAX_BYTES && series.steps.len() < self.transfer_limit,
                 "series too large"
             );
             series.steps.insert(id, step);
@@ -211,6 +219,7 @@ impl Repo {
                 "incomplete rewrite; include the final output"
             );
         }
+        series.check_limit(self.transfer_limit)?;
         Ok(series)
     }
 
@@ -287,6 +296,7 @@ impl Repo {
         let series=describe().with_context(||{
             format!("supply the indicated dependencies on the source; retry {request} from {base} to {head}")
         })?;
+        series.check_limit(self.transfer_limit)?;
         series.validate_membership(base, head)?;
         let manifest_bytes = serde_json::to_vec(&(sender, request, base, head, &series))?.len();
         ensure!(manifest_bytes <= MAX_BYTES, "series manifest exceeds limit");
@@ -414,10 +424,8 @@ impl Repo {
         for (id, event) in &series.edits {
             ensure!(self.put_json(REWRITE, event)? == *id, "invalid rewrite");
         }
-        // Revalidate dependencies using local objects only. Do not certify
-        // uncommitted rows. Fall back to the exact object count if necessary.
-        let cache = self.within_closure_bound()?.then_some(epoch);
-        self.closure(head, &self.relations()?, cache)?;
+        // Revalidate dependencies using local objects only.
+        self.require_complete(head)?;
         let key = [sender, request];
         ensure!(
             self.db
