@@ -75,6 +75,11 @@ def migrate(root, importer, exporter):
             "migrated WAL format",
         )
         expect((db / "TABULA-SYNC").exists(), False, "no legacy sync floor")
+        ack = (db / "TABULA-ACK").read_bytes()
+        expect(len(ack), 16, "recovery watermark size")
+        number = int.from_bytes(ack[:8], "big")
+        expect(number > 0, True, "migration sealed")
+        expect(number ^ int.from_bytes(ack[8:], "big"), 2**64 - 1, "watermark check")
         published = hashes(db)
         run(*args, importer, failure="destination must be a new")
         if name == "hub":

@@ -311,3 +311,131 @@ fn merge_walk_keeps_both_parent_comparisons_and_visits_common_parent_once() -> R
     );
     Ok(())
 }
+
+#[test]
+fn reworded_move_preserves_cli_history_and_sparse_resume() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    cli(root, &["init"])?;
+    std::fs::create_dir_all(root.join("view/docs"))?;
+    let record = |key: &str, args: &[&str]| -> Result<String> {
+        let tip = cli(root, &["tip", "work"])?;
+        let generation = tip["generation"].to_string();
+        let mut cmd = vec![
+            "record-fast",
+            "work",
+            tip["head"].as_str().unwrap(),
+            &generation,
+            "view",
+            key,
+            key,
+        ];
+        cmd.extend_from_slice(args);
+        Ok(cli(root, &cmd)?["head"].as_str().unwrap().to_owned())
+    };
+    std::fs::write(root.join("view/docs/a"), "one")?;
+    let first = record("create", &["docs/a"])?;
+    std::fs::write(root.join("view/docs/a"), "two")?;
+    let edit = record("edit", &["docs/a"])?;
+    let moved = record("move", &["--rename", "docs/a:docs/b"])?;
+    let before = cli(root, &["file-log", &moved, "docs/b"])?;
+    let original = cli(root, &["file-id", &moved, "docs/b"])?;
+    let amended = cli(
+        root,
+        &["rewrite", "work", &moved, "3", "fix", "amend", "reword"],
+    )?;
+    let head = amended["head"].as_str().unwrap();
+    let identity = cli(root, &["file-id", head, "docs/b"])?;
+    assert_eq!(identity["file_id"], original["file_id"]);
+    assert_eq!(identity["birth"], original["birth"]);
+    let log = cli(root, &["file-log", head, "docs/b"])?;
+    let events = log["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(before["events"].as_array().unwrap()[1..], events[1..]);
+    assert_eq!(before["events"][0]["parent"], events[0]["parent"]);
+    assert_eq!(events[0]["version"]["id"], head);
+    assert_eq!(events[0]["version"]["path"], "docs/b");
+    assert_eq!(events[0]["parent"]["id"], edit);
+    assert_eq!(events[0]["parent"]["path"], "docs/a");
+    assert!(!events[0]["before"].is_null());
+    assert_eq!(events[0]["before"], events[0]["after"]);
+    assert_eq!(events[1]["operation"], "edit");
+    assert_eq!(events[2]["version"]["id"], first);
+    assert_eq!(events[2]["version"], identity["birth"]);
+
+    std::fs::rename(root.join("local"), root.join("hub"))?;
+    cli(root, &["init"])?;
+    let page = cli(
+        root,
+        &["fetch-history", "hub", head, "docs/b", "--depth", "1"],
+    )?;
+    assert_eq!(page["events"][0], events[0]);
+    assert_eq!(page["next"][0], events[0]["parent"]);
+    assert_eq!(
+        cli(root, &["file-log", head, "docs/b", "--depth", "1"])?,
+        page
+    );
+    assert!(Repo::open(root.join("local"))?.commit(&first).is_err());
+    let rest = cli(
+        root,
+        &["fetch-history", "hub", &edit, "docs/a", "--depth", "2"],
+    )?;
+    assert_eq!(rest["events"].as_array().unwrap(), &events[1..]);
+    assert_eq!(cli(root, &["file-log", head, "docs/b"])?, log);
+    assert_eq!(cli(root, &["file-id", head, "docs/b"])?, identity);
+    assert_eq!(cli(root, &["successors", &moved])?, serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
+fn reword_does_not_turn_combined_moves_into_direct_edges() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = Repo::init(tmp.path().join("hub"))?;
+    let sparse = Repo::init(tmp.path().join("local"))?;
+    let first = save(&repo, "work", "create", vec![put("a", "same")])?;
+    let moved = save(
+        &repo,
+        "work",
+        "move",
+        vec![Change::Rename("a".into(), "b".into())],
+    )?;
+    repo.branch("side", &moved.head)?;
+    let again = save(
+        &repo,
+        "side",
+        "move-again",
+        vec![Change::Rename("b".into(), "c".into())],
+    )?;
+    let squash = Edit::Squash {
+        message: "combine".into(),
+    };
+    let combined = repo.rewrite("side", &again, "chain", squash.clone())?;
+    let log = repo.file_log(&combined.head, "c", 8)?;
+    assert_eq!(log.events.len(), 1);
+    assert!(log.events[0].before.is_none());
+    assert!(repo.file_log(&combined.head, "b", 8)?.events.is_empty());
+
+    // A single surviving a→b hint and identical bytes, but a different birth.
+    save(&repo, "work", "delete", vec![Change::Delete("b".into())])?;
+    let new = save(&repo, "work", "recreate", vec![put("b", "same")])?;
+    let replacement = repo.rewrite("work", &new, "replace", squash.clone())?;
+    let net = repo.rewrite("work", &replacement, "net", squash)?;
+    let amended = repo.rewrite(
+        "work",
+        &net,
+        "fix",
+        Edit::Amend {
+            message: "reword".into(),
+            draft: None,
+        },
+    )?;
+    assert_ne!(
+        repo.file_identity(&first.head, "a")?.file_id,
+        repo.file_identity(&amended.head, "b")?.file_id
+    );
+    let log = sparse.fetch_history(&repo, &amended.head, "b", 8)?;
+    assert_eq!(log.events.len(), 1);
+    assert!(log.events[0].before.is_none() && log.next.is_empty());
+    assert_eq!(sparse.file_log(&amended.head, "b", 8)?, log);
+    Ok(())
+}

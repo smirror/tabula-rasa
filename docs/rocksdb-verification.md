@@ -1,10 +1,20 @@
 # RocksDB移行の検証記録
 
+## 現行版：復旧の確認手順
+
+現行の保証は[保存形式と同期境界](rocksdb-format.md#同期並行利用と復旧)を参照。以降の旧版の件数や実行時点の公開状態は、現行版の合否を示すものではない。
+
+- `cargo test --locked --lib kv::`：書込み中の子プロセス終了（WAL同期後・応答番号更新前）、未完の末尾、応答済みの末尾欠落、途中の通番が抜けた状態、通番の循環とチェックポイント、旧形式の下限を分けて検査する。途中の欠落試験は、復旧後に残るはずの状態を合成したもので、媒体障害そのものの再現ではない。
+- `cargo build --locked --bins` の後に `python3 -B tools/verify_wal.py --cli target/debug/tabula-rasa --scratch "$scratch"`：`scratch` には空き容量のある既存の作業用ディレクトリを指定する。合成DBへの8 MiBの追記途中で、この試験が起動したCLIだけを強制終了する。再開した先端と提出の受理票をDB外の期待値と照合し、同一要求の再送・履歴の監査・両ファイルの復元を確認する。停止が間に合わない場合は成功とせず、決定的なCI試験とは別に実行する。
+- SQLite v2 の移行先については `tools/verify_v2.py` で、`sync-wal` の識別子と `TABULA-ACK` を確認する。旧 `sync-floor` の動作確認には代用しない。
+
+## 旧版：移行時の検証対象
+
 起点 `b9f5377f75d069def9a88e75e51b041863e38c93`（PR #26を含むmain）、本体 `4573101668faac977ae2c1fc3429d5019c599466`、旧版読出し・照合・移行試験 `3332e082685820c7379dbda6eb25bbabefc0be18`。両者の間に本体、依存、通常テスト、サンプルの変更がないことを `git diff --exit-code 4573101..3332e08 -- src tests examples Cargo.lock Cargo.toml build.rs .github` で確認。対象はローカルの `tabula/rocksdb-migration`。実データの移行、配布、push、PR作成は行っていない。[保存形式の対応表](rocksdb-format.md)・[移行と切り戻し](migrate-v2.md)。
 
 ## 追補：同期WALの末尾が未完の場合
 
-上記の旧検証版とは異なり、現在の `sync-wal` では未完の末尾からの復旧を許可する。[保存形式ごとの保証](rocksdb-format.md#同期並行利用と復旧)を参照。
+上記の旧検証版とは異なり、PR #30 の `sync-wal` では未完の末尾からの復旧を許可した。[保存形式ごとの保証](rocksdb-format.md#同期並行利用と復旧)を参照。
 
 - `cargo test --locked --lib incomplete_wal_tail`：2件目の応答前の失敗を注入し、閉じた合成DBで、WALの分割レコードをブロック境界・断片途中の2通りで切る。復旧直後の論理状態が1件目の直後と一致し、両要求の再送後も世代が1回だけ進み、再起動後も両版の内容が一致する。旧 `sync-floor` は未完の末尾を従来どおり拒否する。末尾の1バイト反転の拒否は別の `damaged_wal_cannot_reopen_at_an_earlier_generation` で確認した。
 - macOS の開発版CLIでも、4 MiBの記録中に子プロセスを強制終了した。停止後のWAL長が1・2・3 MiBの3件すべてで、世代1で再開し、1件目の再送と2件目の二重送信後に世代2、両ファイルの復元内容一致を確認した。電源断や外部からの切り詰めを検知できるという保証ではない。

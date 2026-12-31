@@ -59,6 +59,52 @@ fn admission_crash_and_lost_response() -> Result<()> {
 }
 
 #[test]
+fn delivery_rejects_an_unrelated_branch_before_fetching_bodies() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let hub = Repo::init(tmp.path().join("hub"))?;
+    let source = Repo::init(tmp.path().join("source"))?;
+    let base = source.tip("work")?.head;
+    let make_branch = |name: &str| -> Result<Id> {
+        source.branch(name, &base)?;
+        let file = File::plain(name.as_bytes().to_vec());
+        let plan = source.confirm(name, vec![Change::Put(name.into(), file.clone())])?;
+        Ok(source
+            .record(&plan, &[], name, name, |_| Ok(file.clone()))?
+            .head)
+    };
+    let head = make_branch("job")?;
+    let other = make_branch("other")?;
+    let mut combined = source.describe_series(&base, &head)?;
+    combined
+        .steps
+        .extend(source.describe_series(&base, &other)?.steps);
+    let error = hub
+        .receive_series(
+            Delivery {
+                sender: &source.actor,
+                base: &base,
+                head: &head,
+                request: "fetch",
+                max_blobs: None,
+            },
+            || Ok(combined),
+            |_| panic!("membership must be checked before reading content"),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unrelated branch or rewrite"),
+        "{error:#}"
+    );
+    assert!(hub.commit(&head).is_err() && hub.commit(&other).is_err());
+    assert!(
+        hub.sync_since(&source, &base, &head, "fetch", None)?
+            .complete
+    );
+    assert!(hub.commit(&other).is_err());
+    Ok(())
+}
+
+#[test]
 fn forged_path_declarations_or_moves_do_not_install_history() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let hub = Repo::init(tmp.path().join("hub"))?;

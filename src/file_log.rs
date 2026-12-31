@@ -1,8 +1,9 @@
 //! Bounded traversal of physical parent edges. No object inventory or blob
 //! reads. The same traversal selects metadata for an offline replica.
 use crate::{
-    Commit, File, Id, Origin, Repo,
-    store::{COMMIT, NODE},
+    Commit, Edit, File, Id, Origin, Repo, Tip,
+    history::REWRITE,
+    store::{COMMIT, NODE, digest},
     tree::Node,
 };
 use anyhow::{Context, Result, ensure};
@@ -40,6 +41,7 @@ pub struct FileLog {
 #[derive(Default)]
 pub(crate) struct Metadata {
     pub(crate) objects: BTreeMap<Id, (&'static str, Vec<u8>)>,
+    intents: BTreeMap<Id, String>,
     bytes: usize,
 }
 
@@ -83,6 +85,72 @@ impl Metadata {
         })
     }
 
+    // A message-only amend preserves one physical edge. Unwrap only those
+    // rewrites, back to an ordinary move. Even identical endpoint values
+    // cannot prove continuity across a squash, split or draft amend.
+    fn ordinary_move(
+        &mut self,
+        repo: &Repo,
+        c: &Commit,
+        local: &mut Option<BTreeMap<Id, String>>,
+    ) -> Result<bool> {
+        let mut origin = c.origin.clone();
+        let mut message = c.message.clone();
+        while let Origin::Rewrite(id) = origin {
+            let raw = if let Some(raw) = repo.db.get::<String>("identity_intents", &[&id])? {
+                raw
+            } else {
+                // Full stores index rewrite events separately from objects.
+                // Sparse stores need just the authenticated intent, not a
+                // successor relation or a complete identity walk.
+                if local.is_none() {
+                    let mut index = BTreeMap::new();
+                    for (_, event) in repo.relations()? {
+                        index.insert(
+                            event.intent()?,
+                            serde_json::to_string(&(event.task, event.expected, event.edit))?,
+                        );
+                    }
+                    *local = Some(index);
+                }
+                local
+                    .as_ref()
+                    .and_then(|index| index.get(&id))
+                    .ok_or_else(|| crate::gap::Missing::new("rewrite-intent", &id))?
+                    .clone()
+            };
+            ensure!(
+                digest(REWRITE, raw.as_bytes()) == id,
+                "invalid rewrite intent"
+            );
+            self.bytes += raw.len();
+            ensure!(
+                self.bytes <= MAX_METADATA && self.intents.len() < MAX_STEPS,
+                "history provenance limit"
+            );
+            let (_, expected, edit): (String, Tip, Edit) = serde_json::from_str(&raw)?;
+            self.intents.insert(id, raw);
+            let Edit::Amend {
+                draft: None,
+                message: amended,
+            } = edit
+            else {
+                return Ok(false);
+            };
+            let prior: Commit = self.read(repo, COMMIT, &expected.head)?;
+            ensure!(
+                amended == message
+                    && prior.parents == c.parents
+                    && prior.snapshot == c.snapshot
+                    && prior.renames == c.renames,
+                "inconsistent amended move"
+            );
+            origin = prior.origin;
+            message = prior.message;
+        }
+        Ok(origin == Origin::Ordinary)
+    }
+
     fn walk(&mut self, repo: &Repo, head: &str, path: &str, depth: usize) -> Result<FileLog> {
         crate::check_path(path)?;
         ensure!(
@@ -94,6 +162,7 @@ impl Metadata {
             id: head.into(),
             path: path.into(),
         };
+        let mut local = None;
         let mut pending = VecDeque::from([(start, 0)]);
         let mut seen = BTreeSet::new();
         let mut log = FileLog {
@@ -121,11 +190,12 @@ impl Metadata {
             // list can contain transient names, and is not a FileId mapping.
             let mut src = &cursor.path;
             let mut dst = &cursor.path;
-            if c.origin == Origin::Ordinary
-                && let Some(edges) = &c.renames
-            {
+            if let Some(edges) = &c.renames {
                 for (from, to) in edges {
                     if *from == cursor.path || *to == cursor.path {
+                        if src == dst && !self.ordinary_move(repo, &c, &mut local)? {
+                            break;
+                        }
                         ensure!(
                             src == dst && from != to && c.parents.len() == 1,
                             "ambiguous move"
@@ -183,7 +253,7 @@ impl Repo {
         Metadata::default().walk(self,head,path,depth).with_context(||format!("file-log {head}:{path}; for missing metadata use fetch-history SOURCE {head} {path} --depth {depth}"))
     }
 
-    /// Copy only immutable commits and selected path proofs. Do not install
+    /// Copy immutable commits, selected path proofs and move intents. Do not install
     /// successor relations, update refs, or publish completeness certificates.
     pub fn fetch_history(
         &self,
@@ -200,6 +270,11 @@ impl Repo {
         let tx = self.write()?;
         for (id, (kind, raw)) in data.objects {
             ensure!(self.put(kind, &raw)? == id, "wrong history object");
+        }
+        for (id, raw) in data.intents {
+            if !tx.contains("identity_intents", &[&id])? {
+                tx.insert("identity_intents", &[&id], &raw)?;
+            }
         }
         tx.commit()?;
         Ok(log)

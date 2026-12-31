@@ -65,10 +65,9 @@ pub fn restore(root: &Path, p: &str, file: &File<Vec<u8>>) -> Result<()> {
     let path = local(root, p, true)?;
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     tmp.write_all(&file.data)?;
-    if file.executable {
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o700))?;
-    }
+    let mode = if file.executable { 0o700 } else { 0o600 };
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
     tmp.persist_noclobber(path)?;
     Ok(())
 }

@@ -289,6 +289,12 @@ impl Repo {
             submissions: vec![],
         })
     }
+    pub(crate) fn candidate_id(candidate: &Candidate) -> Result<Id> {
+        Ok(crate::store::digest(
+            CANDIDATE,
+            &serde_json::to_vec(candidate)?,
+        ))
+    }
     pub(crate) fn save_candidate(&self, candidate: &Candidate) -> Result<Id> {
         self.put_json(CANDIDATE, candidate)
     }

@@ -1,0 +1,63 @@
+name: Rust native dependency cache
+description: Cache public crate archives and C++ compilation (RocksDB), never target or Cargo home.
+inputs:
+  features:
+    description: Feature sets exercised by this job
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Identify native build environment
+      id: native
+      shell: bash
+      env:
+        FEATURES: ${{ inputs.features }}
+      run: |
+        # Hosted Ubuntu x64 has libclang. Install only a verified ccache in
+        # the runner's disposable workspace, without changing system packages.
+        archive=ccache-4.14.4-linux-x86_64-musl-static
+        curl --fail --silent --show-error --location --retry 3 \
+          "https://github.com/ccache/ccache/releases/download/v4.14.4/$archive.tar.xz" \
+          -o "$RUNNER_TEMP/$archive.tar.xz"
+        sha=fd8e69ccb112308b60e4d2af96dab4f862f92118d115a10510bd6bfd8f52285b
+        echo "$sha  $RUNNER_TEMP/$archive.tar.xz" | sha256sum --check
+        tar -xJf "$RUNNER_TEMP/$archive.tar.xz" -C "$RUNNER_TEMP" "$archive/ccache"
+        echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+        {
+          echo 'CXX=ccache g++'
+          echo 'CXXFLAGS=-g0'
+          echo "CCACHE_DIR=$RUNNER_TEMP/rocksdb-ccache"
+          echo 'CCACHE_COMPILERCHECK=content'
+        } >> "$GITHUB_ENV"
+        {
+          cat /etc/os-release
+          rustc -vV
+          cargo -V
+          gcc -v 2>&1
+          g++ --version
+          clang --version
+          dpkg-query -W 'libclang*' 'libstdc++*' libc6-dev binutils
+          "$RUNNER_TEMP/$archive/ccache" --version
+          echo "features=$FEATURES CXX=ccache g++ CXXFLAGS=-g0"
+        } | tee "$RUNNER_TEMP/native-versions"
+        digest=$(sha256sum "$RUNNER_TEMP/native-versions" | cut -d' ' -f1)
+        echo "key=native-v1-$RUNNER_OS-$RUNNER_ARCH-$digest-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/actions/rust-cache/action.yml') }}" >> "$GITHUB_OUTPUT"
+    # GitHub scopes a PR save to its merge ref. Rerun the same workflow on
+    # the same SHA/key for a warm comparison. Forks and schedules only restore.
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+      with:
+        key: ${{ steps.native.outputs.key }}
+        path: |
+          ~/.cargo/registry/cache/index.crates.io-*/*.crate
+          ${{ runner.temp }}/rocksdb-ccache
+    - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      if: ${{ !((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
+      with:
+        key: ${{ steps.native.outputs.key }}
+        path: |
+          ~/.cargo/registry/cache/index.crates.io-*/*.crate
+          ${{ runner.temp }}/rocksdb-ccache
+    - name: Reset per-run compiler cache statistics
+      shell: bash
+      run: ccache -z

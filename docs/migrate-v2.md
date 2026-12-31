@@ -13,7 +13,7 @@ python3 -I tools/migrate_v2.py --importer ./target/release/tabula-import \
 
 3. 終了コード 0 を確認し、新しいCLIで `--db /data/project.rocks tip main` と `tip work` を確認してから、サービス・CLIの指定を新ディレクトリに切り替える。外部設定・証明書・作業ディレクトリはDB内にはない。別途、指定先を確認する。旧ファイルは残る。新旧を並行更新しない。
 
-移行先は新規初期化と同じ `sync-wal` 形式。書込時は RocksDB の WAL だけを同期する。`e371c2d` のバイナリでは開けない。既存の RocksDB `sync-floor` ストアにはこの変換ツールを使わない。同期の限界と `Repo::checkpoint` による任意の切替手順は[保存形式・同期境界](rocksdb-format.md)を参照。
+移行先は新規初期化と同じ `sync-wal` 形式。WAL と `TABULA-ACK` の両方を同期する。移行後は古いバイナリで書き込まない。`e371c2d` のバイナリでは開けない。既存の RocksDB `sync-floor` ストアにはこの変換ツールを使わない。同期の限界と `Repo::checkpoint` による任意の切替手順は[保存形式・同期境界](rocksdb-format.md)を参照。
 
 ### 中断・切り戻し
 

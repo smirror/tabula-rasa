@@ -216,12 +216,23 @@ impl Repo {
             }
         } else {
             for path in paths {
-                let before = self
-                    .entry_at(&old, path)
-                    .with_context(|| format!("need index for {from}:{path}"))?;
-                let after = self
-                    .entry_at(&new, path)
-                    .with_context(|| format!("need index for {to}:{path}"))?;
+                // A file ancestor on one side still permits a child addition or deletion.
+                let entry = |root: &str, version: &str| {
+                    self.lookup_with(root, path, false, |id, prefix| {
+                        let node = self.node(id).with_context(|| format!("need index for {version}:{path}"))?;
+                        ensure!(
+                            prefix != path || !node.children.contains_key(&b'/'),
+                            "directory: {version}:{path}; specify individual files or omit paths and --text for a full metadata diff"
+                        );
+                        Ok(node)
+                    })
+                };
+                let before = entry(&old, from)?;
+                let after = entry(&new, to)?;
+                ensure!(
+                    before.is_some() || after.is_some(),
+                    "path absent in both versions: {path}"
+                );
                 if before != after {
                     changes.insert(
                         path.clone(),

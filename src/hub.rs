@@ -161,6 +161,18 @@ impl Repo {
         }
         Ok(())
     }
+    // Only a completed managed rejection in this policy and attempt can
+    // affect prepare. Local checks must not steer the managed scheduler.
+    pub(crate) fn managed_rejection(&self, id: &str, revision: i64, request: &str) -> Result<bool> {
+        let Some((attempt, _)) = self
+            .db
+            .get::<(i64, String)>("hub_failures", &[id, &revision.to_string(), request])?
+        else {
+            return Ok(false);
+        };
+        Ok(self.db.get::<i64>("check_attempts", &[id])? == Some(attempt))
+    }
+
     fn register_batch(&self, s: &Session, batch: &Batch) -> Result<()> {
         if let Some(id) = &batch.candidate {
             #[cfg(feature = "hub-trials")]
