@@ -41,13 +41,19 @@ runs:
           echo "features=$FEATURES CXX=ccache g++ CXXFLAGS=-g0"
         } | tee "$RUNNER_TEMP/native-versions"
         digest=$(sha256sum "$RUNNER_TEMP/native-versions" | cut -d' ' -f1)
-        echo "key=native-v1-$RUNNER_OS-$RUNNER_ARCH-$digest-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/actions/rust-cache/action.yml') }}" >> "$GITHUB_OUTPUT"
+        # An unrelated Cargo.lock update should not evict all RocksDB objects.
+        # Keep the same compiler and feature boundary. Cargo checks locked crate
+        # checksums and ccache rechecks source, headers and compiler arguments.
+        prefix="native-v1-$RUNNER_OS-$RUNNER_ARCH-$digest-"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=${prefix}${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/actions/rust-cache/action.yml') }}" >> "$GITHUB_OUTPUT"
     # GitHub scopes a PR save to its merge ref. Rerun the same workflow on
     # the same SHA/key for a warm comparison. Forks and schedules only restore.
     - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
       if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
       with:
         key: ${{ steps.native.outputs.key }}
+        restore-keys: ${{ steps.native.outputs.prefix }}
         path: |
           ~/.cargo/registry/cache/index.crates.io-*/*.crate
           ${{ runner.temp }}/rocksdb-ccache
@@ -55,6 +61,7 @@ runs:
       if: ${{ !((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
       with:
         key: ${{ steps.native.outputs.key }}
+        restore-keys: ${{ steps.native.outputs.prefix }}
         path: |
           ~/.cargo/registry/cache/index.crates.io-*/*.crate
           ${{ runner.temp }}/rocksdb-ccache

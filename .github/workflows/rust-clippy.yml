@@ -32,6 +32,9 @@ jobs:
 
       - name: Run Clippy
         id: lint
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
         # Explicit bash enables pipefail: formatting the report must not hide a lint failure.
         shell: bash
         run: |
