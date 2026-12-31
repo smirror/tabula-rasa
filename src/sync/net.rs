@@ -1,6 +1,8 @@
 //! One authenticated RPC per TLS connection. The CA validates chains and
 //! names; the server either pins one peer or looks up the authenticated
 //! leaf in local hub policy. Clients always pin the server leaf.
+#[cfg(test)]
+mod deadline;
 mod service;
 use super::{
     Header, MAX_TRANSFER,
@@ -665,7 +667,7 @@ impl Repo {
             } => {
                 let header = Header::read(
                     &mut read_start(&mut io, "pull", &head, &[])?,
-                    self.closure_limit,
+                    self.transfer_limit,
                 )?;
                 ensure!(header.head == head, "wrong pull head");
                 let report =

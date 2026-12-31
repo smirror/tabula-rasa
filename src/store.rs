@@ -96,7 +96,8 @@ pub struct Repo {
     pub(crate) prepare: crate::hub::trials::prepare::Detail,
     stats: Cell<Stats>,
     last_changes: Cell<u64>,
-    pub(crate) closure_limit: usize,
+    pub(crate) transfer_limit: usize,
+    pub(crate) walk_limits: crate::sync::WalkLimits,
     pub(crate) ancestry: std::cell::RefCell<crate::integrate::Ancestry>,
 }
 
@@ -194,7 +195,8 @@ impl Repo {
     fn load(db: Db, actor: Id) -> Self {
         Self {
             hub_guard: Cell::new(None),
-            closure_limit: crate::sync::MAX_OBJECTS,
+            transfer_limit: crate::sync::MAX_OBJECTS,
+            walk_limits: Default::default(),
             last_changes: Cell::new(db.total_changes()),
             db,
             actor,

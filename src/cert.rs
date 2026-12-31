@@ -14,9 +14,6 @@ fn proof_kind(kind: &str) -> &str {
 }
 
 impl Repo {
-    pub(crate) fn within_closure_bound(&self) -> Result<bool> {
-        Ok(self.db.required::<usize>("meta", &["bound"])? <= self.closure_limit)
-    }
     pub(crate) fn epoch(&self) -> Result<i64> {
         self.db.required("meta", &["epoch"])
     }

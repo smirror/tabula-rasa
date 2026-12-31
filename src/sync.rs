@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
+    time::{Duration, Instant},
 };
 
 mod delta;
@@ -26,6 +27,33 @@ pub(crate) const MAX_OBJECTS: usize = 2_000_000;
 #[path = "sync_limits.rs"]
 mod limits;
 const MAX_TRANSFER: u64 = 2 * 1024 * 1024 * 1024;
+
+// An inventory must enumerate every object and fit one transfer. An audit
+// enumerates the same graph locally. Only admission can prune proven subtrees.
+#[derive(Clone, Copy)]
+enum Walk {
+    Inventory,
+    Audit,
+    Admission(i64),
+}
+
+// Bound the traversal, not the size of the store. Count aliases and the
+// frontier too: a small DAG can expand into many distinct path validations.
+pub(crate) struct WalkLimits {
+    states: usize,
+    steps: usize,
+    time: Duration,
+}
+
+impl Default for WalkLimits {
+    fn default() -> Self {
+        Self {
+            states: 1 << 22,
+            steps: 1 << 24,
+            time: Duration::from_secs(600),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,8 +104,15 @@ impl Repo {
         &self,
         head: &str,
         events: &[(Id, Rewrite)],
-        cached: Option<i64>,
+        walk: Walk,
     ) -> Result<BTreeMap<Id, (String, usize)>> {
+        let start = Instant::now();
+        let limits = &self.walk_limits;
+        let mut remaining = limits.steps;
+        let check_time = || {
+            ensure!(start.elapsed() < limits.time, "history check timed out");
+            Ok::<_, anyhow::Error>(())
+        };
         let producers = Producers::new(events)?;
         // Verified events may still be staged. Use their canonical bytes so
         // the receiver can validate the graph before taking a writer lock.
@@ -95,6 +130,9 @@ impl Repo {
         let mut prefixes = BTreeMap::<Id, String>::new();
         let mut aliases = BTreeSet::new();
         while let Some((kind, id, prefix, version)) = pending.pop() {
+            ensure!(remaining > 0, "history check work limit exceeded");
+            remaining -= 1;
+            check_time()?;
             if let Some((seen, _)) = found.get(&id) {
                 ensure!(seen == kind, "dependency type mismatch");
                 if kind != NODE
@@ -107,7 +145,7 @@ impl Repo {
             // A split's two outputs can be reached by different paths. Never
             // prune commit/event edges when provenance is present. Transfers
             // and explicit audits always enumerate their entire closure.
-            if let Some(epoch) = cached
+            if let Walk::Admission(epoch) = walk
                 && (matches!(kind, NODE | BLOB) || (kind == COMMIT && events.is_empty()))
                 && self.certified(epoch, &id, kind, if kind == NODE { &prefix } else { "" })?
             {
@@ -268,30 +306,35 @@ impl Repo {
                 _ => anyhow::bail!("unknown type"),
             }
             found.insert(id, (kind.to_owned(), body.len()));
-            ensure!(found.len() <= self.closure_limit, "too many objects");
+            if matches!(walk, Walk::Inventory) {
+                ensure!(found.len() <= self.transfer_limit, "too many objects");
+            }
+            ensure!(
+                found.len() + aliases.len() + pending.len() <= limits.states,
+                "history check state limit exceeded"
+            );
         }
         ensure!(
             required.iter().all(|rid| found.contains_key(rid)),
             "incomplete split; select its final version"
         );
-        if let Some(epoch) = cached {
-            // A fetch can append dependencies during the walk. If the bound
-            // changed, leave no new certificates; the caller will count in full.
-            // A series being validated inside its admission transaction may
-            // read existing certificates but must not publish provisional ones.
-            if self.db.is_autocommit() && self.within_closure_bound()? {
-                self.certify(
-                    epoch,
-                    found
-                        .iter()
-                        .filter_map(|(id, (kind, _))| match kind.as_str() {
-                            NODE => Some((id, NODE, prefixes[id].as_str())),
-                            BLOB => Some((id, BLOB, "")),
-                            COMMIT if events.is_empty() => Some((id, COMMIT, "")),
-                            _ => None,
-                        }),
-                )?;
-            }
+        check_time()?;
+        // Never certify provisional rows during series admission. Appending
+        // unrelated objects cannot invalidate proofs of immutable dependencies.
+        if let Walk::Admission(epoch) = walk
+            && self.db.is_autocommit()
+        {
+            self.certify(
+                epoch,
+                found
+                    .iter()
+                    .filter_map(|(id, (kind, _))| match kind.as_str() {
+                        NODE => Some((id, NODE, prefixes[id].as_str())),
+                        BLOB => Some((id, BLOB, "")),
+                        COMMIT if events.is_empty() => Some((id, COMMIT, "")),
+                        _ => None,
+                    }),
+            )?;
         }
         Ok(found)
     }
@@ -301,7 +344,7 @@ impl Repo {
     /// count and total payload limits, and never copy authority or proofs.
     pub fn archive_local(&self, head: &str, path: impl AsRef<std::path::Path>) -> Result<usize> {
         let epoch = self.epoch()?;
-        let required = self.closure(head, &self.relations()?, None)?;
+        let required = self.closure(head, &self.relations()?, Walk::Inventory)?;
         let total: u64 = required.values().map(|(_, len)| *len as u64).sum();
         ensure!(total <= MAX_TRANSFER, "archive too large");
         let fresh = Repo::init(path)?;
@@ -319,24 +362,12 @@ impl Repo {
     /// Re-read every reachable object, bypassing all local certificates.
     pub fn audit_full(&self, head: &str) -> Result<()> {
         let epoch = self.epoch()?;
-        self.closure(head, &self.relations()?, None)?;
+        self.closure(head, &self.relations()?, Walk::Audit)?;
         self.check_epoch(epoch)
     }
     pub(crate) fn require_complete(&self, head: &str) -> Result<i64> {
         let epoch = self.epoch()?;
-        let events = self.relations()?;
-        // A certificate proves the subtree is intact, not how many distinct
-        // objects it shares with other branches. If the store as a whole can
-        // exceed the cap, count the exact reachable union without pruning.
-        if !self.within_closure_bound()? {
-            self.closure(head, &events, None)?;
-            self.check_epoch(epoch)?;
-            return Ok(epoch);
-        }
-        self.closure(head, &events, Some(epoch))?;
-        if !self.within_closure_bound()? {
-            self.closure(head, &events, None)?;
-        }
+        self.closure(head, &self.relations()?, Walk::Admission(epoch))?;
         self.check_epoch(epoch)?;
         Ok(epoch)
     }
@@ -344,9 +375,9 @@ impl Repo {
         let header = Header {
             actor: self.actor.clone(),
             head: head.into(),
-            objects: self.closure(head, &self.relations()?, None)?,
+            objects: self.closure(head, &self.relations()?, Walk::Inventory)?,
         };
-        header.validate(self.closure_limit)?;
+        header.validate(self.transfer_limit)?;
         Ok(header)
     }
     /// Offline file or stream; the caller owns transport authentication.
@@ -364,7 +395,7 @@ impl Repo {
     /// Do not hold a DB write lock while waiting for input. A truncated stream
     /// can leave verified inert objects, but never a receipt, ref or rewrite.
     pub fn receive(&self, mut input: impl Read, request: &str) -> Result<Id> {
-        let header = Header::read(&mut input, self.closure_limit)?;
+        let header = Header::read(&mut input, self.transfer_limit)?;
         let sender = format!("receive:{}", header.actor);
         let (payload, _) = header.fingerprint("receive")?;
         self.replay(&sender, request, &payload)?;
@@ -409,7 +440,7 @@ impl Repo {
         ensure!(
             // Include existing producers: two valid but divergent bundles
             // must not poison unrelated histories by reusing a rewrite ID.
-            self.closure(&header.head, &events, None)? == header.objects,
+            self.closure(&header.head, &events, Walk::Inventory)? == header.objects,
             "incomplete or unrelated graph"
         );
         // A receipt is not a proof that the prior delivery is still intact.

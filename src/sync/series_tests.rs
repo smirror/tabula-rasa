@@ -82,6 +82,51 @@ fn admission_crash_and_lost_response() -> Result<()> {
 }
 
 #[test]
+fn series_limit_counts_steps_edits_and_distinct_outputs_on_each_side() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut sender = Repo::init(tmp.path().join("sender"))?;
+    let base = sender.tip("work")?.head;
+    let file = File::plain(vec![11]);
+    let changes = ["x", "y"].map(|path| Change::Put(path.into(), file.clone()));
+    let plan = sender.confirm("work", changes.into())?;
+    let tip = sender.record(&plan, &[], "both", "both", |_| Ok(file.clone()))?;
+    let head = sender
+        .rewrite(
+            "work",
+            &tip,
+            "split",
+            Edit::Split {
+                first: vec!["x".into()],
+            },
+        )?
+        .head;
+    let blob = sender.index(&head)?["x"].data.clone();
+    // Original plus two split commits, one edit, one body shared by both paths.
+    let default_limit = sender.transfer_limit;
+    for cap_sender in [true, false] {
+        for limit in [4, 5, 6] {
+            let mut hub = Repo::init(tmp.path().join(format!("hub-{cap_sender}-{limit}")))?;
+            sender.transfer_limit = if cap_sender { limit } else { default_limit };
+            if !cap_sender {
+                hub.transfer_limit = limit;
+            }
+            let result = hub.sync_since(&sender, &base, &head, "fetch", Some(1));
+            if limit < 5 {
+                let err = result.unwrap_err();
+                assert!(format!("{err:#}").contains("too many objects in series"));
+                assert!(!hub.db.contains("objects", &[&blob])?);
+                assert!(hub.commit(&head).is_err());
+            } else {
+                let report = result?;
+                assert!(report.complete);
+                assert_eq!((report.commits, report.edits, report.blobs), (3, 1, 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn delivery_rejects_an_unrelated_branch_before_fetching_bodies() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let hub = Repo::init(tmp.path().join("hub"))?;
