@@ -41,6 +41,39 @@ jobs:
       RUST_TEST_THREADS: '2'
       LEGACY: b9f5377f75d069def9a88e75e51b041863e38c93
     steps:
+      # Before checkout on a fresh hosted VM only. Keep 4 GiB of build
+      # headroom above the oracle's 20 GiB check. Never elevate privileges.
+      - name: Reserve migration scratch on hosted Ubuntu
+        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
+        shell: python
+        run: |
+          import os
+          import platform
+          import shutil
+          from pathlib import Path
+
+          scratch = Path(os.environ['RUNNER_TEMP'])
+          def available():
+              gib = shutil.disk_usage(scratch).free / 1024**3
+              print(f'Scratch before build: {gib:.2f} GiB available', flush=True)
+              return gib
+
+          if available() < 24 and platform.freedesktop_os_release()['ID'] == 'ubuntu':
+              # These two preinstalled Android components aren't used by the Linux build.
+              sdk = Path('/usr/local/lib/android/sdk')
+              mounts = [Path(line.split()[4]) for line in Path('/proc/self/mountinfo').read_text().splitlines()]
+              for path in (sdk / 'ndk', sdk / 'platforms'):
+                  if not path.is_dir():
+                      continue
+                  if (path.resolve() != path or path.stat().st_dev != scratch.stat().st_dev
+                          or any(m.is_relative_to(path) for m in mounts)):
+                      raise SystemExit(f'Unexpected SDK path or mount: {path}')
+                  print(f'Reclaiming {path}', flush=True)
+                  shutil.rmtree(path)
+                  if available() >= 24:
+                      break
+              if available() < 20:
+                  raise SystemExit('Insufficient space before migration build')
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
