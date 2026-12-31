@@ -5,6 +5,13 @@ use sha2::{Digest, Sha256};
 use std::{cell::Cell, path::Path};
 
 pub type Id = String;
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 pub(crate) const BLOB: &str = "blob";
 pub(crate) const NODE: &str = "node";
 pub(crate) const COMMIT: &str = "commit";
@@ -21,7 +28,21 @@ pub enum Origin {
     Rewrite(Id),
 }
 
+// Serde also accepts positional arrays for named structs. They cannot be
+// evolved safely by field name. Decode the original slice (not Value, which
+// discards duplicate keys); hashing and forwarding always use the raw bytes.
+pub(crate) fn decode_record<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T> {
+    if !raw.trim_ascii_start().starts_with(b"{") {
+        return Err(crate::error::failure(
+            crate::ErrorCode::InvalidData,
+            "expected a named JSON record",
+        ));
+    }
+    Ok(serde_json::from_slice(raw)?)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Commit {
     #[serde(default)]
     pub origin: Origin,
@@ -273,12 +294,12 @@ impl Repo {
         self.put(kind, &serde_json::to_vec(value)?)
     }
     pub fn commit(&self, id: &str) -> Result<Commit> {
-        Ok(serde_json::from_slice(&self.get(COMMIT, id)?)?)
+        decode_record(&self.get(COMMIT, id)?)
     }
     pub fn tip(&self, name: &str) -> Result<Tip> {
-        self.db
-            .get("refs", &[name])?
-            .with_context(|| format!("unknown ref: {name}"))
+        self.db.get("refs", &[name])?.ok_or_else(|| {
+            crate::error::failure(crate::ErrorCode::NotFound, format!("unknown ref: {name}"))
+        })
     }
     pub fn branch(&self, name: &str, head: &str) -> Result<Tip> {
         crate::check_path(name)?;
@@ -330,6 +351,78 @@ impl Repo {
         self.db.put("refs", &[name], &tip)?;
         Ok(tip)
     }
+}
+
+#[test]
+fn compatibility_legacy_commit_keeps_its_original_bytes_and_id() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let r = Repo::init(tmp.path().join("repo"))?;
+    let snapshot = r.commit(&r.tip("main")?.head)?.snapshot;
+    let raw = format!(
+        r#"{{ "message":"legacy", "snapshot":"{snapshot}", "parents":[], "author":"a", "operation":"init" }}"#
+    );
+    let id = r.put(COMMIT, raw.as_bytes())?;
+    let commit = r.commit(&id)?;
+    assert_eq!(commit.origin, Origin::Unknown);
+    assert_eq!(commit.renames, None);
+    let encoded = format!(
+        r#"{{"origin":"Unknown","parents":[],"snapshot":"{snapshot}","author":"a","message":"legacy","operation":"init"}}"#
+    );
+    assert_eq!(serde_json::to_string(&commit)?, encoded);
+    assert_ne!(digest(COMMIT, encoded.as_bytes()), id);
+    assert_eq!(r.get(COMMIT, &id)?, raw.as_bytes());
+    // An omitted origin is readable, not evidence of ordinary history.
+    assert!(r.send(&id, &mut Vec::new()).is_err());
+    let raw = raw.replacen('{', r#"{"origin":"Ordinary","#, 1);
+    let id = r.put(COMMIT, raw.as_bytes())?;
+    let mut bundle = Vec::new();
+    r.send(&id, &mut bundle)?;
+    let dest = Repo::init(tmp.path().join("dest"))?;
+    assert_eq!(dest.receive(&bundle[..], "legacy")?, id);
+    for repo in [&r, &dest] {
+        assert_eq!(repo.get(COMMIT, &id)?, raw.as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn compatibility_future_commit_cannot_be_interpreted_as_current() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let r = Repo::init(tmp.path().join("repo"))?;
+    let before = r.tip("main")?;
+    let raw = r.get(COMMIT, &before.head)?;
+    let mut future = br#"{"future":1,"#.to_vec();
+    future.extend_from_slice(&raw[1..]);
+    let id = r.put(COMMIT, &future)?;
+    assert!(r.commit(&id).is_err());
+    assert!(r.send(&id, &mut Vec::new()).is_err());
+    for body in [
+        br#"["Ordinary",[],"snapshot","a","m","operation",null]"#.as_slice(),
+        br#"{"parents":[],"snapshot":"s","author":"a","message":"m","message":"m","operation":"op"}"#,
+    ] {
+        let bad = r.put(COMMIT, body)?;
+        assert_eq!(crate::classify_error(&r.commit(&bad).unwrap_err()), crate::ErrorCode::InvalidData);
+    }
+    assert_eq!(r.tip("main")?, before);
+    assert_eq!(r.get(COMMIT, &id)?, future);
+    Ok(())
+}
+
+#[test]
+fn compatibility_future_metadata_is_not_downgraded() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("repo");
+    let r = Repo::init(&path)?;
+    r.db.put("meta", &["format"], &4_u64)?;
+    let ack = std::fs::read(path.join("TABULA-ACK"))?;
+    let error = Repo::open(&path).err().expect("future format accepted");
+    assert_eq!(
+        crate::classify_error(&error),
+        crate::ErrorCode::UnsupportedFormat
+    );
+    assert_eq!(r.db.required::<u64>("meta", &["format"])?, 4);
+    assert_eq!(std::fs::read(path.join("TABULA-ACK"))?, ack);
+    Ok(())
 }
 
 #[test]

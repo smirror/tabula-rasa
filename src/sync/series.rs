@@ -167,6 +167,14 @@ impl Repo {
                 "expected a work series rooted at {base}, got {} parent(s) for {id}",
                 commit.parents.len()
             );
+            // A compact series carries typed commits, not their original
+            // encoding. Never send a representation that changes the ID.
+            if crate::store::digest(COMMIT, &serde_json::to_vec(&commit)?) != id {
+                return Err(crate::error::failure(
+                    crate::ErrorCode::UnsupportedFormat,
+                    "commit requires a byte-preserving full bundle",
+                ));
+            }
             let parent = &commit.parents[0];
             pending.push(parent.clone());
             if let Some((key, event)) = producers.get(&id, &commit)?

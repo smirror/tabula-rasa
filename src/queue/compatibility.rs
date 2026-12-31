@@ -1,0 +1,109 @@
+use super::*;
+use crate::{Change, File, Rule};
+
+fn record_check(r: &Repo, value: &str) -> Result<Id> {
+    let file = File::plain(value.as_bytes().to_vec());
+    let edits = vec![Change::Put("check".into(), file.clone())];
+    Ok(
+        r.record_fast("work", &r.tip("work")?, edits, value, value, |_| {
+            Ok(file.clone())
+        })?
+        .head,
+    )
+}
+
+#[test]
+fn reformatted_receipt_survives_reopen_replay_and_adoption() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("repo");
+    let r = Repo::init(&path)?;
+    let other = r.tip("work")?.head;
+    let source = record_check(&r, "one")?;
+    let pending = r.submit("main", &source, "entry", &[])?;
+    let key = ["main", "entry"];
+    let (original, published, sequence) = r.db.required::<Receipt>("submissions", &key)?;
+    let payload = format!(r#"{{ "after": [], "source": "{source}", "request": "entry" }}"#);
+    assert_ne!(original, payload);
+    let receipt = (payload, published, sequence);
+    r.db.put("submissions", &key, &receipt)?;
+    drop(r);
+
+    let r = Repo::open(path)?;
+    assert_eq!(r.submit("main", &source, "entry", &[])?, pending);
+    assert!(r.submit("main", &other, "entry", &[]).is_err());
+    assert!(r.submit("main", &source, "entry", &["dep".into()]).is_err());
+    assert_eq!(r.db.required::<Receipt>("submissions", &key)?, receipt);
+    let batch = r.batch("main", 2)?;
+    assert_eq!(batch.included, ["entry"]);
+    let checked = r.verify_rule(&batch.candidate.unwrap(), &Rule::nonempty("check"), None)?;
+    let tip = r.adopt(&checked.proof, "publish")?;
+    assert_eq!(r.tip("main")?, tip);
+    assert_eq!(r.submit("main", &source, "entry", &[])?.adopted, Some(tip));
+    let (stored, _, seq) = r.db.required::<Receipt>("submissions", &key)?;
+    assert_eq!((stored, seq), (receipt.0, sequence));
+    assert_eq!(r.db.scan::<Receipt>("submissions", &["main"])?.len(), 1);
+    assert!(r.pending("main")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn malformed_receipts_never_replay_or_publish() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let r = Repo::init(dir.path().join("repo"))?;
+    let initial = r.tip("main")?;
+    let source = record_check(&r, "one")?;
+    r.submit("main", &source, "entry", &[])?;
+    let candidate = r.batch("main", 1)?.candidate.unwrap();
+    let checked = r.verify_rule(&candidate, &Rule::nonempty("check"), None)?;
+    let key = ["main", "entry"];
+    let (original, _, seq) = r.db.required::<Receipt>("submissions", &key)?;
+    for bad in [
+        original.replacen('{', r#"{"future":1,"#, 1),
+        original.replacen('{', r#"{"request":"entry","#, 1),
+        original.replace("entry", "renamed"),
+        original.replace("[]", r#"["entry"]"#),
+        original.replace("[]", r#"["x","x"]"#),
+        original.replace("[]", r#"["z","a"]"#),
+        format!(r#"["entry","{source}",[]]"#),
+    ] {
+        let row: Receipt = (bad, None, seq);
+        r.db.put("submissions", &key, &row)?;
+        let error = r.status("main", "entry").unwrap_err();
+        assert_eq!(crate::classify_error(&error), crate::ErrorCode::InvalidData);
+        assert!(r.submit("main", &source, "entry", &[]).is_err());
+        assert!(r.batch("main", 1).is_err());
+        assert!(r.adopt(&checked.proof, "publish").is_err());
+        assert_eq!(r.db.required::<Receipt>("submissions", &key)?, row);
+        assert_eq!(r.pending("main")?.len(), 1);
+        assert_eq!(r.tip("main")?, initial);
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_second_receipt_after_proof_rolls_back_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let r = Repo::init(dir.path().join("repo"))?;
+    let before = r.tip("main")?;
+    let one = record_check(&r, "one")?;
+    let two = record_check(&r, "two")?;
+    let first = r.submit("main", &one, "first", &[])?;
+    let mut second = r.submit("main", &two, "second", &["first".into()])?;
+    let batch = r.batch("main", 2)?;
+    assert_eq!(batch.included, ["first", "second"]);
+    let checked = r.verify_rule(&batch.candidate.unwrap(), &Rule::nonempty("check"), None)?;
+
+    second.submission.source = one;
+    let key = ["main", "second"];
+    let mut receipt = r.db.required::<Receipt>("submissions", &key)?;
+    receipt.0 = serde_json::to_string(&second.submission)?;
+    r.db.put("submissions", &key, &receipt)?;
+    let rows = r.db.scan::<Receipt>("submissions", &["main"])?;
+    assert!(r.adopt(&checked.proof, "publish").is_err());
+    assert_eq!(r.tip("main")?, before);
+    assert_eq!(r.status("main", "first")?, Some(first));
+    assert_eq!(r.status("main", "second")?, Some(second));
+    assert_eq!(r.db.scan::<Receipt>("submissions", &["main"])?, rows);
+    assert_eq!(r.pending("main")?.len(), 2);
+    Ok(())
+}

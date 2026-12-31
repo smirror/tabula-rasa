@@ -3,7 +3,8 @@
 //! while a hub worker waits on TLS or a checker). Locks carry no user data
 //! and disappear on process death. Never steal an active transaction.
 use super::{Format, OPEN, READY, WAIT, recovery};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{ErrorCode, error::failure};
+use anyhow::{Context, Result, ensure};
 use rocksdb::{DB, DBRecoveryMode, Options, WriteBatch};
 use std::{
     fs::{self, File, TryLockError},
@@ -135,7 +136,7 @@ fn lock_until(
             Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
                 thread::sleep(Duration::from_millis(5))
             }
-            Err(TryLockError::WouldBlock) => bail!("store busy"),
+            Err(TryLockError::WouldBlock) => return Err(failure(ErrorCode::Busy, "store busy")),
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
     }
@@ -152,6 +153,7 @@ fn waiting_for_the_request_lock_has_a_deadline() -> Result<()> {
         other.try_lock_shared()
     })
     .unwrap_err();
+    assert_eq!(crate::classify_error(&error), ErrorCode::Busy);
     assert!(error.to_string().contains("store busy"));
     Ok(())
 }

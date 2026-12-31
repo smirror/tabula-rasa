@@ -1,6 +1,7 @@
 //! One RocksDB per directory in this process, separate transactions per Repo.
 //! A transaction owns the directory's writer gate from validation to WAL sync.
 //! Its private overlay provides read-your-writes; dropping it aborts the batch.
+use crate::{ErrorCode, error::failure};
 use anyhow::{Context, Result, bail, ensure};
 mod lease;
 mod recovery;
@@ -40,7 +41,10 @@ impl Format {
         match marker {
             MAGIC => Ok(Self::Wal),
             LEGACY_MAGIC => Ok(Self::LegacyFloor),
-            _ => bail!("unsupported store format"),
+            _ => Err(failure(
+                ErrorCode::UnsupportedFormat,
+                "unsupported store format",
+            )),
         }
     }
 }
@@ -262,7 +266,7 @@ impl Db {
         let db = Self::connect(path, false, None)?;
         ensure!(
             db.required::<u64>("meta", &["format"])? == 3,
-            "unsupported store format"
+            failure(ErrorCode::UnsupportedFormat, "unsupported store format")
         );
         Ok(db)
     }
@@ -278,7 +282,7 @@ impl Db {
         let db = Self::connect(path, false, Some(Format::parse(&marker)?))?;
         ensure!(
             db.required::<u64>("meta", &["format"])? == 3,
-            "unsupported store format"
+            failure(ErrorCode::UnsupportedFormat, "unsupported store format")
         );
         Ok(db)
     }
@@ -346,9 +350,12 @@ impl Db {
                 Err(TryLockError::WouldBlock) => {
                     #[cfg(test)]
                     if self.no_wait.get() {
-                        bail!("store busy")
+                        return Err(failure(ErrorCode::Busy, "store busy"));
                     }
-                    ensure!(start.elapsed() < WAIT, "store busy");
+                    ensure!(
+                        start.elapsed() < WAIT,
+                        failure(ErrorCode::Busy, "store busy")
+                    );
                     std::thread::sleep(Duration::from_micros(250));
                 }
             }

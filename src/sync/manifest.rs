@@ -10,6 +10,34 @@ const LARGE: &[u8; 8] = b"TABULA03";
 const KINDS: [&str; 4] = [BLOB, NODE, COMMIT, REWRITE];
 const ENTRY: usize = 64 + 1 + 4;
 
+// BTreeMap's default deserializer silently keeps the last occurrence. A
+// repeated object ID is ambiguous even when both frame descriptions match.
+pub(super) fn inventory<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<std::collections::BTreeMap<String, (String, usize)>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+    use std::collections::BTreeMap;
+    struct Inventory;
+    impl<'de> Visitor<'de> for Inventory {
+        type Value = BTreeMap<String, (String, usize)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique object IDs")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut objects = BTreeMap::new();
+            while let Some((id, frame)) = entries.next_entry()? {
+                if objects.insert(id, frame).is_some() {
+                    return Err(A::Error::custom("duplicate inventory ID"));
+                }
+            }
+            Ok(objects)
+        }
+    }
+    input.deserialize_map(Inventory)
+}
+
 fn hex(bytes: &[u8]) -> Result<&str> {
     ensure!(
         bytes.iter().all(u8::is_ascii_hexdigit),
@@ -110,7 +138,7 @@ impl Header {
                 ensure!(len <= MAX_BYTES, "header too large");
                 let mut raw = vec![0; len];
                 input.read_exact(&mut raw)?;
-                serde_json::from_slice(&raw)?
+                crate::store::decode_record(&raw)?
             }
             LARGE => {
                 let mut actor = [0; 32];
@@ -144,7 +172,12 @@ impl Header {
                 }
                 header
             }
-            _ => anyhow::bail!("unsupported bundle"),
+            _ => {
+                return Err(crate::error::failure(
+                    crate::ErrorCode::UnsupportedFormat,
+                    "unsupported bundle",
+                ));
+            }
         };
         header.validate(limit)?;
         Ok(header)
@@ -155,6 +188,66 @@ impl Header {
 mod tests {
     use super::*;
     use crate::{Change, Edit, File, Repo};
+
+    #[test]
+    fn compatibility_rejects_ambiguous_json_inventory() {
+        let actor = "a".repeat(32);
+        let head = "b".repeat(64);
+        let entry = format!(r#""{head}":["commit",1]"#);
+        let read = |fields: &str| {
+            let raw = format!(r#"{{"actor":"{actor}","head":"{head}",{fields}}}"#);
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend((raw.len() as u32).to_be_bytes());
+            bytes.extend(raw.as_bytes());
+            Header::read(&mut &bytes[..], 1)
+        };
+        let inventory = format!(r#""objects":{{{entry}}}"#);
+        assert!(read(&inventory).is_ok());
+        assert!(read(&format!(r#"{inventory},"future":true"#)).is_err());
+        assert!(read(&format!(r#""objects":{{{entry},{entry}}}"#)).is_err());
+    }
+
+    #[test]
+    fn compatibility_bad_commit_does_not_consume_receive_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = Repo::init(dir.path().join("source"))?;
+        let dest = Repo::init(dir.path().join("dest"))?;
+        let before = dest.tip("main")?;
+        let head = source.tip("work")?.head;
+        let mut header = source.manifest(&head)?;
+        let mut frames = Vec::new();
+        for (id, (kind, _)) in &header.objects {
+            if id != &head {
+                frames.extend_from_slice(id.as_bytes());
+                frames.extend(source.get(kind, id)?);
+            }
+        }
+        let raw = source.get(COMMIT, &head)?;
+        let mut future = br#"{"future":true,"#.to_vec();
+        future.extend_from_slice(&raw[1..]);
+        header.objects.remove(&head);
+        header.head = digest(COMMIT, &future);
+        header
+            .objects
+            .insert(header.head.clone(), (COMMIT.into(), future.len()));
+        let mut bytes = Vec::new();
+        header.write(&mut bytes)?;
+        bytes.extend(frames);
+        bytes.extend_from_slice(header.head.as_bytes());
+        bytes.extend(future);
+        let err = dest.receive(&bytes[..], "same").unwrap_err();
+        assert_eq!(crate::classify_error(&err), crate::ErrorCode::InvalidData);
+        assert_eq!(dest.tip("main")?, before);
+        let err = dest.receive(&b"TABULA04"[..], "same").unwrap_err();
+        assert_eq!(
+            crate::classify_error(&err),
+            crate::ErrorCode::UnsupportedFormat
+        );
+        let mut good = Vec::new();
+        source.send(&head, &mut good)?;
+        assert_eq!(dest.receive(&good[..], "same")?, head);
+        Ok(())
+    }
 
     #[test]
     fn bounded_records_reject_bad_counts_ids_types_sizes_and_truncation() -> Result<()> {

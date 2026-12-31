@@ -1,6 +1,6 @@
 //! Distinguish proven absence of an input from malformed evidence and denial.
 //! Only an authorized operation can turn a local Missing into a wire Need.
-use crate::Id;
+use crate::{Id, store::valid_id};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -67,12 +67,6 @@ pub(crate) struct Need {
     version: Option<Id>,
     prefix: Option<String>,
 }
-fn valid(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
 impl Need {
     pub(crate) fn matches_read(&self, op: &str, head: &str, paths: &[String]) -> bool {
         if self.operation != op || self.boundary != head || !self.valid_scope() {
@@ -109,9 +103,9 @@ impl Need {
         }
     }
     fn valid_scope(&self) -> bool {
-        valid(&self.boundary)
-            && valid(&self.object)
-            && self.version.as_deref().is_none_or(valid)
+        valid_id(&self.boundary)
+            && valid_id(&self.object)
+            && self.version.as_deref().is_none_or(valid_id)
             && (matches!(
                 self.kind.as_str(),
                 "commit" | "node" | "blob" | "rewrite-intent"
