@@ -299,7 +299,10 @@ impl Repo {
         if let Some(t) = self.replay(&self.actor, request, payload)? {
             return Ok(t);
         }
-        ensure!(self.tip(&plan.task)? == plan.expected, "stale tip");
+        ensure!(
+            self.tip(&plan.task)? == plan.expected,
+            crate::error::failure(crate::ErrorCode::Conflict, "stale tip")
+        );
         let head = write_commit()?;
         #[cfg(test)]
         crash_at("objects");

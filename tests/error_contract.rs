@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde_json::json;
 use std::process::Command;
-use tabula_rasa::{ErrorCode, Repo, RetryPolicy, classify_error};
+use tabula_rasa::{Change, ErrorCode, File, Repo, RetryPolicy, classify_error};
 
 #[test]
 fn classification_survives_context_and_ignores_lookalike_messages() -> Result<()> {
@@ -97,6 +97,78 @@ fn json_errors_are_opt_in_and_preserve_success_output() -> Result<()> {
         ],
         "unknown",
     )?;
+    // Invalid input is refused before any write, but has no code of its own.
+    failure(
+        &[
+            "submit", "main", &head, "twice", "--after", "dep", "--after", "dep",
+        ],
+        "unknown",
+    )?;
+    let status = cli(&["status", "main", "twice"])?;
+    assert_eq!(status.stdout.trim_ascii(), b"null");
     std::fs::write(db.join("TABULA"), b"Tabula Rasa 999\n")?;
+    failure(&["tip", "main"], "unsupported_format")?;
+    std::fs::remove_dir_all(&db)?;
+    failure(&["tip", "main"], "not_found")?;
+    assert!(!db.exists());
+    // A legacy single-file store is recognized, never opened in place.
+    std::fs::write(&db, b"SQLite format 3\0")?;
     failure(&["tip", "main"], "unsupported_format")
+}
+
+#[test]
+fn adoption_conflicts_are_typed_and_leave_pending_work_usable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repo");
+    let repo = Repo::init(&db)?;
+    let base = repo.tip("main")?;
+    let mut heads = vec![];
+    for name in ["a", "b"] {
+        repo.branch(name, &base.head)?;
+        let file = File::plain(name.as_bytes().to_vec());
+        let plan = repo.confirm(name, vec![Change::Put(name.into(), file.clone())])?;
+        heads.push(
+            repo.record(&plan, &[], name, name, |_| Ok(file.clone()))?
+                .head,
+        );
+    }
+    let prove = |paths: &[&str]| -> Result<String> {
+        let candidate = repo.batch("main", 16)?.candidate.unwrap();
+        let paths = paths.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        repo.verify(&candidate, &paths, &["/usr/bin/true".into()])
+    };
+    repo.submit("main", &heads[0], "a", &[])?;
+    let first = prove(&["a"])?;
+    repo.submit("main", &heads[1], "b", &["a".into()])?;
+    let second = prove(&["a", "b"])?;
+    let published = repo.adopt(&first, "publish")?;
+
+    // The target moved, or the adoption request already names other evidence.
+    let moved = repo.adopt(&second, "next").unwrap_err();
+    assert_eq!(moved.to_string(), "stale tip: main");
+    let reused = repo.adopt(&second, "publish").unwrap_err();
+    for error in [moved, reused] {
+        assert_eq!(classify_error(&error), ErrorCode::Conflict);
+    }
+    for request in ["next", "publish"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tabula-rasa"))
+            .arg("--db")
+            .arg(&db)
+            .args(["--json-errors", "adopt", &second, request])
+            .output()?;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stderr)?,
+            json!({"code":"conflict","retry":"never"})
+        );
+    }
+    assert_eq!(repo.tip("main")?, published);
+    assert_eq!(repo.status("main", "b")?.unwrap().adopted, None);
+
+    // Neither refusal consumed the request or the pending submission.
+    assert_eq!(repo.adopt(&first, "publish")?, published);
+    let next = repo.adopt(&prove(&["a", "b"])?, "next")?;
+    assert_eq!(next.generation, published.generation + 1);
+    assert_eq!(repo.status("main", "b")?.unwrap().adopted, Some(next));
+    Ok(())
 }

@@ -59,6 +59,28 @@ def trial(root, old, new, checks):
     }
     expect("old submit", pending, before(*submit))
     expect("old status", pending, before(*status))
+    # The dependent arrives first and names its dependencies out of order.
+    heads = {}
+    for name in ("other", "last"):
+        before("branch", name, initial["head"])
+        (root / name).mkdir()
+        (root / name / name).write_text(name)
+        plan = before("check", name, name, name)
+        (root / f"{name}-plan").write_text(json.dumps(plan))
+        heads[name] = before("record", f"{name}-plan", name, name, name)["head"]
+    late = ("submit", "main", heads["last"], "last")
+    late += ("--after", "other", "--after", "entry")
+    dependent = {
+        "target": "main",
+        "submission": {
+            "request": "last",
+            "source": heads["last"],
+            "after": ["entry", "other"],
+        },
+        "adopted": None,
+    }
+    expect("old dependent submit", dependent, before(*late))
+    before("submit", "main", heads["other"], "other")
     expect(
         "old marker",
         "Tabula Rasa 3; pending-index; sync-wal\n",
@@ -74,7 +96,8 @@ def trial(root, old, new, checks):
         expect("pending status", pending, after(*status))
         expect("pending replay", pending, after(*submit))
         expect("work", work, after("tip", "work"))
-        batch = after("batch", "main")
+        expect("dependent replay", dependent, after(*late))
+        batch = after("batch", "main", "--limit", "1")
         expect("included", ["entry"], batch["included"])
         proof = after(
             "verify",
@@ -101,6 +124,21 @@ def trial(root, old, new, checks):
         expect(
             "restored doc", "original", (root / "restored/doc").read_bytes().decode()
         )
+        expect("dependent still pending", dependent, after("status", "main", "last"))
+        batch = after("batch", "main")
+        expect("dependent included", ["other", "last"], batch["included"])
+        check = 'test "$(cat doc other last)" = originalotherlast'
+        paths = ("doc", "other", "last")
+        proof = after(
+            "verify", batch["candidate"], *paths, "--", "/bin/sh", "-ec", check
+        )
+        final = after("adopt", proof, "publish-last")
+        expect("dependent generation", tip["generation"] + 1, final["generation"])
+        expect("dependent adopt replay", final, after("adopt", proof, "publish-last"))
+        settled = dict(dependent, adopted=final)
+        expect("dependent published replay", settled, after(*late))
+        expect("first receipt unchanged", published, after(*status))
+        expect("dependent final tip", final, after("tip", "main"))
     finally:
         expect("original unchanged", saved, store_hash(original))
 

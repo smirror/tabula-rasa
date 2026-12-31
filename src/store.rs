@@ -319,7 +319,13 @@ impl Repo {
             .db
             .get::<(String, String)>("operations", &[actor, request])?
         {
-            ensure!(old == payload, "request ID reused with another payload");
+            ensure!(
+                old == payload,
+                crate::error::failure(
+                    crate::ErrorCode::Conflict,
+                    "request ID reused with another payload"
+                )
+            );
             return Ok(Some(serde_json::from_str(&result)?));
         }
         Ok(None)
@@ -340,7 +346,10 @@ impl Repo {
     }
     pub(crate) fn advance(&self, name: &str, expected: &Tip, head: &str) -> Result<Tip> {
         ensure!(!self.db.is_autocommit(), "missing transaction");
-        ensure!(&self.tip(name)? == expected, "stale tip: {name}");
+        ensure!(
+            &self.tip(name)? == expected,
+            crate::error::failure(crate::ErrorCode::Conflict, format!("stale tip: {name}"))
+        );
         let tip = Tip {
             head: head.into(),
             generation: expected

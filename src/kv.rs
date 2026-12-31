@@ -271,13 +271,26 @@ impl Db {
         Ok(db)
     }
     pub(crate) fn published(path: &Path) -> Result<Self> {
-        let meta = path.symlink_metadata()?;
+        let meta = path.symlink_metadata().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                failure(
+                    ErrorCode::NotFound,
+                    format!("store not found: {}", path.display()),
+                )
+            } else {
+                e.into()
+            }
+        })?;
         if meta.is_file() {
-            bail!(
-                "expected a RocksDB directory; migrate legacy v2 with tools/migrate_v2.py into a new path"
-            )
+            return Err(failure(
+                ErrorCode::UnsupportedFormat,
+                "expected a RocksDB directory; migrate legacy v2 with tools/migrate_v2.py into a new path",
+            ));
         }
-        ensure!(meta.is_dir(), "unsupported store format");
+        ensure!(
+            meta.is_dir(),
+            failure(ErrorCode::UnsupportedFormat, "unsupported store format")
+        );
         let marker = fs::read(path.join(READY)).context("not a published store")?;
         let db = Self::connect(path, false, Some(Format::parse(&marker)?))?;
         ensure!(
