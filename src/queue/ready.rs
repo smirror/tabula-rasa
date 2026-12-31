@@ -80,7 +80,14 @@ impl Repo {
             suppressed,
             blocked: vec![],
         };
-        self.pick_batch(target, limit, expected, todo, Some(skips))
+        self.pick_batch(
+            target,
+            limit,
+            expected,
+            todo,
+            super::Selection::Local,
+            Some(skips),
+        )
     }
 }
 

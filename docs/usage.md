@@ -62,6 +62,8 @@ dev diff "$base" "$rev" docs/guide.md docs/news.md --text
 
 `--at` は展開時の世代から先端が進んでいたら確認を拒否します。世代だけを最新値に差し替えず、新しい `view` と手元の変更を比較してください。作業場所と作業名の対応は自分で管理し、同じ場所を複数人で更新しません。
 
+`diff` に指定できるのはファイルです。ディレクトリ指定は拒否します。全体のメタデータを比較するならパスと `--text` を省略します。両版で存在しないパスは入力エラー、片方だけなら追加または削除、同一内容・属性ならそのファイルの差分はありません。索引が未取得の場合は `need index` が示す版とパスを追加取得してください。`store busy` はストアの待ち時間超過で、`unknown ref`（該当する先端なし）とは異なります。
+
 ## ファイルの履歴をたどる
 
 再び `hub.rocks` が読める場所で、基点以前の履歴を補います。編集後の版はすでに端末にあるので、そこから親をたどれます。
@@ -71,7 +73,7 @@ dev fetch-history hub.rocks "$base" docs/guide.md --depth 8
 dev file-log "$rev" docs/guide.md --depth 8
 ```
 
-`events` の `parent.id` と `version.id` が変更前後の版です。`next` があれば、その `id` と `path` から続きを調べます。`fetch-history` は本文を取得しません。古い版の `diff --text` に本文が足りないときは、対象の版ごとに `dev fetch-body hub.rocks "$base" docs/guide.md` のように補います。
+`events` の `parent.id` と `version.id` が変更前後の版です。`next` があれば、その `id` と `path` から続きを調べます。`fetch-history` は本文を取得しません。明示移動した版で `amend` によりメッセージだけを直した場合も、移動の由来を確認して旧パスをたどります。分割・統合や別の下書きを使う `amend` で途中に現れた名前からは移動を推測しません。古い版の `diff --text` に本文が足りないときは、対象の版ごとに `dev fetch-body hub.rocks "$base" docs/guide.md` のように補います。
 
 ## 差分を戻す・中断から再開する
 
@@ -143,7 +145,7 @@ copydb restore "$base" original docs/guide.md
 cat original/docs/guide.md
 ```
 
-`restore-all` は新規ディレクトリ専用です。`restore` は既存のルートに指定ファイルを作り、既存ファイルを上書きしません。受信・復元で先端は動きません。作業を続けるなら `copydb branch next "$published"` のように開始する版を指定します。
+`restore-all` は新規ディレクトリ専用です。`restore` は既存のルートに指定ファイルを作り、既存ファイルを上書きしません。展開したファイルの権限は通常 `0600`、実行属性付きなら `0700` です。受信・復元で先端は動きません。作業を続けるなら `copydb branch next "$published"` のように開始する版を指定します。
 
 ## 作業を続けるときのコマンド
 
@@ -151,7 +153,7 @@ cat original/docs/guide.md
 
 | 目的 | 操作と注意点 |
 |---|---|
-| 参照先の文書も取得する | `dev discover hub.rocks HEAD docs docs/guide.md`。指定した版で `docs` の範囲内のリンクと `deps.list` を調べます。一般のビルド依存関係を解決する機能ではありません。 |
+| 参照先の文書も取得する | `dev discover hub.rocks HEAD docs docs/guide.md`。指定した版で `docs` の範囲内のリンクと `deps.list` を調べます。`deps.list` は1行に1パスで、空行と先頭の空白を除いて `#` で始まるコメント行を無視します。一般のビルド依存関係を解決する機能ではありません。 |
 | 確認と記録をまとめる | `dev record-fast TASK HEAD GENERATION edit REQUEST '説明' docs/guide.md`。確認票を別に保存せず、指定した変更をその場で記録します。 |
 | 同名ファイルの由来を区別する | `dev file-id HEAD docs/guide.md`。来歴が足りなければ、その版を持つ DB から `dev fetch-identity hub.rocks HEAD docs/guide.md` で補います。 |
 | メッセージを直す | `dev rewrite TASK HEAD GENERATION REQUEST amend '新しい説明'`。旧版は残ります。`dev successors HEAD` で後継を確認します。 |

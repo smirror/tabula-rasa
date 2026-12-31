@@ -22,6 +22,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/rust-cache
+        with:
+          features: all
       - name: Install Clippy and SARIF tools
         run: |
           rustup component add clippy
@@ -29,11 +32,18 @@ jobs:
 
       - name: Run Clippy
         id: lint
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
         # Explicit bash enables pipefail: formatting the report must not hide a lint failure.
         shell: bash
         run: |
-          cargo clippy --locked --all-targets --all-features --message-format=json -- -D warnings \
+          time cargo clippy --locked --all-targets --all-features --message-format=json -- -D warnings \
             | clippy-sarif | tee rust-clippy-results.sarif | sarif-fmt
+
+      - name: Native cache statistics
+        if: ${{ !cancelled() && steps.lint.outcome != 'skipped' }}
+        run: ccache -s
 
       - name: Save SARIF as a workflow artifact
         if: ${{ !cancelled() && steps.lint.outcome != 'skipped' && env.CODE_SCANNING != 'true' }}

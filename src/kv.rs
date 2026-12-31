@@ -3,6 +3,7 @@
 //! Its private overlay provides read-your-writes; dropping it aborts the batch.
 use anyhow::{Context, Result, bail, ensure};
 mod lease;
+mod recovery;
 #[cfg(test)]
 mod tests;
 use rocksdb::{Direction, IteratorMode, WriteBatch, WriteOptions, checkpoint::Checkpoint};
@@ -125,6 +126,7 @@ type Overlay = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 enum SyncFault {
     Before,
     After,
+    ExitAfterWal,
 }
 pub(crate) struct Db {
     shared: Arc<Shared>,
@@ -222,22 +224,27 @@ impl Transaction<'_> {
         options.disable_wal(false);
         options.set_sync(true);
         self.shared.lease.check_path()?;
-        let engine = self.shared.lease.acquire()?;
-        // New repositories acknowledge the synchronous WriteBatch itself.
-        // Only an existing sync-floor store needs the extra recovery record.
+        let mut engine = self.shared.lease.acquire()?;
         let token = self.shared.lease.legacy_token(&engine, &mut batch)?;
-        let write = || -> Result<()> { Ok(engine.write_opt(batch, &options)?) };
+        let write = || -> Result<u64> {
+            let last = recovery::append(&engine, engine.last(), &mut batch)?;
+            engine.write_opt(batch, &options)?;
+            Ok(last)
+        };
         #[cfg(not(test))]
         let result = write();
         #[cfg(test)]
         let result = match self.fail_sync.take() {
             Some(SyncFault::Before) => Err(anyhow::anyhow!("injected I/O error before write")),
+            Some(SyncFault::ExitAfterWal) => write().map(|_| std::process::exit(85)),
             Some(SyncFault::After) => {
                 write().and_then(|_| Err(anyhow::anyhow!("injected I/O error after write")))
             }
             None => write(),
         };
-        if let Err(e) = result.and_then(|()| self.shared.lease.acknowledge(token)) {
+        if let Err(e) =
+            result.and_then(|last| self.shared.lease.acknowledge(&mut engine, token, last))
+        {
             // The batch may have reached the WAL. No handle may acknowledge a
             // replay until the last handle closes and recovery succeeds.
             self.shared.fenced.store(true, Ordering::Release);
@@ -515,7 +522,7 @@ impl Db {
     pub(crate) fn state_digest(&self) -> Result<String> {
         let mut hash = Sha256::new();
         self.visit(&[], |k, v| {
-            if k == lease::CLOCK {
+            if k == lease::CLOCK || recovery::private(k) {
                 return Ok(());
             }
             for data in [k, v] {
@@ -615,9 +622,16 @@ impl Db {
                 let file = file?;
                 fs::rename(file.path(), stage.join(file.file_name()))?;
             }
-            // publish() gives the new copy the current WAL-only contract.
-            // A legacy private clock in the checkpoint is inert (see state_digest).
+            // The DB checkpoint contains the receipt ring but not our sidecar.
+            // Use the source owner's last acknowledged value, not a value
+            // inferred from the copy. Check it before atomic publication.
             fs::remove_dir(copy)?;
+            lease::persist_number(stage, recovery::ACK, engine.last())?;
+            let staged = Db::open(stage)?;
+            ensure!(
+                staged.shared.lease.acquire()?.last() == engine.last(),
+                "checkpoint receipt mismatch"
+            );
             Ok(())
         })
     }

@@ -247,3 +247,72 @@ fn invalidated_same_attempt_cannot_register_or_adopt_until_next_attempt() -> Res
     assert_eq!(tip["head"], head);
     Ok(())
 }
+
+#[test]
+fn prepare_defers_only_current_managed_rejections_and_select_still_retries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hub");
+    let r = Repo::init(&path)?;
+    let head = input(&r)?;
+    let mut settings = policy();
+    settings.rule = Rule::nonempty("missing");
+    r.set_policy(&settings)?;
+    let rpc = |leaf, body| call(&path, leaf, body);
+    rpc('a', json!({"op":"submit","head":head,"request":"job"}))?;
+    let prepare = json!({"op":"prepare","limit":1});
+    let candidate = rpc('c', prepare.clone())?["candidate"].clone();
+    assert!(
+        r.verify_rule(candidate.as_str().unwrap(), &settings.rule, None)
+            .is_err()
+    );
+    assert_eq!(rpc('c', prepare.clone())?["candidate"], candidate);
+    let check = json!({"op":"check","candidate":candidate});
+    assert!(rpc('c', check.clone()).is_err());
+    let skipped = rpc('c', prepare.clone())?;
+    assert!(skipped["candidate"].is_null());
+    assert_eq!(skipped["deferred"], json!(["hub/a/job"]));
+    assert_eq!(
+        rpc('c', json!({"op":"select","receipt":"hub/a/job"}))?["candidate"],
+        candidate
+    );
+    assert!(rpc('c', check.clone()).is_err());
+    r.set_policy(&policy())?;
+    assert_eq!(rpc('c', prepare)?["candidate"], candidate);
+    rpc('c', check)?;
+    Ok(())
+}
+
+#[test]
+fn settle_replays_exact_receipt_without_evidence_after_another_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hub");
+    let r = Repo::init(&path)?;
+    let head = input(&r)?;
+    let mut settings = policy();
+    settings
+        .members
+        .get_mut("op")
+        .unwrap()
+        .grants
+        .push("adopt".into());
+    r.set_policy(&settings)?;
+    let rpc = |leaf, body| call(&path, leaf, body);
+    for request in ["one", "two"] {
+        rpc('a', json!({"op":"submit","head":head,"request":request}))?;
+    }
+    let settle = |receipt, request| json!({"op":"settle","receipt":receipt,"request":request});
+    let first = settle("hub/a/one", "land");
+    let mut reply = rpc('c', first.clone())?;
+    assert_eq!(reply["replay"], false);
+    let proof = reply["proof"].as_str().unwrap();
+    let candidate = r.verification(proof)?.candidate;
+    assert!(r.db.remove_object(proof)?);
+    assert!(r.db.remove_object(&candidate)?);
+    let next = rpc('c', settle("hub/a/two", "later"))?;
+    assert_ne!(reply["adopted"], next["adopted"]);
+    reply["replay"] = json!(true);
+    assert_eq!(rpc('c', first)?, reply);
+    assert!(rpc('c', settle("hub/a/two", "land")).is_err());
+    assert_eq!(json!(r.tip("main")?), next["adopted"]);
+    Ok(())
+}

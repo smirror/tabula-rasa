@@ -186,7 +186,9 @@ impl Discovery {
             }
             let text = std::str::from_utf8(&f.data).with_context(|| format!("not UTF-8: {p}"))?;
             let entries = if *p == self.manifest {
-                text.lines().filter(|s| !s.is_empty()).collect()
+                text.lines()
+                    .filter(|s| !s.is_empty() && !s.trim_start().starts_with('#'))
+                    .collect()
             } else {
                 links(text).with_context(|| format!("cannot discover references in {p}"))?
             };

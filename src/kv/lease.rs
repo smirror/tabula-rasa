@@ -2,7 +2,7 @@
 //! yield between transactions to another CLI process (e.g. policy revocation
 //! while a hub worker waits on TLS or a checker). Locks carry no user data
 //! and disappear on process death. Never steal an active transaction.
-use super::{Format, OPEN, READY, WAIT};
+use super::{Format, OPEN, READY, WAIT, recovery};
 use anyhow::{Context, Result, bail, ensure};
 use rocksdb::{DB, DBRecoveryMode, Options, WriteBatch};
 use std::{
@@ -24,13 +24,17 @@ const WATERMARK: &str = "TABULA-SYNC";
 // Existing sync-floor stores promised to detect active WAL truncation even
 // at a complete batch boundary. Preserve that extra protection in place.
 pub(super) fn persist_floor(path: &Path, batch: u64) -> Result<()> {
+    persist_number(path, WATERMARK, batch)
+}
+
+pub(super) fn persist_number(path: &Path, name: &str, batch: u64) -> Result<()> {
     let mut file = tempfile::Builder::new()
         .prefix(".tabula-sync-")
         .tempfile_in(path)?;
     file.write_all(&batch.to_be_bytes())?;
     file.write_all(&(!batch).to_be_bytes())?;
     file.as_file().sync_all()?;
-    file.persist(path.join(WATERMARK))?;
+    file.persist(path.join(name))?;
     File::open(path)?.sync_all()?;
     Ok(())
 }
@@ -40,7 +44,7 @@ fn clock(db: &DB) -> Result<u64> {
     Ok(u64::from_be_bytes(bytes.as_slice().try_into()?))
 }
 
-fn check_floor(path: &Path, db: &DB) -> Result<()> {
+fn check_floor(path: &Path, db: &DB) -> Result<(u64, u64)> {
     let bytes = fs::read(path.join(WATERMARK)).context("missing sync watermark")?;
     ensure!(bytes.len() == 16, "invalid sync watermark");
     let floor = u64::from_be_bytes(bytes[..8].try_into()?);
@@ -50,20 +54,13 @@ fn check_floor(path: &Path, db: &DB) -> Result<()> {
     );
     let recovered = clock(db)?;
     ensure!(recovered >= floor, "WAL recovery lost acknowledged batches");
-    // A crash or uncertain I/O result after WAL sync but before updating the
-    // floor may leave the DB ahead. Fence that result before serving replays.
-    if recovered > floor {
-        persist_floor(path, recovered)?;
-    } else {
-        // The prior owner may have failed after rename but before dir sync.
-        File::open(path)?.sync_all()?;
-    }
-    Ok(())
+    Ok((floor, recovered))
 }
 
 struct Owner {
     // Drop RocksDB (including its LOCK) before releasing the ownership lock.
     db: DB,
+    last: u64,
     _owner: Option<File>,
 }
 
@@ -82,26 +79,49 @@ impl Deref for Engine<'_> {
     }
 }
 
-fn open(path: &Path, create: bool, format: Format) -> Result<DB> {
+impl Engine<'_> {
+    pub(super) fn last(&self) -> u64 {
+        self.0.as_ref().expect("acquired owner").last
+    }
+}
+
+fn open(path: &Path, create: bool, format: Format, owner: Option<File>) -> Result<Owner> {
     let mut options = Options::default();
     options.create_if_missing(create);
     options.set_error_if_exists(create);
     options.set_use_fsync(true);
-    // A process can die between fragments of a WAL record. Tolerate an
-    // incomplete tail without falling back to point-in-time recovery, which
-    // could discard later receipts or revocations after an interior error.
+    // Tolerating a torn append alone cannot distinguish it from a lost
+    // acknowledged batch. Check the independent watermark AND receipt window.
+    options.set_recycle_log_file_num(0);
     options.set_wal_recovery_mode(match format {
         Format::Wal => DBRecoveryMode::TolerateCorruptedTailRecords,
         Format::LegacyFloor => DBRecoveryMode::AbsoluteConsistency,
     });
     options.set_track_and_verify_wals_in_manifest(true);
     options.set_max_open_files(256);
+    if !create {
+        let view = DB::open_for_read_only(&options, path, false)?;
+        if format == Format::LegacyFloor {
+            check_floor(path, &view)?;
+        }
+        recovery::check(path, &view)?;
+    }
     let db = DB::open(&options, path)?;
     db.flush_wal(true)?;
-    if format == Format::LegacyFloor {
-        check_floor(path, &db)?;
+    let legacy = (format == Format::LegacyFloor)
+        .then(|| check_floor(path, &db))
+        .transpose()?;
+    let last = recovery::recover(path, &db)?;
+    if let Some((floor, recovered)) = legacy
+        && recovered > floor
+    {
+        persist_floor(path, recovered)?;
     }
-    Ok(db)
+    Ok(Owner {
+        db,
+        last,
+        _owner: owner,
+    })
 }
 
 fn lock_until(
@@ -159,13 +179,7 @@ impl Lease {
             monitor()?;
             (Some(File::open(path.join(REQUEST))?), None)
         } else {
-            (
-                None,
-                Some(Owner {
-                    db: open(path, create, format)?,
-                    _owner: None,
-                }),
-            )
+            (None, Some(open(path, create, format, None)?))
         };
         Ok(Self {
             format,
@@ -187,11 +201,18 @@ impl Lease {
         Ok(Some(token))
     }
 
-    pub(super) fn acknowledge(&self, token: Option<u64>) -> Result<()> {
+    pub(super) fn acknowledge(
+        &self,
+        engine: &mut Engine<'_>,
+        token: Option<u64>,
+        last: u64,
+    ) -> Result<()> {
         self.check_path()?;
         if let Some(token) = token {
             persist_floor(&self.path, token)?;
         }
+        persist_number(&self.path, recovery::ACK, last)?;
+        engine.0.as_mut().expect("acquired owner").last = last;
         Ok(())
     }
 
@@ -217,10 +238,7 @@ impl Lease {
                 Format::parse(&marker)? == self.format,
                 "store format changed"
             );
-            *current = Some(Owner {
-                db: open(&self.path, false, self.format)?,
-                _owner: Some(owner),
-            });
+            *current = Some(open(&self.path, false, self.format, Some(owner))?);
         }
         Ok(Engine(current))
     }

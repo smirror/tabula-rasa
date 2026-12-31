@@ -1,6 +1,8 @@
 use super::*;
 use crate::{Change, File, Repo};
 
+mod durability;
+
 #[test]
 fn ambiguous_sync_fences_all_handles_and_replay_recovers_once() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -96,7 +98,7 @@ fn assert_wal_format(path: &Path) -> Result<()> {
         let name = name.to_string_lossy();
         if name.starts_with("TABULA") {
             assert!(
-                name == READY || name == lease::REQUEST,
+                name == READY || name == lease::REQUEST || name == recovery::ACK,
                 "unexpected marker: {name}"
             );
         }
@@ -129,12 +131,21 @@ fn init_legacy(path: &Path) -> Result<()> {
     let batch = 1u64;
     let mut options = WriteOptions::default();
     options.set_sync(true);
-    repo.db
-        .shared
-        .lease
-        .acquire()?
-        .put_opt(lease::CLOCK, batch.to_be_bytes(), &options)?;
+    // Construct the pre-enrollment on-disk layout (no P21 receipt keys).
+    {
+        let db = repo.db.shared.lease.acquire()?;
+        let mut writes = WriteBatch::default();
+        for entry in db.iterator(IteratorMode::Start) {
+            let (key, _) = entry?;
+            if recovery::private(&key) {
+                writes.delete(key);
+            }
+        }
+        writes.put(lease::CLOCK, batch.to_be_bytes());
+        db.write_opt(writes, &options)?;
+    }
     drop(repo);
+    fs::remove_file(path.join(recovery::ACK))?;
     lease::persist_floor(path, batch)?;
     fs::write(path.join(READY), LEGACY_MAGIC)?;
     Ok(())

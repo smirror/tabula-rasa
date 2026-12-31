@@ -59,6 +59,12 @@ pub struct Batch {
     pub rows_suppressed: usize,
 }
 
+enum Selection {
+    Local,
+    Managed(i64),
+    Explicit,
+}
+
 type Receipt = (String, Option<String>, i64);
 
 struct Pending {
@@ -187,7 +193,7 @@ impl Repo {
         let pending = self.pending(target)?;
         tx.commit()?;
         let todo = Self::decode_pending(pending)?;
-        self.pick_batch(target, limit, expected, todo, None)
+        self.pick_batch(target, limit, expected, todo, Selection::Local, None)
     }
 
     pub(crate) fn managed_batch(
@@ -225,11 +231,25 @@ impl Repo {
         tx.commit()?;
         #[cfg(feature = "hub-trials")]
         drop(tickets);
-        self.pick_batch("main", limit, expected, todo, None)
+        self.pick_batch(
+            "main",
+            limit,
+            expected,
+            todo,
+            Selection::Managed(session.revision),
+            None,
+        )
     }
 
     pub(crate) fn batch_item(&self, item: Submission) -> Result<Batch> {
-        self.pick_batch("main", 1, self.tip("main")?, vec![item], None)
+        self.pick_batch(
+            "main",
+            1,
+            self.tip("main")?,
+            vec![item],
+            Selection::Explicit,
+            None,
+        )
     }
 
     // Keep payloads opaque until ownership and ready-cache filtering are done.
@@ -271,6 +291,7 @@ impl Repo {
         limit: usize,
         expected: Tip,
         mut todo: Vec<Submission>,
+        selection: Selection,
         mut skips: Option<ready::Skips>,
     ) -> Result<Batch> {
         let mut report = Batch {
@@ -316,6 +337,7 @@ impl Repo {
                 drop(deps);
                 report.rows_compared += 1;
                 let locate = |e| self.comparison_failure(e, None);
+                let mut reused = false;
                 let mut answered = Vec::new();
                 let (b, next) = match self
                     .combine(target, &head, &item.source, false)
@@ -346,10 +368,8 @@ impl Repo {
                             .map_err(locate)?
                         {
                             Review::Reused(next, paths) => {
-                                #[cfg(feature = "hub-trials")]
-                                self.prepare.count(|c| c.reused += 1);
+                                reused = true;
                                 answered = paths;
-                                report.reused.push(item.request.clone());
                                 (b, next)
                             }
                             Review::Pending(conflict) => {
@@ -368,17 +388,52 @@ impl Repo {
                         }
                     }
                 };
+                // Test the exact staged candidate, not its individual receipts.
+                // Defer only the extension that would recreate a rejection;
+                // later independent work may still fit the accepted prefix.
+                let request = item.request.clone();
+                let source = item.source.clone();
+                chosen.push(item);
+                let staged = Candidate {
+                    target: target.into(),
+                    expected: expected.clone(),
+                    source,
+                    base: b,
+                    head: next,
+                    submissions: chosen,
+                };
+                let failed = match selection {
+                    Selection::Explicit => false,
+                    Selection::Local => self
+                        .db
+                        .contains("failed_checks", &[&Self::candidate_id(&staged)?])?,
+                    Selection::Managed(revision) => {
+                        self.managed_rejection(&Self::candidate_id(&staged)?, revision, &request)?
+                    }
+                };
+                chosen = staged.submissions;
+                if failed {
+                    #[cfg(feature = "hub-trials")]
+                    self.prepare.count(|c| c.deferred += 1);
+                    chosen.pop();
+                    report.deferred.push(request);
+                    continue;
+                }
+                if reused {
+                    #[cfg(feature = "hub-trials")]
+                    self.prepare.count(|c| c.reused += 1);
+                    report.reused.push(request.clone());
+                }
+                base = staged.base;
+                head = staged.head;
                 if !answered.is_empty() || !report.answer_stages.is_empty() {
                     report.answer_stages.push(AnswerStage {
-                        request: item.request.clone(),
-                        head: next.clone(),
+                        request: request.clone(),
+                        head: head.clone(),
                         paths: answered,
                     });
                 }
-                base = b;
-                head = next;
-                report.included.push(item.request.clone());
-                chosen.push(item);
+                report.included.push(request);
             }
             if chosen.len() == count {
                 break;

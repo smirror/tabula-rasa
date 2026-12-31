@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# Fresh runners never reuse target/. Skip debug symbols and incremental
+# state, but keep debug assertions, overflow checks and the normal test profile.
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -19,5 +25,113 @@ jobs:
       - run: rustup component add rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - uses: ./.github/actions/rust-cache
+        with:
+          features: default-and-all
       - name: Run tests
-        run: cargo test --locked
+        run: time cargo test --locked
+      - name: Test all targets and features
+        run: time cargo test --locked --all-targets --all-features
+      - name: Native cache statistics
+        run: ccache -s
+
+  migration-recovery:
+    runs-on: ubuntu-latest
+    env:
+      RUST_TEST_THREADS: '2'
+      LEGACY: b9f5377f75d069def9a88e75e51b041863e38c93
+    steps:
+      # Before checkout on a fresh hosted VM only. Keep 4 GiB of build
+      # headroom above the oracle's 20 GiB check. Never elevate privileges.
+      - name: Reserve migration scratch on hosted Ubuntu
+        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
+        shell: python
+        run: |
+          import os
+          import platform
+          import shutil
+          from pathlib import Path
+
+          scratch = Path(os.environ['RUNNER_TEMP'])
+          def available():
+              gib = shutil.disk_usage(scratch).free / 1024**3
+              print(f'Scratch before build: {gib:.2f} GiB available', flush=True)
+              return gib
+
+          if available() < 24 and platform.freedesktop_os_release()['ID'] == 'ubuntu':
+              # These two preinstalled Android components aren't used by the Linux build.
+              sdk = Path('/usr/local/lib/android/sdk')
+              mounts = [Path(line.split()[4]) for line in Path('/proc/self/mountinfo').read_text().splitlines()]
+              for path in (sdk / 'ndk', sdk / 'platforms'):
+                  if not path.is_dir():
+                      continue
+                  if (path.resolve() != path or path.stat().st_dev != scratch.stat().st_dev
+                          or any(m.is_relative_to(path) for m in mounts)):
+                      raise SystemExit(f'Unexpected SDK path or mount: {path}')
+                  print(f'Reclaiming {path}', flush=True)
+                  shutil.rmtree(path)
+                  if available() >= 24:
+                      break
+              if available() < 20:
+                  raise SystemExit('Insufficient space before migration build')
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-cache
+        with:
+          features: default
+      - name: Build migration binaries and check KV recovery
+        shell: bash
+        run: |
+          time cargo build --locked --bins
+          time cargo test --locked --lib kv:: | tee "$RUNNER_TEMP/kv.log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/kv.log"
+          ccache -s
+      - name: Verify locked v2 migration and rollback (no skips)
+        shell: python
+        run: |
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+          import time
+          import unittest
+          from pathlib import Path
+
+          def run(*args, **kwargs):
+              start = time.monotonic()
+              print('+', *args, flush=True)
+              try:
+                  subprocess.run(args, check=True, **kwargs)
+              finally:
+                  print(f'Elapsed: {time.monotonic() - start:.1f}s', flush=True)
+
+          with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+              scratch = Path(tmp)
+              free = shutil.disk_usage(scratch).free
+              print(f'Scratch: {free / 1024**3:.2f} GiB available', flush=True)
+              if free < 20 * 1024**3:
+                  raise SystemExit('Need at least 20 GiB free for v2 verification')
+              os.environ['TMPDIR'] = tempfile.tempdir = tmp
+              os.environ.pop('CXX', None)  # Keep legacy builds out of ccache.
+              importer = Path.cwd() / 'target/debug/tabula-import'
+              reader = scratch / 'tabula-v2-export'
+              os.environ.update(TABULA_IMPORT=str(importer), TABULA_V2_READER=str(reader))
+
+              # Both reader builds use --offline; populate Cargo from the original lock first.
+              legacy = scratch / 'legacy'
+              legacy.mkdir()
+              archive = scratch / 'legacy.tar'
+              run('git', 'archive', '-o', archive, os.environ['LEGACY'])
+              run('tar', '-xf', archive, '-C', legacy)
+              run('cargo', 'fetch', '--locked', cwd=legacy)
+              run('python3', '-I', 'tools/build_v2_reader.py', '--scratch', tmp, '--output', reader)
+              suite = unittest.defaultTestLoader.discover('tools', pattern='test_migrate*.py')
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if not result.testsRun or result.skipped or not result.wasSuccessful():
+                  raise SystemExit('Migration tests missing, skipped or failed')
+              run('python3', '-B', 'tools/verify_v2.py', '--cli', 'target/debug/tabula-rasa',
+                  '--importer', importer, '--scratch', tmp)
+          if scratch.exists():
+              raise SystemExit('Scratch cleanup failed')

@@ -146,7 +146,23 @@ fn document_and_shared_policy_pass_separately_but_fail_together() -> Result<()> 
                 Some(receipt)
             );
         }
-        assert_eq!(r.batch("main", 2)?.candidate, Some(c));
+        // The pair failed, not either proposal individually. Rebuild in
+        // receipt order; neither earlier proposal proof covers this batch.
+        let split = r.batch("main", 2)?;
+        assert_eq!(split.included, [proposals[0].0]);
+        assert_eq!(split.deferred, [proposals[1].0]);
+        assert_eq!(r.ready_batch("main", 2)?.candidate, split.candidate);
+        let first = split.candidate.unwrap();
+        assert_ne!(first, c);
+        let p = r.verify(&first, &inputs, &cmd)?;
+        let landed = r.adopt(&p, "split")?;
+        let remaining = r.batch("main", 2)?;
+        assert_eq!(remaining.included, [proposals[1].0]);
+        let second = remaining.candidate.unwrap();
+        assert!(r.verify(&second, &inputs, &cmd).is_err());
+        assert!(r.batch("main", 2)?.candidate.is_none());
+        assert_eq!(r.tip("main")?, landed);
+        assert!(r.status("main", proposals[1].0)?.unwrap().adopted.is_none());
     }
     Ok(())
 }
@@ -208,5 +224,43 @@ fn parallel_retries_and_incomplete_source() -> Result<()> {
         }
     });
     assert_eq!(r.batch("main", 10)?.included, ["same"]);
+    Ok(())
+}
+
+#[test]
+fn failed_singleton_does_not_block_independent_work_or_release_dependents() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    let r = Repo::init(&path)?;
+    let base = r.tip("main")?;
+    for name in ["bad", "child", "free"] {
+        r.branch(name, &base.head)?;
+        let head = edit(&r, name, &[(name, 1)])?.head;
+        let deps = if name == "child" {
+            vec!["bad".into()]
+        } else {
+            vec![]
+        };
+        r.submit("main", &head, name, &deps)?;
+    }
+    let rejected = r.batch("main", 1)?.candidate.unwrap();
+    let stale = proof(&r, &rejected)?;
+    assert!(
+        r.verify(&rejected, &["bad".into()], &["/usr/bin/false".into()])
+            .is_err()
+    );
+    drop(r);
+    let r = Repo::open(path)?;
+    let batch = r.ready_batch("main", 3)?;
+    assert_eq!(batch.deferred, ["bad"]);
+    assert_eq!(batch.waiting["child"], ["bad"]);
+    assert_eq!(batch.included, ["free"]);
+    assert_eq!(r.batch("main", 1)?.candidate, batch.candidate);
+    assert!(r.adopt(&stale, "stale").is_err());
+    assert_eq!(r.tip("main")?, base);
+    let landed = r.adopt(&proof(&r, &batch.candidate.unwrap())?, "independent")?;
+    assert_eq!(r.index(&landed.head)?.len(), 1);
+    assert_eq!(r.read(&landed.head, "free")?.data, [1]);
+    assert_eq!(r.batch("main", 3)?.included, ["bad", "child"]);
     Ok(())
 }

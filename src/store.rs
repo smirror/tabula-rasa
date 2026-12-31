@@ -193,8 +193,8 @@ impl Repo {
         Ok(Self::load(db, actor))
     }
     /// Publish a consistent copy at a new path using the current synchronous
-    /// WAL format. The source keeps its format; the copy does not maintain
-    /// the older sync-floor sidecar or detect whole-batch tail loss via it.
+    /// WAL format. The source keeps its format; the copy keeps the recovery
+    /// receipts and their independent watermark, not the legacy sync floor.
     pub fn checkpoint(&self, path: &Path) -> Result<()> {
         self.db.checkpoint(path)
     }
@@ -277,7 +277,7 @@ impl Repo {
     }
     pub fn tip(&self, name: &str) -> Result<Tip> {
         self.db
-            .required("refs", &[name])
+            .get("refs", &[name])?
             .with_context(|| format!("unknown ref: {name}"))
     }
     pub fn branch(&self, name: &str, head: &str) -> Result<Tip> {
@@ -330,4 +330,19 @@ impl Repo {
         self.db.put("refs", &[name], &tip)?;
         Ok(tip)
     }
+}
+
+#[test]
+fn tip_only_reports_unknown_for_missing_refs() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = Repo::init(tmp.path().join("repo"))?;
+    assert_eq!(
+        repo.tip("missing").unwrap_err().to_string(),
+        "unknown ref: missing"
+    );
+    repo.db.put("refs", &["work"], &false)?;
+    let error = repo.tip("work").unwrap_err();
+    assert_eq!(error.to_string(), "invalid refs value");
+    assert!(error.is::<serde_json::Error>());
+    Ok(())
 }

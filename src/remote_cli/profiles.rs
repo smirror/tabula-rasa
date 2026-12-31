@@ -24,11 +24,47 @@ struct Profile {
     peer: String,
 }
 
-fn profile_path(db: &Path, label: &str, create: bool) -> Result<PathBuf> {
-    short(label)?;
+fn sibling(db: &Path) -> PathBuf {
     let mut name = db.as_os_str().to_owned();
     name.push(".connections");
-    let dir = PathBuf::from(name);
+    PathBuf::from(name)
+}
+
+fn connection_dir(db: &Path) -> Result<PathBuf> {
+    let store = db.canonicalize()?;
+    let canonical = sibling(&store);
+    // Appending to the original spelling used to put settings inside the
+    // store for `db/` and `db/.`. Keep a single existing directory in place.
+    let mut found: Option<(PathBuf, u64, u64)> = None;
+    for path in [
+        canonical.clone(),
+        store.join(".connections"),
+        store.join("..connections"),
+        sibling(db),
+    ] {
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some((other, dev, ino)) = &found {
+            ensure!(
+                (*dev, *ino) == (meta.dev(), meta.ino()),
+                "conflicting connection directories: {} and {}; reconcile profiles into {} and move the other directory aside",
+                other.display(),
+                path.display(),
+                canonical.display()
+            );
+        } else {
+            found = Some((path, meta.dev(), meta.ino()));
+        }
+    }
+    Ok(found.map_or(canonical, |(path, _, _)| path))
+}
+
+fn profile_path(db: &Path, label: &str, create: bool) -> Result<PathBuf> {
+    short(label)?;
+    let dir = connection_dir(db)?;
     if create && let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) {
         ensure!(e.kind() == ErrorKind::AlreadyExists, "{e}");
     }
