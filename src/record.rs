@@ -342,6 +342,7 @@ mod tests {
         let lock = writer.write()?;
         let error = attempt().unwrap_err();
         assert!(error.to_string().contains("store busy"), "{error:#}");
+        assert_eq!(crate::classify_error(&error), crate::ErrorCode::Busy);
         assert_eq!(competing.tip("work")?, plan.expected);
         lock.rollback()?;
         let result = attempt()?;

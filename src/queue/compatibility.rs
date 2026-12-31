@@ -99,7 +99,8 @@ fn changed_second_receipt_after_proof_rolls_back_publication() -> Result<()> {
     receipt.0 = serde_json::to_string(&second.submission)?;
     r.db.put("submissions", &key, &receipt)?;
     let rows = r.db.scan::<Receipt>("submissions", &["main"])?;
-    assert!(r.adopt(&checked.proof, "publish").is_err());
+    let error = r.adopt(&checked.proof, "publish").unwrap_err();
+    assert_eq!(crate::classify_error(&error), crate::ErrorCode::Conflict);
     assert_eq!(r.tip("main")?, before);
     assert_eq!(r.status("main", "first")?, Some(first));
     assert_eq!(r.status("main", "second")?, Some(second));
