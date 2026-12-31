@@ -41,6 +41,7 @@ jobs:
             for case in \
               admission_checks_integrity_independently_of_the_inventory_limit \
               segmented_history_can_cross_the_inventory_limit \
+              cold_base_can_be_rechecked_in_segments \
               state_budget_counts_aliases_and_never_certifies_a_partial_walk \
               series_limit_counts_steps_edits_and_distinct_outputs_on_each_side \
               push_deadline_before_and_after_admission \

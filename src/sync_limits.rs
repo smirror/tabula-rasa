@@ -152,6 +152,36 @@ fn segmented_history_can_cross_the_inventory_limit() -> Result<()> {
 }
 
 #[test]
+fn cold_base_can_be_rechecked_in_segments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = Repo::init(dir.path().join("src"))?;
+    let mut dst = Repo::init(dir.path().join("dst"))?;
+    let root = src.tip("work")?;
+    let one = save(&src, "one", 1)?;
+    let two = save(&src, "two", 2)?;
+    let three = save(&src, "three", 3)?;
+    // Enough space for the first commit with its ancestors, or for
+    // one new commit with an already certified parent, but not two.
+    dst.walk_limits.states = src.send(&one.head, std::io::sink())?;
+    let deliver =
+        |base: &Tip, next: &Tip, key: &str| dst.sync_since(&src, &base.head, &next.head, key, None);
+    assert!(deliver(&root, &one, "first")?.complete);
+    assert!(deliver(&one, &two, "second")?.complete);
+    dst.gc_apply(&dst.gc_plan()?.token)?;
+    let error = deliver(&two, &three, "third").unwrap_err();
+    assert!(format!("{error:#}").contains("state limit"));
+    assert!(dst.commit(&three.head).is_err());
+    // Replaying the second segment checks its base and rebuilds the
+    // certificate for 'one'. No missing body needs to be fetched.
+    let replay = deliver(&one, &two, "second")?;
+    assert!(replay.complete && replay.replay && replay.blobs == 0);
+    let resumed = deliver(&two, &three, "third")?;
+    assert!(resumed.complete && !resumed.replay);
+    assert_eq!(dst.tip("main")?, root);
+    Ok(())
+}
+
+#[test]
 fn state_budget_counts_aliases_and_never_certifies_a_partial_walk() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut repo = Repo::init(dir.path().join("db"))?;
