@@ -108,3 +108,61 @@ fn changed_second_receipt_after_proof_rolls_back_publication() -> Result<()> {
     assert_eq!(r.pending("main")?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn embedded_submissions_must_be_named_records() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let r = Repo::init(dir.path().join("repo"))?;
+    let before = r.tip("main")?;
+    let source = record_check(&r, "one")?;
+    let pending = r.submit("main", &source, "entry", &[])?;
+    let id = r.batch("main", 1)?.candidate.unwrap();
+    let stored = r.get("candidate", &id)?;
+
+    // The encoding of existing candidates still reads and keeps its ID.
+    let current = r.candidate(&id)?;
+    assert_eq!(
+        current.submissions,
+        std::slice::from_ref(&pending.submission)
+    );
+    assert_eq!(serde_json::to_vec(&current)?, stored);
+    assert_eq!(r.put("candidate", &stored)?, id);
+
+    let named = serde_json::to_string(&pending.submission)?;
+    let text = String::from_utf8(stored)?;
+    assert_eq!(text.matches(&named).count(), 1);
+    let spaced = format!(r#"{{ "after": [], "source": "{source}", "request": "entry" }}"#);
+    let same = r.put("candidate", text.replace(&named, &spaced).as_bytes())?;
+    assert_eq!(r.candidate(&same)?.submissions, current.submissions);
+
+    for bad in [
+        format!(r#"["entry","{source}",[]]"#),
+        format!(r#"{{"request":"entry","source":"{source}","after":[],"future":1}}"#),
+        format!(r#"{{"request":"entry","request":"entry","source":"{source}","after":[]}}"#),
+    ] {
+        let id = r.put("candidate", text.replace(&named, &bad).as_bytes())?;
+        for error in [
+            r.candidate(&id).map(drop).unwrap_err(),
+            r.verify_rule(&id, &Rule::nonempty("check"), None)
+                .map(drop)
+                .unwrap_err(),
+        ] {
+            assert_eq!(
+                crate::classify_error(&error),
+                crate::ErrorCode::InvalidData,
+                "{bad}: {error:#}"
+            );
+        }
+    }
+    // Conflict tickets embed the same type.
+    let array = format!(r#"["entry","{source}",[]]"#);
+    assert_eq!(
+        serde_json::from_str::<Submission>(&named)?,
+        pending.submission
+    );
+    assert!(serde_json::from_str::<Submission>(&array).is_err());
+    assert!(serde_json::from_str::<Vec<Submission>>(&format!("[{array}]")).is_err());
+    assert_eq!(r.tip("main")?, before);
+    assert_eq!(r.status("main", "entry")?, Some(pending));
+    Ok(())
+}

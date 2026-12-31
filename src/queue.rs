@@ -13,12 +13,45 @@ mod compatibility;
 mod differential;
 mod ready;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Submission {
     pub request: String,
     pub source: Id,
     pub after: Vec<String>,
+}
+
+// Candidates and conflict tickets embed submissions, so the rule belongs to
+// the type: only a named record is accepted, never Serde's positional array.
+impl<'de> Deserialize<'de> for Submission {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            request: String,
+            source: Id,
+            after: Vec<String>,
+        }
+        struct Named;
+        impl<'de> serde::de::Visitor<'de> for Named {
+            type Value = Fields;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a named submission record")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Fields, A::Error> {
+                Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        let Fields {
+            request,
+            source,
+            after,
+        } = input.deserialize_map(Named)?;
+        Ok(Self {
+            request,
+            source,
+            after,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
