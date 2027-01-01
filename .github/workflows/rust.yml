@@ -17,24 +17,26 @@ env:
 
 jobs:
   build:
+    name: Check formatting and run tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: rustup component add rustfmt
+      - name: Install rustfmt
+        run: rustup component add rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
       - uses: ./.github/actions/rust-cache
         with:
           features: default-and-all
-      - name: Run tests
+      - name: Test with default features
         shell: bash
         run: time cargo test --locked | tee "$RUNNER_TEMP/default.log"
-      - name: Test all targets and features
+      - name: Test all targets with all features
         shell: bash
         run: time cargo test --locked --all-targets --all-features | tee "$RUNNER_TEMP/full.log"
-      - name: Require P23 boundary checks in both suites
+      - name: Verify transfer limits and history integrity in both test runs
         shell: bash
         run: |
           for suite in default full; do
@@ -53,10 +55,55 @@ jobs:
               }
             done
           done
+      - name: Verify withdrawals, replacements and reverts in both test runs
+        shell: bash
+        run: |
+          for suite in default full; do
+            for case in \
+              unknown_terminal_state_does_not_revive_work_or_release_dependents \
+              pinned_submit_requires_write_and_replays_exact_receipt \
+              rotate_policy_without_restarting_serve_hub \
+              retirement_invalidates_proof_and_never_satisfies_dependencies \
+              replacement_replays_exact_payload_after_restart \
+              replacement_while_check_is_running_cannot_publish_the_old_proof \
+              retirement_between_admission_and_publication_rolls_back_the_whole_batch \
+              replacement_survives_exit \
+              publication_evidence_and_inverse_survive_exit \
+              managed_revert_replays_before_and_after_settle \
+              pinned_revert_replays_before_and_after_adoption \
+              managed_revert_conflict_evidence \
+              pinned_revert_conflict_evidence \
+              revert_middle_of_three_independent_line_edits \
+              revert_either_batch_member_preserves_the_other \
+              revert_preserves_later_lines_and_replays_only_the_same_intent \
+              revert_overlap_reports_path_and_three_versions_without_queueing \
+              stale_inverse_stays_blocked_after_same_line_edit_and_reset \
+              retry_does_not_recompose_a_guarded_inverse \
+              identical_reverts_are_independent_across_targets \
+              revert_single_item_after_disjoint_batch_retry \
+              publication_without_intact_stage_evidence_is_not_reversible \
+              restored_target_edit_on_merged_side_conflicts \
+              reverse_either_integration_step_without_resetting_the_batch \
+              inverse_preserves_another_authors_line_through_verified_publication \
+              published_overlap_keeps_the_whole_change_and_all_three_versions_inspectable \
+              aligned_lines_keep_later_mode_and_reject_overlap \
+              identical_recreation_and_rename_are_not_plain_additions \
+              restored_source_name_does_not_hide_a_rename \
+              same_edit_from_two_independent_branches_is_not_attributable_to_one \
+              overlapping_resolution_with_different_parent_bytes_is_not_independent \
+              missing_lf_cannot_hide_duplicates_or_moves \
+              missing_preimage_cannot_be_substituted_by_the_current_contents; do
+              grep -Eq "^test ([[:alnum:]_]+::)*$case \.\.\. ok$" "$RUNNER_TEMP/$suite.log" || {
+                echo "Missing successful P24 test: $suite / $case" >&2
+                exit 1
+              }
+            done
+          done
       - name: Native cache statistics
         run: ccache -s
 
   migration-recovery:
+    name: Check migration, recovery and CLI compatibility
     runs-on: ubuntu-latest
     env:
       RUST_TEST_THREADS: '2'
@@ -64,7 +111,7 @@ jobs:
     steps:
       # Before checkout on a fresh hosted VM only. Keep 4 GiB of build
       # headroom above the oracle's 20 GiB check. Never elevate privileges.
-      - name: Reserve migration scratch on hosted Ubuntu
+      - name: Reserve disk space for migration tests
         if: runner.environment == 'github-hosted' && runner.os == 'Linux'
         shell: python
         run: |
@@ -102,14 +149,14 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           features: default
-      - name: Build migration binaries and check KV recovery
+      - name: Build migration tools and test database recovery
         shell: bash
         run: |
           time cargo build --locked --bins
           time cargo test --locked --lib kv:: | tee "$RUNNER_TEMP/kv.log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/kv.log"
           ccache -s
-      - name: Verify locked v2 migration and rollback (no skips)
+      - name: Test migration from v2 and rollback without skips
         shell: python
         run: |
           import os
@@ -156,7 +203,7 @@ jobs:
                   '--importer', importer, '--scratch', tmp)
           if scratch.exists():
               raise SystemExit('Scratch cleanup failed')
-      - name: Verify P22 compatibility with the pinned CLI
+      - name: Check compatibility with the pinned older CLI
         shell: python
         run: |
           import os

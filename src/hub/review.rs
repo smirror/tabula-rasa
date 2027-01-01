@@ -80,7 +80,7 @@ impl Repo {
             .status("main", &s.key(request)?)?
             .context("unknown receipt")?;
         ensure!(
-            r.adopted.is_none() && self.managed_owner(&r.submission)? == s.principal,
+            r.is_pending() && self.managed_owner(&r.submission)? == s.principal,
             "not pending or not owner"
         );
         Ok(r.submission)
@@ -88,7 +88,7 @@ impl Repo {
     pub(super) fn select_one(&self, s: &Session, key: &str) -> Result<Batch> {
         let r = self.status("main", key)?.context("unknown receipt")?;
         ensure!(
-            r.adopted.is_none() && s.allows(&self.managed_owner(&r.submission)?, "submit"),
+            r.is_pending() && s.allows(&self.managed_owner(&r.submission)?, "submit"),
             "not active"
         );
         self.batch_item(r.submission)
@@ -103,6 +103,10 @@ impl Repo {
         );
         let main = self.tip("main")?;
         let mut result = json!({"status":status,"main":main,"state":"adopted","conflict":null});
+        if status.retired.is_some() {
+            result["state"] = json!("retired");
+            return Ok(result);
+        }
         if status.adopted.is_some() {
             return Ok(result);
         }
@@ -316,7 +320,7 @@ impl Repo {
             .db
             .scan::<(i64, String)>("hub_failures", prefix.as_slice())?;
         rows.sort_by(|a, b| a.0.cmp(&b.0));
-        for (key, (attempt, scope)) in rows {
+        'failure: for (key, (attempt, scope)) in rows {
             let [id, rev, owner_request] = key.as_slice() else {
                 anyhow::bail!("invalid failure key")
             };
@@ -336,7 +340,19 @@ impl Repo {
                 );
             }
             match self.candidate(id) {
-                Ok(c) if c.expected == main => failures.push((id.clone(), scope, attempt)),
+                Ok(c) if c.expected == main => {
+                    // Retiring a peer invalidates this combination without
+                    // advancing main. Don't hide a fresh review behind it.
+                    for sub in &c.submissions {
+                        if !self
+                            .status(&c.target, &sub.request)?
+                            .is_some_and(|r| r.is_pending() && r.submission == *sub)
+                        {
+                            continue 'failure;
+                        }
+                    }
+                    failures.push((id.clone(), scope, attempt));
+                }
                 Ok(_) => continue,
                 Err(e) if e.is::<crate::gap::Missing>() => {
                     // Fence the policy, failed attempt and generation again
@@ -384,6 +400,9 @@ impl Repo {
             self.tip("main")? == replacement.expected,
             "stale correction"
         );
+        for sub in &replacement.submissions {
+            self.pending_receipt(&replacement.target, sub)?;
+        }
         stages.push(AnswerStage {
             request: item.request.clone(),
             head: replacement.head.clone(),

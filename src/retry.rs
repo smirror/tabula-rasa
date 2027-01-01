@@ -118,9 +118,10 @@ impl Repo {
         let mut cursor = old.head.clone();
         for (i, sub) in old.submissions.iter().enumerate().rev() {
             if !sub.after.is_empty()
+                || self.inverse_base(&old.target, sub)?.is_some()
                 || !self
                     .status(&old.target, &sub.request)?
-                    .is_some_and(|s| s.adopted.is_none() && s.submission == *sub)
+                    .is_some_and(|s| s.is_pending() && s.submission == *sub)
                 || claim(&sub.source)?.is_none()
             {
                 return Ok(None);
@@ -148,6 +149,15 @@ impl Repo {
         if self.tip(&old.target)? != expected || prior.snapshot != snapshot {
             return Ok(None);
         }
+        // Recomposition only computes the final head, not intermediate stages.
+        let record_stage = self.cancellation_enabled()?;
+        if record_stage && old.submissions.len() > 1 {
+            return Ok(None);
+        }
+        // Retirement can race the spine walk without changing the tip.
+        for sub in &old.submissions {
+            self.pending_receipt(&old.target, sub)?;
+        }
         // Apply the smaller intervening edit to B, but keep the actual current
         // main as the first history parent. Only this last join is new.
         let head: Id = self.put_json(
@@ -165,14 +175,18 @@ impl Repo {
             },
         )?;
         let included = old.submissions.iter().map(|s| s.request.clone()).collect();
-        let candidate = self.save_candidate(&Candidate {
+        let recomposed = Candidate {
             target: old.target,
             expected,
             base: old.expected.head,
             head,
             source: old.head,
             submissions: old.submissions,
-        })?;
+        };
+        let candidate = self.save_candidate(&recomposed)?;
+        if record_stage {
+            Self::save_stages_in(&tx, &candidate, &[recomposed.head])?;
+        }
         tx.commit()?;
         Ok(Some(Batch {
             candidate: Some(candidate),

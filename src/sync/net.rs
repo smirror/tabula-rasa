@@ -9,9 +9,10 @@ use super::{
     series::{Delivery, Series},
 };
 use crate::{
-    Commit, ErrorCode, Id, Repo,
+    Commit, ErrorCode, Id, Repo, Retirement, Submission, SubmissionStatus,
     error::failure,
     hub::Session,
+    queue::Authority,
     store::{BLOB, COMMIT, MAX_BYTES, NODE, digest},
     tree::Node,
 };
@@ -45,7 +46,7 @@ pub struct Credentials {
     pub peer: PathBuf,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub enum Remote {
     Identity {
@@ -72,6 +73,29 @@ pub enum Remote {
         head: Id,
         request: String,
     },
+    /// Withdraw an unpublished submission.
+    Withdraw {
+        target: String,
+        request: String,
+    },
+    /// Retire the old receipt and queue a new version atomically.
+    Replace {
+        target: String,
+        request: String,
+        new_request: String,
+        head: Id,
+    },
+    /// Queue the inverse of an adopted submission for normal review.
+    Revert {
+        target: String,
+        request: String,
+        new_request: String,
+    },
+    /// Query a receipt, including withdrawal or replacement.
+    Receipt {
+        target: String,
+        request: String,
+    },
     Hub {
         call: Value,
     },
@@ -81,7 +105,19 @@ pub enum Remote {
 enum HubReply {
     Success(Value),
     Need(crate::gap::Need),
+    RevertConflict(crate::revert::Conflict),
     Refused,
+}
+
+// Preserve the existing success frame. Only the new revert action can
+// return evidence, after echoing the exact action like a normal receipt.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ReceiptReply {
+    Conflict {
+        revert_conflict: crate::revert::Conflict,
+    },
+    Status(Option<SubmissionStatus>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -588,7 +624,91 @@ impl Repo {
                 ensure!(*write, "read-only peer");
                 crate::check_path(&request)?;
                 let receipt = format!("{sender}/{request}");
-                serde_json::to_value(self.submit(&target, &head, &receipt, &[])?)?
+                let status =
+                    self.submit_as(Authority::Pinned(sender), &target, &head, &receipt, &[])?;
+                // Legacy clients discard unknown fields and would report pending.
+                ensure!(
+                    status.retired.is_none(),
+                    "use receipt for retired submissions"
+                );
+                serde_json::to_value(status)?
+            }
+            Remote::Withdraw {
+                ref target,
+                ref request,
+            }
+            | Remote::Replace {
+                ref target,
+                ref request,
+                ..
+            }
+            | Remote::Revert {
+                ref target,
+                ref request,
+                ..
+            }
+            | Remote::Receipt {
+                ref target,
+                ref request,
+            } => {
+                let Peer::Pinned { sender, write } = &peer else {
+                    anyhow::bail!("pinned peer required")
+                };
+                ensure!(
+                    *write || matches!(&action, Remote::Receipt { .. }),
+                    "read-only peer"
+                );
+                let actor = Authority::Pinned(sender);
+                let key = |name: &str| -> Result<String> {
+                    crate::check_path(name)?;
+                    Ok(format!("{sender}/{name}"))
+                };
+                let request = key(request)?;
+                let status = match &action {
+                    Remote::Withdraw { .. } => Some(self.retire(actor, target, &request, None)?),
+                    Remote::Replace {
+                        new_request, head, ..
+                    } => {
+                        let next = Submission {
+                            request: key(new_request)?,
+                            source: head.clone(),
+                            after: vec![],
+                        };
+                        Some(self.retire(actor, target, &request, Some(&next))?)
+                    }
+                    Remote::Revert { new_request, .. } => {
+                        match self.revert_as(actor, target, &request, &key(new_request)?) {
+                            Ok(status) => Some(status),
+                            Err(err) => {
+                                let Some(evidence) = err.downcast_ref::<crate::revert::Conflict>()
+                                else {
+                                    return Err(err);
+                                };
+                                evidence.validate()?;
+                                put(&mut io, &action)?;
+                                put(
+                                    &mut io,
+                                    &ReceiptReply::Conflict {
+                                        revert_conflict: evidence.clone(),
+                                    },
+                                )?;
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Remote::Receipt { .. } => {
+                        let status = self.status(target, &request)?;
+                        if let Some(found) = &status {
+                            self.authorize_receipt(actor, target, &found.submission)?;
+                        }
+                        status
+                    }
+                    _ => unreachable!(),
+                };
+                // The status alone omits the replacement head, the original
+                // request of a revert, or even the lookup key for a miss.
+                put(&mut io, &action)?;
+                serde_json::to_value(status)?
             }
             Remote::Hub { .. } => anyhow::bail!("hub service required"),
         };
@@ -609,6 +729,9 @@ impl Repo {
         action: Remote,
     ) -> Result<Exchange> {
         let Identity { roots, cert, key } = keys.load()?;
+        let sender = cert
+            .first()
+            .map(|leaf| format!("tls/{}", digest("peer", leaf.as_ref())));
         let peer = CertificateDer::from_pem_file(&keys.peer)?;
         let mut config = ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -695,17 +818,102 @@ impl Repo {
                 );
                 report
             }
-            Remote::Submit { head, .. } => {
-                let receipt: crate::SubmissionStatus = take(&mut io, CONTROL)?;
+            Remote::Submit {
+                target,
+                head,
+                request,
+            } => {
+                let sender = sender.context("missing client certificate")?;
+                let receipt: SubmissionStatus = take(&mut io, CONTROL)?;
                 ensure!(
-                    receipt.submission.source == head,
+                    receipt.target == target
+                        && receipt.submission.request == format!("{sender}/{request}")
+                        && receipt.submission.source == head
+                        && receipt.submission.after.is_empty()
+                        && receipt.retired.is_none(),
                     "wrong submission receipt"
                 );
                 serde_json::to_value(receipt)?
             }
+            Remote::Withdraw {
+                ref target,
+                ref request,
+            }
+            | Remote::Replace {
+                ref target,
+                ref request,
+                ..
+            }
+            | Remote::Revert {
+                ref target,
+                ref request,
+                ..
+            }
+            | Remote::Receipt {
+                ref target,
+                ref request,
+            } => {
+                let sender = sender.context("missing client certificate")?;
+                ensure!(
+                    take::<Remote>(&mut io, CONTROL)? == action,
+                    "wrong receipt action"
+                );
+                let status = match take(&mut io, CONTROL)? {
+                    ReceiptReply::Status(status) => status,
+                    ReceiptReply::Conflict { revert_conflict } => {
+                        ensure!(
+                            matches!(action, Remote::Revert { .. }),
+                            "unexpected revert evidence"
+                        );
+                        revert_conflict.validate()?;
+                        return Err(revert_conflict.into());
+                    }
+                };
+                if let Some(found) = &status {
+                    let expected = match &action {
+                        Remote::Revert { new_request, .. } => new_request,
+                        _ => request,
+                    };
+                    ensure!(
+                        &found.target == target
+                            && found.submission.request == format!("{sender}/{expected}")
+                            && crate::store::valid_id(&found.submission.source)
+                            && !(found.adopted.is_some() && found.retired.is_some()),
+                        "wrong submission receipt"
+                    );
+                    match &action {
+                        Remote::Withdraw { .. } => ensure!(
+                            found.retired == Some(Retirement::Withdrawn),
+                            "wrong withdrawal receipt"
+                        ),
+                        Remote::Replace { new_request, .. } => ensure!(
+                            found.retired
+                                == Some(Retirement::Replaced {
+                                    request: format!("{sender}/{new_request}")
+                                }),
+                            "wrong replacement receipt"
+                        ),
+                        _ => (),
+                    }
+                } else {
+                    ensure!(
+                        matches!(&action, Remote::Receipt { .. }),
+                        "missing submission receipt"
+                    );
+                }
+                serde_json::to_value(status)?
+            }
             Remote::Hub { .. } => match take(&mut io, HUB_REPLY)? {
                 HubReply::Success(value) => value,
                 HubReply::Need(need) => return Err(need.into()),
+                HubReply::RevertConflict(evidence) => {
+                    ensure!(
+                        matches!(&action, Remote::Hub {call} if call.get("op").and_then(Value::as_str)==Some("revert")),
+                        "unexpected revert evidence"
+                    );
+                    evidence.validate()?;
+                    return Err(evidence.into());
+                }
                 HubReply::Refused => {
                     return Err(failure(ErrorCode::Refused, "hub request refused"));
                 }

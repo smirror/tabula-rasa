@@ -45,6 +45,7 @@ The detailed guides are in Japanese. Run `"$trasa" --help` or `"$trasa" record -
 | Fetch a subset, work offline, resume an interrupted transfer, review and restore | [Local workflow](docs/usage.md) |
 | Understand file identity, partial trees, atomic recording and stale proofs | [Architecture and design decisions](docs/architecture.md) |
 | Set up a loopback hub, assign permissions, resolve conflicts and recover safely | [Operator guide](docs/operations.md) |
+| Withdraw, replace or revert a submission | [Cancellation guide](docs/p24-cancellation.md) |
 | Understand synchronous WAL recovery, legacy stores and checkpoints | [Storage format and guarantees](docs/rocksdb-format.md) |
 | Review historical recording, transfer and adoption measurements | [Measured performance and limits](docs/performance.md) |
 

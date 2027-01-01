@@ -101,10 +101,19 @@ fn handle(
 }
 
 fn reply(repo: &Repo, session: &Session, call: Value, history: &HistorySlot) -> Result<Vec<u8>> {
+    let revert = call.get("op").and_then(Value::as_str) == Some("revert");
     let response = match repo.hub_with_history(session, call, history) {
         Ok(result) => HubReply::Success(result),
-        // Only the operation which has checked ownership and grants can
-        // construct a Need. Everything else still goes through Refused.
+        // Revert planning follows the receipt ownership and grant checks.
+        // Never expose a failed adoption or an unrelated operation's error.
+        Err(e) if revert && e.is::<crate::revert::Conflict>() => {
+            session.require("read")?;
+            session.require("submit")?;
+            let evidence = e.downcast::<crate::revert::Conflict>()?;
+            evidence.validate()?;
+            HubReply::RevertConflict(evidence)
+        }
+        // Other failures must carry an authorized Need or go through Refused.
         Err(e) => {
             session.require("read")?;
             HubReply::Need(e.downcast::<crate::gap::Need>()?)

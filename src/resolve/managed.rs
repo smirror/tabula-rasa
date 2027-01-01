@@ -189,13 +189,7 @@ impl Repo {
             self.tip(&ticket.target)? == ticket.expected,
             "stale conflict; prepare again"
         );
-        for item in ticket.prefix.iter().chain([&ticket.item]) {
-            ensure!(
-                self.status(&ticket.target, &item.request)?
-                    .is_some_and(|r| r.adopted.is_none() && r.submission == *item),
-                "stale submission"
-            );
-        }
+        ticket.check_pending(self)?;
         Ok(tx)
     }
 

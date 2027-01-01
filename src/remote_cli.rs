@@ -158,6 +158,23 @@ pub enum Action {
         head: String,
         request: String,
     },
+    /// Withdraw an unpublished submission.
+    Withdraw { target: String, request: String },
+    /// Retire the old receipt and queue a new version atomically.
+    Replace {
+        target: String,
+        request: String,
+        new_request: String,
+        head: String,
+    },
+    /// Queue the inverse of an adopted submission for normal review.
+    Revert {
+        target: String,
+        request: String,
+        new_request: String,
+    },
+    /// Query a receipt, including withdrawal or replacement.
+    Receipt { target: String, request: String },
 }
 impl Network {
     pub fn run(self, repo: &Repo, db: &Path) -> Result<()> {
@@ -241,6 +258,28 @@ impl Action {
                 request,
                 limit,
             },
+            Action::Withdraw { target, request } => Remote::Withdraw { target, request },
+            Action::Replace {
+                target,
+                request,
+                new_request,
+                head,
+            } => Remote::Replace {
+                target,
+                request,
+                new_request,
+                head,
+            },
+            Action::Revert {
+                target,
+                request,
+                new_request,
+            } => Remote::Revert {
+                target,
+                request,
+                new_request,
+            },
+            Action::Receipt { target, request } => Remote::Receipt { target, request },
             Action::Submit {
                 target,
                 head,

@@ -12,6 +12,11 @@ mod compatibility;
 #[cfg(test)]
 mod differential;
 mod ready;
+#[cfg(test)]
+mod recovery;
+mod retire;
+pub(crate) use retire::Authority;
+pub use retire::Retirement;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Submission {
@@ -60,6 +65,29 @@ pub struct SubmissionStatus {
     pub submission: Submission,
     /// The exact publication, not the target's current tip.
     pub adopted: Option<Tip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired: Option<Retirement>,
+}
+
+impl SubmissionStatus {
+    pub fn is_pending(&self) -> bool {
+        self.adopted.is_none() && self.retired.is_none()
+    }
+}
+
+// A guarded pending inverse must also fail closed for an older scheduler.
+// Neither marker has the fields of a Tip. Reject mixtures and future forms.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Publication {
+    Adopted { head: Id, generation: i64 },
+    Retired { retired: Retirement },
+    Guarded { inverse: Id },
+}
+
+fn publication(raw: Option<&str>) -> Result<Option<Publication>> {
+    raw.map(|s| crate::store::decode_record(s.as_bytes()))
+        .transpose()
 }
 
 /// Server-only provenance from the first applied answer onwards. Later
@@ -110,6 +138,20 @@ struct Pending {
 }
 
 impl Submission {
+    fn new(source: &str, request: &str, after: &[String]) -> Result<Self> {
+        crate::check_path(request)?;
+        let mut deps = BTreeSet::new();
+        for key in after {
+            crate::check_path(key)?;
+            ensure!(deps.insert(key.clone()), "duplicate dependency");
+        }
+        Ok(Self {
+            request: request.into(),
+            source: source.into(),
+            after: deps.into_iter().collect(),
+        })
+    }
+
     // The key and the full, immutable value must agree. The original writer
     // sorted dependencies and rejected duplicates before writing. Do not fix
     // up malformed stored evidence or silently accept future fields.
@@ -143,11 +185,34 @@ impl Repo {
     pub fn status(&self, target: &str, request: &str) -> Result<Option<SubmissionStatus>> {
         let row = self.db.get::<Receipt>("submissions", &[target, request])?;
         row.map(|(data, published, _)| {
-            Ok(SubmissionStatus {
+            let submission = Submission::decode_receipt(request, &data)?;
+            let mut status = SubmissionStatus {
                 target: target.into(),
-                submission: Submission::decode_receipt(request, &data)?,
-                adopted: published.as_deref().map(serde_json::from_str).transpose()?,
-            })
+                submission,
+                adopted: None,
+                retired: None,
+            };
+            match publication(published.as_deref())? {
+                Some(Publication::Adopted { head, generation }) => {
+                    ensure!(
+                        crate::store::valid_id(&head) && generation >= 0,
+                        "invalid publication"
+                    );
+                    status.adopted = Some(Tip { head, generation });
+                }
+                Some(Publication::Retired { retired }) => {
+                    if let Retirement::Replaced { request: next } = &retired {
+                        crate::check_path(next)?;
+                        ensure!(next != request, "invalid replacement");
+                    }
+                    status.retired = Some(retired);
+                }
+                Some(Publication::Guarded { inverse }) => {
+                    self.check_inverse_guard(target, &status.submission, &inverse)?
+                }
+                None => (),
+            }
+            Ok(status)
         })
         .transpose()
     }
@@ -159,18 +224,34 @@ impl Repo {
         request: &str,
         after: &[String],
     ) -> Result<SubmissionStatus> {
-        self.tip(target)?;
-        crate::check_path(request)?;
-        let mut deps = BTreeSet::new();
-        for key in after {
-            crate::check_path(key)?;
-            ensure!(deps.insert(key.clone()), "duplicate dependency");
-        }
-        let entry = Submission {
-            request: request.into(),
-            source: source.into(),
-            after: deps.into_iter().collect(),
+        let actor = if let Some(revision) = self.hub_guard.get() {
+            crate::hub::check_revision(self, revision)?;
+            let Some((principal, true)) = self.hub_principal.get() else {
+                return Err(crate::error::failure(
+                    crate::ErrorCode::Refused,
+                    "submit grant required",
+                ));
+            };
+            Authority::Managed(principal)
+        } else {
+            Authority::Local
         };
+        self.submit_as(actor, target, source, request, after)
+    }
+
+    pub(crate) fn submit_as(
+        &self,
+        actor: Authority<'_>,
+        target: &str,
+        source: &str,
+        request: &str,
+        after: &[String],
+    ) -> Result<SubmissionStatus> {
+        self.tip(target)?;
+        let entry = Submission::new(source, request, after)?;
+        if let Authority::Managed(_) = actor {
+            self.check_namespace(actor, target, &entry)?;
+        }
         let replay = || -> Result<Option<SubmissionStatus>> {
             let old = self.status(target, request)?;
             if let Some(s) = &old
@@ -193,36 +274,7 @@ impl Repo {
         if let Some(old) = replay()? {
             return Ok(old);
         }
-        // Check under the same lock as insertion. Only a path back to this new
-        // request can close a cycle, including through out-of-order arrivals.
-        let mut stack = entry.after.clone();
-        let mut seen = BTreeSet::new();
-        while let Some(key) = stack.pop() {
-            ensure!(key != request, "submission dependency cycle");
-            if seen.insert(key.clone())
-                && let Some(dep) = self.status(target, &key)?
-                && dep.adopted.is_none()
-            {
-                stack.extend(dep.submission.after);
-            }
-        }
-        let sequence = tx
-            .get::<i64>("meta", &["submission_seq"])?
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("submission sequence exhausted"))?;
-        tx.put("meta", &["submission_seq"], &sequence)?;
-        tx.insert(
-            "submissions",
-            &[target, request],
-            &(serde_json::to_string(&entry)?, None::<String>, sequence),
-        )?;
-        tx.insert("pending_submissions", &[target, request], &sequence)?;
-        if self.hub_guard.get().is_some() {
-            // Only a genuinely new receipt gets ownership. In particular, a
-            // replay of a legacy local name can never be claimed remotely.
-            self.bind_owner(target, &entry)?;
-        }
+        self.insert_submission(&tx, target, &entry, actor)?;
         #[cfg(test)]
         stop("before-submit");
         #[cfg(feature = "hub-trials")]
@@ -240,7 +292,71 @@ impl Repo {
             target: target.into(),
             submission: entry,
             adopted: None,
+            retired: None,
         })
+    }
+
+    // The caller checks source completeness and pins the epoch. Keep the
+    // primary row, scheduling index and ownership in the same transaction.
+    pub(crate) fn insert_submission(
+        &self,
+        tx: &crate::kv::Transaction<'_>,
+        target: &str,
+        entry: &Submission,
+        actor: Authority<'_>,
+    ) -> Result<()> {
+        self.require_ordinary_source(&entry.source)?;
+        let request = entry.request.as_str();
+        // Check under the same lock as insertion. Only a path back to this new
+        // request can close a cycle, including through out-of-order arrivals.
+        let mut stack = entry.after.clone();
+        let mut seen = BTreeSet::new();
+        while let Some(key) = stack.pop() {
+            ensure!(key != request, "submission dependency cycle");
+            if seen.insert(key.clone())
+                && let Some(dep) = self.status(target, &key)?
+                && dep.is_pending()
+            {
+                stack.extend(dep.submission.after);
+            }
+        }
+        let sequence = tx
+            .get::<i64>("meta", &["submission_seq"])?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("submission sequence exhausted"))?;
+        tx.put("meta", &["submission_seq"], &sequence)?;
+        tx.insert(
+            "submissions",
+            &[target, request],
+            &(serde_json::to_string(entry)?, None::<String>, sequence),
+        )?;
+        tx.insert("pending_submissions", &[target, request], &sequence)?;
+        self.bind_receipt(actor, target, entry)
+    }
+
+    pub(crate) fn pending_receipt(&self, target: &str, item: &Submission) -> Result<(String, i64)> {
+        let key = [target, &item.request];
+        let stale = || crate::error::failure(crate::ErrorCode::Conflict, "stale submission");
+        let (payload, marker, sequence) = self
+            .db
+            .get::<Receipt>("submissions", &key)?
+            .ok_or_else(stale)?;
+        match publication(marker.as_deref())? {
+            None => (),
+            Some(Publication::Guarded { inverse }) => {
+                self.check_inverse_guard(target, item, &inverse)?
+            }
+            _ => return Err(stale()),
+        }
+        if Submission::decode_receipt(&item.request, &payload)? != *item {
+            return Err(stale());
+        }
+        ensure!(
+            self.db.required::<i64>("pending_submissions", &key)? == sequence,
+            "inconsistent pending submission"
+        );
+        Ok((payload, sequence))
     }
 
     /// Greedy topological order, with receipt order as the tie breaker. Keep
@@ -322,7 +438,10 @@ impl Repo {
                 .db
                 .required::<Receipt>("submissions", &[target, &request])?;
             ensure!(
-                adopted.is_none() && sequence == indexed,
+                matches!(
+                    publication(adopted.as_deref())?,
+                    None | Some(Publication::Guarded { .. })
+                ) && sequence == indexed,
                 "inconsistent pending submission"
             );
             pending.push(Pending {
@@ -359,6 +478,8 @@ impl Repo {
             ..Batch::default()
         };
         let mut chosen = vec![];
+        let mut stages = vec![];
+        let mut isolated = false;
         let mut head = expected.head.clone();
         let mut base = String::new();
         while !todo.is_empty() {
@@ -387,7 +508,16 @@ impl Repo {
                     continue;
                 }
                 report.waiting.remove(&item.request);
-                if chosen.len() == limit {
+                let inverse = self.inverse_base(target, &item)?;
+                if let Some(tip) = &inverse
+                    && *tip != expected
+                {
+                    report
+                        .conflicts
+                        .insert(item.request, "stale inverse; withdraw and replan".into());
+                    continue;
+                }
+                if isolated || (inverse.is_some() && !chosen.is_empty()) || chosen.len() == limit {
                     #[cfg(feature = "hub-trials")]
                     self.prepare.count(|c| c.deferred += 1);
                     report.deferred.push(item.request);
@@ -484,8 +614,10 @@ impl Repo {
                     self.prepare.count(|c| c.reused += 1);
                     report.reused.push(request.clone());
                 }
+                isolated = inverse.is_some();
                 base = staged.base;
                 head = staged.head;
+                stages.push(head.clone());
                 if !answered.is_empty() || !report.answer_stages.is_empty() {
                     report.answer_stages.push(AnswerStage {
                         request: request.clone(),
@@ -509,14 +641,19 @@ impl Repo {
             #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.included += chosen.len());
             // The candidate address binds every receipt and the final snapshot.
-            report.candidate = Some(self.save_candidate(&Candidate {
+            let candidate = Candidate {
                 target: target.into(),
                 expected,
                 head,
                 base,
                 source: last.source.clone(),
                 submissions: chosen,
-            })?);
+            };
+            let id = self.save_candidate(&candidate)?;
+            if report.reused.is_empty() {
+                self.save_stages(&id, &stages)?;
+            }
+            report.candidate = Some(id);
         }
         Ok(report)
     }
@@ -531,25 +668,8 @@ impl Repo {
                 );
             }
             let key = [c.target.as_str(), item.request.as_str()];
-            let Some((payload, None, sequence)) = self.db.get::<Receipt>("submissions", &key)?
-            else {
-                return Err(crate::error::failure(
-                    crate::ErrorCode::Conflict,
-                    "stale submission",
-                ));
-            };
-            // Compare the same value as submit replay, not a new encoding of
-            // it. Keep the exact payload while filling in the adoption tip.
-            if Submission::decode_receipt(&item.request, &payload)? != *item {
-                return Err(crate::error::failure(
-                    crate::ErrorCode::Conflict,
-                    "stale submission",
-                ));
-            }
-            ensure!(
-                self.db.required::<i64>("pending_submissions", &key)? == sequence,
-                "inconsistent pending submission"
-            );
+            let (payload, sequence) = self.pending_receipt(&c.target, item)?;
+            self.validate_inverse(c, item)?;
             self.db.put(
                 "submissions",
                 &key,

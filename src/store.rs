@@ -92,6 +92,7 @@ pub struct Repo {
     pub(crate) actor: Id,
     // Session state belongs to this handle, not to the shared database.
     pub(crate) hub_guard: Cell<Option<i64>>,
+    pub(crate) hub_principal: std::cell::OnceCell<(String, bool)>,
     #[cfg(feature = "hub-trials")]
     pub(crate) prepare: crate::hub::trials::prepare::Detail,
     stats: Cell<Stats>,
@@ -195,6 +196,7 @@ impl Repo {
     fn load(db: Db, actor: Id) -> Self {
         Self {
             hub_guard: Cell::new(None),
+            hub_principal: std::cell::OnceCell::new(),
             transfer_limit: crate::sync::MAX_OBJECTS,
             walk_limits: Default::default(),
             last_changes: Cell::new(db.total_changes()),
