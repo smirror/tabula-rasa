@@ -127,6 +127,16 @@ impl Session {
         // session to this connection only, without persisting a session ID.
         let mut connection = [0; 16];
         getrandom::fill(&mut connection).map_err(|e| anyhow::anyhow!("session token: {e}"))?;
+        let can_submit = policy.members[&principal]
+            .grants
+            .iter()
+            .any(|g| g == "submit");
+        ensure!(
+            repo.hub_principal
+                .set((principal.clone(), can_submit))
+                .is_ok(),
+            "principal already bound"
+        );
         repo.db.session.set(Some((connection, revision)));
         repo.hub_guard.set(Some(revision));
         Ok(Self {

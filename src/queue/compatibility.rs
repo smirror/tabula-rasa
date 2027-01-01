@@ -81,6 +81,39 @@ fn malformed_receipts_never_replay_or_publish() -> Result<()> {
 }
 
 #[test]
+fn unknown_terminal_state_does_not_revive_work_or_release_dependents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("repo");
+    let r = Repo::init(&path)?;
+    let initial = r.tip("main")?;
+    let source = record_check(&r, "one")?;
+    r.submit("main", &source, "first", &[])?;
+    let candidate = r.batch("main", 1)?.candidate.unwrap();
+    let checked = r.verify_rule(&candidate, &Rule::nonempty("check"), None)?;
+    r.submit("main", &source, "child", &["first".into()])?;
+    let key = ["main", "first"];
+    let mut row = r.db.required::<Receipt>("submissions", &key)?;
+    row.1 = Some(r#"{"unknown_terminal":true}"#.into());
+    let tx = r.write()?;
+    tx.put("submissions", &key, &row)?;
+    assert!(tx.delete("pending_submissions", &key)?);
+    tx.commit()?;
+    drop(r);
+
+    let r = Repo::open(path)?;
+    assert!(r.status("main", "first").is_err());
+    assert!(r.submit("main", &source, "first", &[]).is_err());
+    assert!(r.batch("main", 2).is_err());
+    assert!(r.ready_batch("main", 2).is_err());
+    assert!(r.adopt(&checked.proof, "publish").is_err());
+    assert_eq!(r.tip("main")?, initial);
+    assert_eq!(r.db.required::<Receipt>("submissions", &key)?, row);
+    assert!(!r.db.contains("pending_submissions", &key)?);
+    assert!(r.status("main", "child")?.unwrap().adopted.is_none());
+    Ok(())
+}
+
+#[test]
 fn changed_second_receipt_after_proof_rolls_back_publication() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let r = Repo::init(dir.path().join("repo"))?;

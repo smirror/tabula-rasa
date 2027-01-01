@@ -6,6 +6,7 @@ mod review;
 mod tests;
 #[cfg(feature = "hub-trials")]
 pub mod trials;
+use crate::queue::Authority;
 use crate::{Batch, Candidate, Id, Repo, Submission, Verification};
 use anyhow::{Context, Result, ensure};
 pub(crate) use policy::check_revision;
@@ -25,6 +26,28 @@ pub enum Call {
         #[arg(long)]
         #[serde(default)]
         after: Vec<String>,
+    },
+    /// Withdraw an unpublished submission.
+    Withdraw {
+        request: String,
+    },
+    /// Retire the old receipt and queue a new version atomically.
+    Replace {
+        request: String,
+        new_request: String,
+        head: Id,
+        #[arg(long)]
+        #[serde(default)]
+        after: Vec<String>,
+    },
+    /// Queue the inverse of an adopted submission for normal review.
+    Revert {
+        request: String,
+        new_request: String,
+    },
+    /// Query a receipt, including withdrawal or replacement.
+    Receipt {
+        request: String,
     },
     Status {
         request: String,
@@ -123,7 +146,7 @@ impl Repo {
             &(owner, serde_json::to_string(item)?),
         )
     }
-    fn managed_owner(&self, item: &Submission) -> Result<String> {
+    pub(crate) fn managed_owner(&self, item: &Submission) -> Result<String> {
         let (owner, payload) = self
             .db
             .get::<(String, String)>("hub_owners", &[&item.request])?
@@ -131,6 +154,17 @@ impl Repo {
         ensure!(payload == serde_json::to_string(item)?, "unmanaged receipt");
         ensure!(owner == parts(&item.request)?.0, "wrong receipt owner");
         Ok(owner)
+    }
+
+    fn managed_dependencies(&self, after: &[String]) -> Result<()> {
+        ensure!(after.len() <= 256, "too many dependencies");
+        for name in after {
+            parts(name)?;
+            if let Some(dep) = self.status("main", name)? {
+                self.managed_owner(&dep.submission)?;
+            }
+        }
+        Ok(())
     }
 
     fn authorize_inputs(
@@ -537,6 +571,10 @@ impl Repo {
             match &action {
                 Call::Tip => "tip",
                 Call::Submit { .. } => "submit",
+                Call::Withdraw { .. } => "withdraw",
+                Call::Replace { .. } => "replace",
+                Call::Revert { .. } => "revert",
+                Call::Receipt { .. } => "receipt",
                 Call::Status { .. } => "status",
                 Call::Inspect { .. } => "inspect",
                 Call::Answer { .. } => "answer",
@@ -549,6 +587,7 @@ impl Repo {
                 Call::Retry { .. } => "retry",
             },
         );
+        let actor = Authority::Managed(&s.principal);
         match action {
             Call::Tip => {
                 s.require("read")?;
@@ -561,24 +600,77 @@ impl Repo {
             } => {
                 s.require("submit")?;
                 let key = s.key(&request)?;
-                ensure!(after.len() <= 256, "too many dependencies");
-                for name in &after {
-                    parts(name)?;
-                    if let Some(dep) = self.status("main", name)? {
-                        self.managed_owner(&dep.submission)?;
-                    }
-                }
-                let receipt = self.submit("main", &head, &key, &after).map_err(|e| {
-                    if s.require("read").is_ok() {
-                        crate::gap::Need::for_operation(e, "submit", &head)
-                    } else {
-                        e
-                    }
-                })?;
+                self.managed_dependencies(&after)?;
+                let receipt = self
+                    .submit_as(actor, "main", &head, &key, &after)
+                    .map_err(|e| {
+                        if s.require("read").is_ok() {
+                            crate::gap::Need::for_operation(e, "submit", &head)
+                        } else {
+                            e
+                        }
+                    })?;
                 ensure!(
                     self.managed_owner(&receipt.submission)? == s.principal,
                     "not owner"
                 );
+                ensure!(
+                    receipt.retired.is_none(),
+                    "use receipt for retired submissions"
+                );
+                Ok(json!(receipt))
+            }
+            Call::Withdraw { request } => {
+                s.require("submit")?;
+                s.require("read")?;
+                Ok(json!(self.retire(
+                    actor,
+                    "main",
+                    &s.key(&request)?,
+                    None
+                )?))
+            }
+            Call::Replace {
+                request,
+                new_request,
+                head,
+                after,
+            } => {
+                s.require("submit")?;
+                s.require("read")?;
+                let key = s.key(&request)?;
+                let replacement = Submission {
+                    request: s.key(&new_request)?,
+                    source: head,
+                    after,
+                };
+                self.managed_dependencies(&replacement.after)?;
+                Ok(json!(self.retire(
+                    actor,
+                    "main",
+                    &key,
+                    Some(&replacement)
+                )?))
+            }
+            Call::Revert {
+                request,
+                new_request,
+            } => {
+                s.require("submit")?;
+                s.require("read")?;
+                Ok(json!(self.revert_as(
+                    actor,
+                    "main",
+                    &s.key(&request)?,
+                    &s.key(&new_request)?
+                )?))
+            }
+            Call::Receipt { request } => {
+                s.require("read")?;
+                let receipt = self.status("main", &s.key(&request)?)?;
+                if let Some(r) = &receipt {
+                    self.authorize_receipt(actor, "main", &r.submission)?;
+                }
                 Ok(json!(receipt))
             }
             Call::Status { request } => {
@@ -589,6 +681,7 @@ impl Repo {
                         self.managed_owner(&r.submission)? == s.principal,
                         "not owner"
                     );
+                    ensure!(r.retired.is_none(), "use receipt for retired submissions");
                 }
                 Ok(json!(receipt))
             }

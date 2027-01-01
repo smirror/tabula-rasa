@@ -359,11 +359,18 @@ impl Repo {
     pub fn file_identity(&self, head: &str, path: &str) -> Result<FileIdentity> {
         #[cfg(feature = "hub-trials")]
         let _phase = self.prepare.phase("identity");
-        let tx = self.db.unchecked_transaction()?;
+        // Publication can already own the writer while rechecking an inverse.
+        let tx = self
+            .db
+            .is_autocommit()
+            .then(|| self.db.unchecked_transaction())
+            .transpose()?;
         let result = Walk::default().trace(self, head, path)?;
         #[cfg(feature = "hub-trials")]
         self.prepare.count(|c| c.visited += result.lineage.len());
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(result)
     }
 

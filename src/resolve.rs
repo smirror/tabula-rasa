@@ -113,6 +113,15 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
+    // Retirement doesn't advance the tip. Check the entire staged comparison
+    // under the same writer that records or reuses the decision.
+    fn check_pending(&self, repo: &Repo) -> Result<()> {
+        for item in self.prefix.iter().chain([&self.item]) {
+            repo.pending_receipt(&self.target, item)?;
+        }
+        Ok(())
+    }
+
     // A different target generation needs a fresh candidate and proof. Only
     // the decision is portable, and only across identical conflict inputs.
     fn key(&self) -> Result<Id> {
@@ -138,7 +147,7 @@ impl Ticket {
 
 // Accept only aligned, distinct substitutions. No insertions, arbitrary
 // binary data, mode changes, changed line endings or moves of existing lines.
-fn distinct_lines(base: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn distinct_lines(base: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
     let lines = |bytes: &[u8]| {
         bytes.len() <= 1024 * 1024
             && std::str::from_utf8(bytes).is_ok()
@@ -400,6 +409,7 @@ impl Repo {
             return self.review_managed(ticket, automatic);
         }
         let tx = self.write()?;
+        ticket.check_pending(self)?;
         ticket.plan.patch.extend(self.store_answer(automatic)?);
         let key = ticket.key()?;
         let old = tx.get::<Id>("resolutions", &[&key])?;
@@ -464,6 +474,7 @@ impl Repo {
             self.tip(&ticket.target)? == ticket.expected,
             "stale conflict; repeat batch"
         );
+        ticket.check_pending(self)?;
         let patch = self.store_answer(answer)?;
         let decision = self.put_json(DECISION, &(&key, &patch))?;
         if let Some(old) = tx.get::<Id>("resolutions", &[&key])? {
@@ -536,6 +547,9 @@ impl Repo {
             self.tip(&candidate.target)? == candidate.expected,
             "stale candidate"
         );
+        for sub in &candidate.submissions {
+            self.pending_receipt(&candidate.target, sub)?;
+        }
         // Keep independent failures replayable, but don't union their scopes.
         let mut covered = false;
         for inputs in self.failed_checks(id)? {

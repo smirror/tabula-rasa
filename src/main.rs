@@ -109,6 +109,31 @@ enum Cmd {
         #[arg(long)]
         after: Vec<String>,
     },
+    /// Enable cancellation offline, only after upgrading all participants.
+    EnableCancellation {
+        #[arg(long, required = true)]
+        fleet_upgraded: bool,
+    },
+    /// Withdraw an unpublished submission.
+    Withdraw {
+        target: String,
+        request: String,
+    },
+    /// Retire the old receipt and queue a new version atomically.
+    Replace {
+        target: String,
+        request: String,
+        new_request: String,
+        head: String,
+        #[arg(long)]
+        after: Vec<String>,
+    },
+    /// Queue the inverse of an adopted submission for normal review.
+    Revert {
+        target: String,
+        request: String,
+        new_request: String,
+    },
     /// Query a target-local submission receipt, including its publication tip.
     Status {
         target: String,
@@ -461,6 +486,31 @@ fn run(cli: Cli) -> Result<()> {
             request,
             after,
         } => print(repo.submit(&target, &source, &request, &after)?),
+        Cmd::EnableCancellation { fleet_upgraded } => {
+            ensure!(fleet_upgraded, "fleet upgrade required");
+            repo.enable_cancellation()
+        }
+        Cmd::Withdraw { target, request } => print(repo.withdraw(&target, &request)?),
+        Cmd::Replace {
+            target,
+            request,
+            new_request,
+            head,
+            after,
+        } => print(repo.replace(
+            &target,
+            &request,
+            &tabula_rasa::Submission {
+                request: new_request,
+                source: head,
+                after,
+            },
+        )?),
+        Cmd::Revert {
+            target,
+            request,
+            new_request,
+        } => print(repo.revert(&target, &request, &new_request)?),
         Cmd::Status { target, request } => print(repo.status(&target, &request)?),
         Cmd::Batch { target, limit } => print(repo.batch(&target, limit)?),
         Cmd::ReadyBatch { target, limit } => print(repo.ready_batch(&target, limit)?),

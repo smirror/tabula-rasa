@@ -2,6 +2,7 @@
 //! measured operations; none of the results authorize reclamation.
 use crate::{Id, Repo};
 use anyhow::{Context, Result, ensure};
+use serde::de::IgnoredAny;
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -29,12 +30,14 @@ impl Repo {
     pub fn diagnostic_submissions(&self, target: &str) -> Result<Vec<(String, bool)>> {
         let mut rows = self
             .db
-            .scan::<(String, Option<String>, i64)>("submissions", &[target])?;
+            .scan::<(IgnoredAny, IgnoredAny, i64)>("submissions", &[target])?;
         rows.sort_unstable_by_key(|(_, (_, _, seq))| *seq);
         rows.into_iter()
-            .map(|(mut key, (_, adopted, _))| {
+            .map(|(mut key, _)| {
                 ensure!(key.len() == 2, "invalid submission key");
-                Ok((key.pop().unwrap(), adopted.is_none()))
+                let request = key.pop().unwrap();
+                let status = self.status(target, &request)?.context("missing receipt")?;
+                Ok((request, status.is_pending()))
             })
             .collect()
     }

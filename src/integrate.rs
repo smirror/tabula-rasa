@@ -208,7 +208,7 @@ impl Repo {
         }
         Ok(moves)
     }
-    fn merge_base(
+    pub(crate) fn merge_base(
         &self,
         left: &str,
         right: &str,
@@ -274,6 +274,7 @@ impl Repo {
         self.proposal(target, source, true)
     }
     fn proposal(&self, target: &str, source: &str, full: bool) -> Result<Id> {
+        self.require_ordinary_source(source)?;
         let expected = self.tip(target)?;
         let (base, head) = match self.combine(target, &expected.head, source, full)? {
             Combination::Ready(base, head) => (base, head),
@@ -668,8 +669,12 @@ impl Repo {
             self.commit(&c.head)?.snapshot == verification.snapshot,
             "different inputs"
         );
+        if c.submissions.is_empty() {
+            self.require_ordinary_source(&c.source)?;
+        }
         let result = self.advance(&c.target, &c.expected, &c.head)?;
         self.finish_batch(&c, &result)?;
+        self.publish_stages(&c, &verification.candidate, &result)?;
         self.remember(actor, request, &payload, &result)?;
         #[cfg(feature = "hub-trials")]
         if self.hub_guard.get().is_some() {
