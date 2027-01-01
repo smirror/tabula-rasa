@@ -13,6 +13,47 @@ use anyhow::{Context, Result, ensure};
 use evidence::Stage;
 use serde::{Deserialize, Serialize};
 
+// Only this bounded subset of a planning error may cross a remote boundary.
+// The reason is local; never serialize internal errors or arbitrary messages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Conflict {
+    path: String,
+    before: Id,
+    after: Id,
+    current: Id,
+    #[serde(skip)]
+    reason: Option<String>,
+}
+
+impl Conflict {
+    pub(crate) fn validate(&self) -> Result<()> {
+        crate::check_path(&self.path)?;
+        ensure!(
+            [&self.before, &self.after, &self.current]
+                .into_iter()
+                .all(|id| crate::store::valid_id(id)),
+            "invalid revert evidence"
+        );
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {} (before {}, after {}, current {})",
+            self.reason.as_deref().unwrap_or("revert conflict"),
+            self.path,
+            self.before,
+            self.after,
+            self.current
+        )
+    }
+}
+impl std::error::Error for Conflict {}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Intent {

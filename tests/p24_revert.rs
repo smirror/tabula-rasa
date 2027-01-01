@@ -91,6 +91,29 @@ fn revert_either_batch_member_preserves_the_other() -> Result<()> {
 }
 
 #[test]
+fn revert_middle_of_three_independent_line_edits() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = Repo::init(tmp.path().join("hub"))?;
+    repo.enable_cancellation()?;
+    let seed = edit(&repo, "seed", b"one\ntwo\nthree\n")?;
+    for (name, data) in [
+        ("a", "A\ntwo\nthree\n"),
+        ("b", "one\nB\nthree\n"),
+        ("c", "one\ntwo\nC\n"),
+    ] {
+        repo.branch(name, &seed.head)?;
+        let tip = record_on(&repo, name, name, "shared", data.as_bytes())?;
+        repo.submit("main", &tip.head, name, &[])?;
+    }
+    let combined = publish(&repo, &["a", "b", "c"])?;
+    assert_eq!(repo.read(&combined.head, "shared")?.data, b"A\nB\nC\n");
+    repo.revert("main", "b", "undo")?;
+    let result = publish(&repo, &["undo"])?;
+    assert_eq!(repo.read(&result.head, "shared")?.data, b"A\ntwo\nC\n");
+    Ok(())
+}
+
+#[test]
 fn revert_preserves_later_lines_and_replays_only_the_same_intent() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("hub");

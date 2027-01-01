@@ -24,18 +24,16 @@ pub(super) fn check(
     let mut checks = Vec::new();
     for &path in paths {
         let file = entry(&base, path)?;
-        // A side forked before integration may still carry the old line.
-        // Test applying the delta there, and undoing it on a post-target
-        // fork. Keep this direction fixed even if a later edit resets it.
-        let (source, target, identity) = if file.as_ref() == old.get(path) {
-            (old.get(path), new.get(path), before)
-        } else {
-            (new.get(path), old.get(path), after)
+        // Unrelated lines may differ from both endpoints. Require exactly
+        // one direction at the fork and keep it fixed across later resets.
+        let (old, new) = (old.get(path), new.get(path));
+        let forward = inverse(repo, path, new, old, file.as_ref())?.is_some();
+        let backward = inverse(repo, path, old, new, file.as_ref())?.is_some();
+        let (source, target, identity) = match (forward, backward) {
+            (true, false) => (old, new, before),
+            (false, true) => (new, old, after),
+            _ => return Err(conflict("ambiguous merge base", path)),
         };
-        if file.as_ref() != source && inverse(repo, path, target, source, file.as_ref())?.is_none()
-        {
-            return Err(conflict("ambiguous merge base", path));
-        }
         checks.push((path, source, target, identity));
     }
 

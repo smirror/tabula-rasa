@@ -105,7 +105,19 @@ pub enum Remote {
 enum HubReply {
     Success(Value),
     Need(crate::gap::Need),
+    RevertConflict(crate::revert::Conflict),
     Refused,
+}
+
+// Preserve the existing success frame. Only the new revert action can
+// return evidence, after echoing the exact action like a normal receipt.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ReceiptReply {
+    Conflict {
+        revert_conflict: crate::revert::Conflict,
+    },
+    Status(Option<SubmissionStatus>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -665,7 +677,24 @@ impl Repo {
                         Some(self.retire(actor, target, &request, Some(&next))?)
                     }
                     Remote::Revert { new_request, .. } => {
-                        Some(self.revert_as(actor, target, &request, &key(new_request)?)?)
+                        match self.revert_as(actor, target, &request, &key(new_request)?) {
+                            Ok(status) => Some(status),
+                            Err(err) => {
+                                let Some(evidence) = err.downcast_ref::<crate::revert::Conflict>()
+                                else {
+                                    return Err(err);
+                                };
+                                evidence.validate()?;
+                                put(&mut io, &action)?;
+                                put(
+                                    &mut io,
+                                    &ReceiptReply::Conflict {
+                                        revert_conflict: evidence.clone(),
+                                    },
+                                )?;
+                                return Err(err);
+                            }
+                        }
                     }
                     Remote::Receipt { .. } => {
                         let status = self.status(target, &request)?;
@@ -829,7 +858,17 @@ impl Repo {
                     take::<Remote>(&mut io, CONTROL)? == action,
                     "wrong receipt action"
                 );
-                let status: Option<SubmissionStatus> = take(&mut io, CONTROL)?;
+                let status = match take(&mut io, CONTROL)? {
+                    ReceiptReply::Status(status) => status,
+                    ReceiptReply::Conflict { revert_conflict } => {
+                        ensure!(
+                            matches!(action, Remote::Revert { .. }),
+                            "unexpected revert evidence"
+                        );
+                        revert_conflict.validate()?;
+                        return Err(revert_conflict.into());
+                    }
+                };
                 if let Some(found) = &status {
                     let expected = match &action {
                         Remote::Revert { new_request, .. } => new_request,
@@ -867,6 +906,14 @@ impl Repo {
             Remote::Hub { .. } => match take(&mut io, HUB_REPLY)? {
                 HubReply::Success(value) => value,
                 HubReply::Need(need) => return Err(need.into()),
+                HubReply::RevertConflict(evidence) => {
+                    ensure!(
+                        matches!(&action, Remote::Hub {call} if call.get("op").and_then(Value::as_str)==Some("revert")),
+                        "unexpected revert evidence"
+                    );
+                    evidence.validate()?;
+                    return Err(evidence.into());
+                }
                 HubReply::Refused => {
                     return Err(failure(ErrorCode::Refused, "hub request refused"));
                 }

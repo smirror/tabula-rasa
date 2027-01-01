@@ -1,7 +1,9 @@
 //! Plan against immutable heads only. Never infer a move from matching bytes.
 mod lines;
 mod side;
-use crate::{Change, ErrorCode, File, Id, Origin, Repo, error::failure, store::BLOB};
+#[cfg(test)]
+use crate::ErrorCode;
+use crate::{Change, File, Id, Origin, Repo, store::BLOB};
 use anyhow::Result;
 use lines::distinct_lines;
 use std::collections::BTreeSet;
@@ -13,10 +15,13 @@ pub(super) fn plan(
     current: &str,
 ) -> Result<Vec<Change<Vec<u8>>>> {
     let conflict = |reason: &str, path: &str| {
-        failure(
-            ErrorCode::Conflict,
-            format!("{reason}: {path} (before {before}, after {after}, current {current})"),
-        )
+        anyhow::Error::new(super::Conflict {
+            reason: Some(reason.to_owned()),
+            path: path.to_owned(),
+            before: before.to_owned(),
+            after: after.to_owned(),
+            current: current.to_owned(),
+        })
     };
     let start = repo.commit(after)?;
     let [old, new] = repo.changed_indexes(&repo.commit(before)?.snapshot, &start.snapshot)?;

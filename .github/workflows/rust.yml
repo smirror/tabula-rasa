@@ -69,6 +69,9 @@ jobs:
               publication_evidence_and_inverse_survive_exit \
               managed_revert_replays_before_and_after_settle \
               pinned_revert_replays_before_and_after_adoption \
+              managed_revert_conflict_evidence \
+              pinned_revert_conflict_evidence \
+              revert_middle_of_three_independent_line_edits \
               revert_either_batch_member_preserves_the_other \
               revert_preserves_later_lines_and_replays_only_the_same_intent \
               revert_overlap_reports_path_and_three_versions_without_queueing \

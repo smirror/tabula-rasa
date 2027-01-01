@@ -63,6 +63,8 @@ pub(crate) fn failure(code: ErrorCode, message: impl Into<String>) -> anyhow::Er
 pub fn classify_error(error: &anyhow::Error) -> ErrorCode {
     if let Some(failure) = error.downcast_ref::<Failure>() {
         failure.code
+    } else if error.is::<crate::revert::Conflict>() {
+        ErrorCode::Conflict
     } else if error.is::<Need>() {
         ErrorCode::Need
     } else if error.is::<Missing>() {
