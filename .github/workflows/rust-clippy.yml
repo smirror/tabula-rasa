@@ -1,4 +1,4 @@
-name: rust-clippy analyze
+name: Clippy
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   rust-clippy-analyze:
-    name: Run rust-clippy analyzing
+    name: Lint all targets with all features
     runs-on: ubuntu-latest
     permissions:
       contents: read

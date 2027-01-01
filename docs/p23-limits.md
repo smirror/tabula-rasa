@@ -24,7 +24,7 @@
 
 `cargo test --locked --lib sync::limits::` は、転送上限だけを小さくして完全な履歴の採用と、途中の欠落・破損、検査予算を使い切ったときの動作を確かめる。`cargo test --locked --lib series_limit_counts` は共有本文と履歴編集を含む区間を送受信両側で検査する。`push_deadline_before_and_after_admission` はループバック接続で本文読取り前または確定後の応答書込み前に通信期限を切らす。TLSやサービス全体を通す試験ではない。
 
-GitHub Actions の `Rust` → `build` はPRと `main` 更新時に既定・全機能の両方で実行し、`Require P23 boundary checks in both suites` で必要な8試験が成功したかをログで照合する。失敗・欠落時はPRの担当者が該当する試験とログを照合し、修正後の同じ差分で両方を再実行する。以下の性能測定はCIでは行わない。
+GitHub Actions の `Rust` → `Check formatting and run tests` はPRと `main` 更新時に既定・全機能の両方で実行し、`Verify transfer limits and history integrity in both test runs` で必要な8試験が成功したかをログで照合する。失敗・欠落時はPRの担当者が該当する試験とログを照合し、修正後の同じ差分で両方を再実行する。以下の性能測定はCIでは行わない。
 
 ### 小規模比較
 

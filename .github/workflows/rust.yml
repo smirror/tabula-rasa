@@ -17,24 +17,26 @@ env:
 
 jobs:
   build:
+    name: Check formatting and run tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: rustup component add rustfmt
+      - name: Install rustfmt
+        run: rustup component add rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
       - uses: ./.github/actions/rust-cache
         with:
           features: default-and-all
-      - name: Run tests
+      - name: Test with default features
         shell: bash
         run: time cargo test --locked | tee "$RUNNER_TEMP/default.log"
-      - name: Test all targets and features
+      - name: Test all targets with all features
         shell: bash
         run: time cargo test --locked --all-targets --all-features | tee "$RUNNER_TEMP/full.log"
-      - name: Require P23 boundary checks in both suites
+      - name: Verify transfer limits and history integrity in both test runs
         shell: bash
         run: |
           for suite in default full; do
@@ -53,7 +55,7 @@ jobs:
               }
             done
           done
-      - name: Require P24 cancellation checks in both suites
+      - name: Verify withdrawals, replacements and reverts in both test runs
         shell: bash
         run: |
           for suite in default full; do
@@ -101,6 +103,7 @@ jobs:
         run: ccache -s
 
   migration-recovery:
+    name: Check migration, recovery and CLI compatibility
     runs-on: ubuntu-latest
     env:
       RUST_TEST_THREADS: '2'
@@ -108,7 +111,7 @@ jobs:
     steps:
       # Before checkout on a fresh hosted VM only. Keep 4 GiB of build
       # headroom above the oracle's 20 GiB check. Never elevate privileges.
-      - name: Reserve migration scratch on hosted Ubuntu
+      - name: Reserve disk space for migration tests
         if: runner.environment == 'github-hosted' && runner.os == 'Linux'
         shell: python
         run: |
@@ -146,14 +149,14 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           features: default
-      - name: Build migration binaries and check KV recovery
+      - name: Build migration tools and test database recovery
         shell: bash
         run: |
           time cargo build --locked --bins
           time cargo test --locked --lib kv:: | tee "$RUNNER_TEMP/kv.log"
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/kv.log"
           ccache -s
-      - name: Verify locked v2 migration and rollback (no skips)
+      - name: Test migration from v2 and rollback without skips
         shell: python
         run: |
           import os
@@ -200,7 +203,7 @@ jobs:
                   '--importer', importer, '--scratch', tmp)
           if scratch.exists():
               raise SystemExit('Scratch cleanup failed')
-      - name: Verify P22 compatibility with the pinned CLI
+      - name: Check compatibility with the pinned older CLI
         shell: python
         run: |
           import os

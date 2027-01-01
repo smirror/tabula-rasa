@@ -133,4 +133,4 @@ hub tip main
 
 ## 回帰検査
 
-PRと `main` 更新時の GitHub Actions `Rust` → `build` で、既定と全機能・全ターゲットの両方を実行する。`Require P24 cancellation checks in both suites` は終了状態の解釈、固定証明書・管理型それぞれの提出と権限、採用段階ごとの逆変更、行の競合、同内容での再作成について、各構成のログに明示的な成功行を要求する。必須試験が欠落した場合も失敗とする。PR担当者は表示された構成・試験名をその実行の `Run tests` または `Test all targets and features` で照合し、原因を修正して最終差分で再確認する。
+PRと `main` 更新時の GitHub Actions `Rust` → `Check formatting and run tests` で、既定と全機能・全ターゲットの両方を実行する。`Verify withdrawals, replacements and reverts in both test runs` は終了状態の解釈、固定証明書・管理型それぞれの提出と権限、採用段階ごとの逆変更、行の競合、同内容での再作成について、各構成のログに明示的な成功行を要求する。必須試験が欠落した場合も失敗とする。PR担当者は表示された構成・試験名をその実行の `Test with default features` または `Test all targets with all features` で照合し、原因を修正して最終差分で再確認する。

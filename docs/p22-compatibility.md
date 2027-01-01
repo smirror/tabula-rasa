@@ -54,4 +54,4 @@ cargo test --locked --lib compatibility
 cargo test --locked --test error_contract
 ```
 
-`.github/workflows/rust.yml` の `migration-recovery` が PR と `main` 更新時に実行する。旧版は固定版から展開し、別ビルド先で依存を固定して構築する。マニフェスト・ロックの差異やネイティブライブラリの曖昧さはスキップせず失敗とする。変更者がActionsの該当ジョブで失敗した条件を確認し、依存を変更する場合は旧版のビルド条件を再評価する。通常の旧ライターが生成する票の試験と、表記差・不正入力を合成する回帰試験を区別する。
+GitHub Actions の `Rust` → `Check migration, recovery and CLI compatibility` で、PR と `main` 更新時に実行する。旧版は固定版から展開し、別ビルド先で依存を固定して構築する。マニフェスト・ロックの差異やネイティブライブラリの曖昧さはスキップせず失敗とする。変更者がActionsの該当ジョブで失敗した条件を確認し、依存を変更する場合は旧版のビルド条件を再評価する。通常の旧ライターが生成する票の試験と、表記差・不正入力を合成する回帰試験を区別する。
