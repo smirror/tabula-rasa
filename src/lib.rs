@@ -48,6 +48,7 @@ pub mod reference;
 mod store;
 mod tree;
 pub mod work;
+pub mod workspace;
 pub use record::Plan;
 pub use store::{Commit, Id, Origin, Repo, Stats, Tip};
 

@@ -1,5 +1,6 @@
 mod remote_cli;
 mod resolve_cli;
+mod workspace_cli;
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
@@ -31,6 +32,11 @@ enum Cmd {
     Network(remote_cli::Network),
     #[command(flatten)]
     Resolution(resolve_cli::ResolutionCmd),
+    /// Manage scoped working directories.
+    Workspace {
+        #[command(subcommand)]
+        cmd: workspace_cli::WorkspaceCmd,
+    },
     /// Create a new store. By default it can later serve as a managed hub.
     Init {
         /// Worker-only store without the hub delivery ledger. Cannot become a hub.
@@ -395,6 +401,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Init { .. } => unreachable!(),
         Cmd::Resolution(cmd) => cmd.run(&repo),
+        Cmd::Workspace { cmd } => cmd.run(&repo),
         Cmd::Rewrite {
             task,
             head,
