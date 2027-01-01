@@ -99,6 +99,34 @@ jobs:
               }
             done
           done
+      - name: Verify workspace updates and recovery in both test runs
+        shell: bash
+        run: |
+          for suite in default full; do
+            for case in \
+              workspace_sparse_preserves_local_changes \
+              workspace_preflight_is_non_destructive \
+              workspace_binding_and_lock \
+              workspace_rejects_invalid_selection_and_stale_base \
+              workspace_status_distinguishes_scope \
+              workspace_replay_and_stale_plans \
+              workspace_add_remove_and_rename \
+              workspace_updates_executable_bit \
+              workspace_refuses_file_directory_conflicts_and_symlinks \
+              workspace_missing_data_fails_without_creating_root \
+              workspace_update_survives_exit \
+              workspace_recovery_preserves_intervening_edits \
+              workspace_cli_round_trip \
+              workspace_cli_case_and_collision \
+              workspace_cli_relative_root_and_marker \
+              foreign_device_is_rejected_above_an_absent_leaf \
+              workspace_cli_sparse_update; do
+              grep -Eq "^test ([[:alnum:]_]+::)*$case \.\.\. ok$" "$RUNNER_TEMP/$suite.log" || {
+                echo "Missing successful P25 test: $suite / $case" >&2
+                exit 1
+              }
+            done
+          done
       - name: Native cache statistics
         run: ccache -s
 

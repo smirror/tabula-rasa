@@ -51,7 +51,7 @@ impl Format {
 
 // Never replace even an empty directory created concurrently at the destination.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn publish_dir(src: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn publish_dir(src: &Path, dest: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let from = CString::new(src.as_os_str().as_bytes())?;
     let to = CString::new(dest.as_os_str().as_bytes())?;
@@ -77,7 +77,7 @@ fn publish_dir(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn publish_dir(_: &Path, _: &Path) -> Result<()> {
+pub(crate) fn publish_dir(_: &Path, _: &Path) -> Result<()> {
     bail!("atomic no-replace directory publication unavailable")
 }
 
