@@ -421,6 +421,7 @@ impl Repo {
     }
 
     pub fn fetch_identity(&self, source: &Repo, head: &str, path: &str) -> Result<FileIdentity> {
+        source.require_source()?;
         ensure!(self.actor != source.actor, "expected independent stores");
         self.import_identity(head, path, &source.identity_witness(head, path)?)
     }

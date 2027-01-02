@@ -23,8 +23,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod logical;
+
 const READY: &str = "TABULA";
 const MAGIC: &[u8] = b"Tabula Rasa 3; pending-index; sync-wal\n";
+const OFFLINE_MAGIC: &[u8] = b"Tabula Rasa 26; isolated-terminal; sync-wal\n";
+pub(crate) const OFFLINE_VERSION: u64 = 26;
 const LEGACY_MAGIC: &[u8] = b"Tabula Rasa 3; pending-index; sync-floor\n";
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -33,6 +37,7 @@ const WAIT: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
     Wal,
+    Offline,
     LegacyFloor,
 }
 
@@ -40,6 +45,7 @@ impl Format {
     fn parse(marker: &[u8]) -> Result<Self> {
         match marker {
             MAGIC => Ok(Self::Wal),
+            OFFLINE_MAGIC => Ok(Self::Offline),
             LEGACY_MAGIC => Ok(Self::LegacyFloor),
             _ => Err(failure(
                 ErrorCode::UnsupportedFormat,
@@ -82,6 +88,14 @@ pub(crate) fn publish_dir(_: &Path, _: &Path) -> Result<()> {
 }
 
 pub(crate) fn publish(dest: &Path, create: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    publish_store(dest, false, create)
+}
+
+pub(crate) fn publish_store(
+    dest: &Path,
+    offline: bool,
+    create: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     use std::io::Write;
     ensure!(dest.file_name().is_some(), "missing destination name");
     match dest.symlink_metadata() {
@@ -105,7 +119,7 @@ pub(crate) fn publish(dest: &Path, create: impl FnOnce(&Path) -> Result<()>) -> 
     create(path)?;
     fs::File::create_new(path.join(lease::REQUEST))?.sync_all()?;
     let mut ready = fs::File::create_new(path.join(READY))?;
-    ready.write_all(MAGIC)?;
+    ready.write_all(if offline { OFFLINE_MAGIC } else { MAGIC })?;
     ready.sync_all()?;
     fs::File::open(path)?.sync_all()?;
     publish_dir(path, dest)?;
@@ -263,12 +277,52 @@ impl Db {
         Self::connect(path, true, None)
     }
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::open_stage(path, false)
+    }
+    pub(crate) fn open_stage(path: &Path, offline: bool) -> Result<Self> {
         let db = Self::connect(path, false, None)?;
+        db.check_format(offline)?;
+        Ok(db)
+    }
+    pub(crate) fn storage_path(&self) -> &Path {
+        &self.shared.lease.path
+    }
+    pub(crate) fn physical_generation(&self) -> Result<u64> {
+        ensure!(!self.is_autocommit(), "expected writer gate");
+        self.shared.lease.check_path()?;
+        let engine = self.shared.lease.acquire()?;
+        let path = self.storage_path();
+        if self.offline() {
+            let marker = path.join(READY);
+            ensure!(
+                marker.symlink_metadata()?.is_file() && fs::read(marker)? == OFFLINE_MAGIC,
+                "offline marker changed"
+            );
+            ensure!(
+                path.join(recovery::ACK).symlink_metadata()?.is_file(),
+                "missing recovery witness"
+            );
+            let (ack, last) = recovery::check(path, &engine)?;
+            ensure!(
+                ack == Some(last) && last == engine.last(),
+                "ambiguous recovery state"
+            );
+        }
+        Ok(engine.last())
+    }
+    pub(crate) fn offline(&self) -> bool {
+        self.shared.lease.format == Format::Offline
+    }
+    pub(crate) fn check_format(&self, offline: bool) -> Result<()> {
         ensure!(
-            db.required::<u64>("meta", &["format"])? == 3,
+            self.required::<u64>("meta", &["format"])? == if offline { OFFLINE_VERSION } else { 3 }
+                && (!offline
+                    || (!self.required::<bool>("meta", &["delivery"])?
+                        && self.contains("offline_state", &["ledger"])?))
+                && (offline || !self.contains("offline_state", &["ledger"])?),
             failure(ErrorCode::UnsupportedFormat, "unsupported store format")
         );
-        Ok(db)
+        Ok(())
     }
     pub(crate) fn published(path: &Path) -> Result<Self> {
         let meta = path.symlink_metadata().map_err(|e| {
@@ -293,10 +347,7 @@ impl Db {
         );
         let marker = fs::read(path.join(READY)).context("not a published store")?;
         let db = Self::connect(path, false, Some(Format::parse(&marker)?))?;
-        ensure!(
-            db.required::<u64>("meta", &["format"])? == 3,
-            failure(ErrorCode::UnsupportedFormat, "unsupported store format")
-        );
+        db.check_format(db.offline())?;
         Ok(db)
     }
     fn connect(path: &Path, create: bool, published: Option<Format>) -> Result<Self> {
@@ -583,6 +634,9 @@ impl Db {
     }
     pub(crate) fn insert_object(&self, id: &str, kind: &str, data: &[u8]) -> Result<bool> {
         self.atomic(|| {
+            if self.offline() && self.contains("offline_objects", &[id])? {
+                self.put("offline_promoted", &[id], &true)?;
+            }
             if self.contains("objects", &[id])? {
                 return Ok(false);
             }
@@ -634,7 +688,9 @@ impl Db {
     }
     pub(crate) fn checkpoint(&self, path: &Path) -> Result<()> {
         let _tx = self.transaction()?;
-        publish(path, |stage| {
+        let offline = self.offline();
+        self.check_format(offline)?;
+        publish_store(path, offline, |stage| {
             let copy = stage.join("checkpoint");
             let engine = self.shared.lease.acquire()?;
             Checkpoint::new(&*engine)?.create_checkpoint(&copy)?;
@@ -647,7 +703,7 @@ impl Db {
             // inferred from the copy. Check it before atomic publication.
             fs::remove_dir(copy)?;
             lease::persist_number(stage, recovery::ACK, engine.last())?;
-            let staged = Db::open(stage)?;
+            let staged = Db::open_stage(stage, offline)?;
             ensure!(
                 staged.shared.lease.acquire()?.last() == engine.last(),
                 "checkpoint receipt mismatch"

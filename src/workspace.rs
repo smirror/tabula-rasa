@@ -14,8 +14,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod protection;
 #[cfg(test)]
 mod recovery;
+pub use protection::WorkspaceEvidence;
 mod status;
 mod update;
 pub use status::{State, Status};
@@ -345,6 +347,19 @@ fn check_outside(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Reserve no names here. The caller still publishes with no-replace semantics.
+pub(crate) fn fresh_destination(path: &Path) -> Result<PathBuf> {
+    let path = real(path)?;
+    let parent = path.parent().context("missing destination parent")?;
+    ensure!(
+        parent.symlink_metadata()?.is_dir(),
+        "invalid destination parent"
+    );
+    ensure!(metadata(&path)?.is_none(), "destination already exists");
+    check_outside(&path)?;
+    Ok(path)
+}
+
 fn check_descendants(root: &Path) -> Result<()> {
     let device = root.symlink_metadata()?.dev();
     let mut pending = vec![root.to_owned()];
@@ -415,10 +430,8 @@ impl Repo {
         expected: &Tip,
         paths: &[String],
     ) -> Result<Workspace> {
-        let root = real(root)?;
-        ensure!(metadata(&root)?.is_none(), "workspace root already exists");
+        let root = fresh_destination(root)?;
         let parent = root.parent().context("workspace root has no parent")?;
-        check_outside(&root)?;
         let workspace = prepare(self, task, expected, paths)?;
         let stage = tempfile::tempdir_in(parent)?;
         for path in paths {

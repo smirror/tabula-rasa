@@ -343,6 +343,7 @@ impl Repo {
     /// single serialized inventory crosses a transport boundary. Keep object,
     /// count and total payload limits, and never copy authority or proofs.
     pub fn archive_local(&self, head: &str, path: impl AsRef<std::path::Path>) -> Result<usize> {
+        self.require_source()?;
         let epoch = self.epoch()?;
         let required = self.closure(head, &self.relations()?, Walk::Inventory)?;
         let total: u64 = required.values().map(|(_, len)| *len as u64).sum();
@@ -372,6 +373,7 @@ impl Repo {
         Ok(epoch)
     }
     fn manifest(&self, head: &str) -> Result<Header> {
+        self.require_source()?;
         let header = Header {
             actor: self.actor.clone(),
             head: head.into(),

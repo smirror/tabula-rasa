@@ -43,7 +43,7 @@
 
 ## 同期・並行利用と復旧
 
-`init`、`init_terminal`、[v2 からの移行](migrate-v2.md)、`Repo::checkpoint` は、`TABULA` に `Tabula Rasa 3; pending-index; sync-wal`（末尾LF）を記して公開する。初回のディレクトリ公開時には引き続き `sync_all` を行う。
+`init`、`init_terminal`、[v2 からの移行](migrate-v2.md)、通常 DB の `Repo::checkpoint` は、`TABULA` に `Tabula Rasa 3; pending-index; sync-wal`（末尾LF）を記して公開する。初回のディレクトリ公開時には引き続き `sync_all` を行う。
 
 `rocksdb` 0.25.0、WAL有効、`set_use_fsync(true)`、`WriteOptions::set_sync(true)` を使う。両形式ともMANIFESTでWALを追跡・検証する。障害時にログを捨てたり修復を自動実行したりせず、原本を保全して復旧方針を確認する。
 
@@ -66,6 +66,10 @@
 開発中の未公開試作形式は誤って保留を無視しないよう拒否する。旧版v2の保全コピーから新規パスへ再変換すること。
 
 RocksDBを直接開くプロセスは同時に1つだけ。公開ディレクトリには形式と所有権ロック用の `TABULA`、他プロセスの待機通知用の `TABULA-REQUEST` がある。所有者は通知を確認し、処理中のトランザクションを終えてからDBを閉じて次に渡す。要求ロックと所有権ロックの取得には合計15秒の待ち上限がある。通信中や外部検査中にも別プロセスから権限を更新できる。改訂は確定時にも再確認する。ローカルのファイルロック・置換禁止renameを提供するファイルシステムが前提。DBの使用中は移動、コピー、内部ファイルの編集・削除をしない。
+
+## P26: 固定専用領域を持つ端末（明示選択のみ）
+
+`init --terminal --offline` は外側 `TABULA` に `Tabula Rasa 26; isolated-terminal; sync-wal`（末尾 LF）、内部 `meta.format` に 26 を持つ新規端末を作成する。通常 v3 に列を足す移行ではない。配信台帳なし、`offline_state/ledger` 必須。`offline_objects` と `offline_promoted` は通常の読み書き先と独立し、同じハッシュが通常領域に入れば永久保護する。端末のチェックポイントと論理復元は形式を維持する。復元時だけ、復元証拠 `TABULA-RESTORED` に別途保管したダイジェストと復元後の物理世代を記す。これは通常の WAL 検証や実体の再照合に代わるものではない。旧版に戻す場合も原本を改変せず、[検証付き退避](p26.md)を用いる。
 
 ## 内部インターフェイス
 

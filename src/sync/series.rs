@@ -234,6 +234,7 @@ impl Repo {
         request: &str,
         max_blobs: Option<usize>,
     ) -> Result<SeriesReport> {
+        source.require_source()?;
         self.receive_series(
             Delivery {
                 sender: &source.actor,

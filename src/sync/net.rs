@@ -500,6 +500,7 @@ impl Repo {
         keys: &Credentials,
         write: bool,
     ) -> Result<Exchange> {
+        self.require_source()?;
         let peer = CertificateDer::from_pem_file(&keys.peer)?;
         let mut conn = ServerConnection::new(Arc::new(keys.server_config()?))?;
         let mut sock = Meter::new(listener.accept()?.0)?;
@@ -728,6 +729,13 @@ impl Repo {
         keys: &Credentials,
         action: Remote,
     ) -> Result<Exchange> {
+        // Inbound transfers and the tip lookup used by connect/pin don't
+        // publish local work. Fail closed for other RPCs before connecting.
+        match &action {
+            Remote::Identity { .. } | Remote::Fetch { .. } | Remote::Pull { .. } => {}
+            Remote::Hub { call } if call == &json!({"op":"tip"}) => {}
+            _ => self.require_source()?,
+        }
         let Identity { roots, cert, key } = keys.load()?;
         let sender = cert
             .first()

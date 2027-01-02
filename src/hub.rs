@@ -1,6 +1,8 @@
 //! Authenticated hub operations. The transport supplies a CA-verified leaf;
 //! there is deliberately no principal, command or policy in the wire request.
 mod policy;
+#[cfg(test)]
+mod retention_policy_tests;
 mod review;
 #[cfg(test)]
 mod tests;
