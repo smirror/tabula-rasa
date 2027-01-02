@@ -191,6 +191,16 @@ fn assert_state(fixture: &Fixture, stage: &str, applied: usize) -> Result<()> {
         &fixture.plan.workspace.base
     };
     assert_eq!(&status.workspace.base, base, "{stage}");
+    let evidence = fixture.repo.workspace_evidence(&fixture.root)?;
+    assert_eq!(evidence.workspace, status.workspace);
+    assert_eq!(
+        evidence.pending.as_ref(),
+        pending.then_some(&fixture.plan.target)
+    );
+    assert_eq!(
+        evidence.receipts.contains_key(REQUEST),
+        stage == "after-finish"
+    );
     assert_applied(&snapshot(&fixture.root)?, applied);
     assert_unrelated(&fixture.root)?;
     Ok(())
@@ -204,6 +214,12 @@ fn assert_complete(fixture: &Fixture, result: &Workspace) -> Result<()> {
     let status = repo.workspace_status(root)?;
     assert_eq!(status.workspace, *result);
     assert_eq!(status.pending, None);
+    let evidence = repo.workspace_evidence(root)?;
+    assert_eq!(evidence.pending, None);
+    assert_eq!(
+        evidence.receipts[REQUEST],
+        [plan.workspace.base.clone(), plan.target.clone()]
+    );
     let files = snapshot(root)?;
     assert_applied(&files, 4);
     assert_eq!(repo.workspace_recover(root, REQUEST)?, *result);

@@ -265,6 +265,7 @@ impl Repo {
         path: &str,
         depth: usize,
     ) -> Result<FileLog> {
+        source.require_source()?;
         ensure!(self.actor != source.actor, "expected independent stores");
         let mut data = Metadata::default();
         let log = data

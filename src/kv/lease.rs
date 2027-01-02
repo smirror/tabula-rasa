@@ -67,7 +67,7 @@ struct Owner {
 
 pub(super) struct Lease {
     pub(super) format: Format,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     request: Option<File>,
     current: Mutex<Option<Owner>>,
 }
@@ -95,7 +95,7 @@ fn open(path: &Path, create: bool, format: Format, owner: Option<File>) -> Resul
     // acknowledged batch. Check the independent watermark AND receipt window.
     options.set_recycle_log_file_num(0);
     options.set_wal_recovery_mode(match format {
-        Format::Wal => DBRecoveryMode::TolerateCorruptedTailRecords,
+        Format::Wal | Format::Offline => DBRecoveryMode::TolerateCorruptedTailRecords,
         Format::LegacyFloor => DBRecoveryMode::AbsoluteConsistency,
     });
     options.set_track_and_verify_wals_in_manifest(true);
@@ -192,7 +192,7 @@ impl Lease {
     }
 
     pub(super) fn legacy_token(&self, db: &DB, batch: &mut WriteBatch) -> Result<Option<u64>> {
-        if self.format == Format::Wal {
+        if self.format != Format::LegacyFloor {
             return Ok(None);
         }
         let token = db

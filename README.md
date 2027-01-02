@@ -47,6 +47,7 @@ The detailed guides are in Japanese. Run `"$trasa" --help` or `"$trasa" record -
 | Set up a loopback hub, assign permissions, resolve conflicts and recover safely | [Operator guide](docs/operations.md) |
 | Withdraw, replace or revert a submission | [Cancellation guide](docs/p24-cancellation.md) |
 | Materialize selected files, update them and recover interrupted updates (Japanese) | [Workspace guide](docs/p25-workspace.md) |
+| Inspect retention, pin snapshots offline, restore independent backups, or reclaim expired terminal data (Japanese) | [Retention and recovery](docs/p26.md) |
 | Understand synchronous WAL recovery, legacy stores and checkpoints | [Storage format and guarantees](docs/rocksdb-format.md) |
 | Review historical recording, transfer and adoption measurements | [Measured performance and limits](docs/performance.md) |
 

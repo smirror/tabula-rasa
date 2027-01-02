@@ -191,6 +191,7 @@ impl Network {
                 bind,
             } => {
                 anyhow::ensure!(bind.ip().is_loopback(), "loopback only");
+                repo.require_source()?;
                 let listener = TcpListener::bind(bind)?;
                 println!("{}", serde_json::json!({"address":listener.local_addr()?}));
                 std::io::stdout().flush()?;
@@ -210,6 +211,7 @@ impl Network {
                 bind,
                 allow_write,
             } => {
+                repo.require_source()?;
                 let listener = TcpListener::bind(bind)?;
                 println!("{}", serde_json::json!({"address":listener.local_addr()?}));
                 std::io::stdout().flush()?;

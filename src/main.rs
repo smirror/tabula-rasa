@@ -1,5 +1,6 @@
 mod remote_cli;
 mod resolve_cli;
+mod retention_cli;
 mod workspace_cli;
 
 use anyhow::{Result, ensure};
@@ -32,6 +33,11 @@ enum Cmd {
     Network(remote_cli::Network),
     #[command(flatten)]
     Resolution(resolve_cli::ResolutionCmd),
+    /// Inspect local snapshot dependencies and retention evidence.
+    Retention {
+        #[command(subcommand)]
+        cmd: retention_cli::RetentionCmd,
+    },
     /// Manage scoped working directories.
     Workspace {
         #[command(subcommand)]
@@ -42,6 +48,14 @@ enum Cmd {
         /// Worker-only store without the hub delivery ledger. Cannot become a hub.
         #[arg(long)]
         terminal: bool,
+        /// New isolated, non-serving terminal with offline pins (incompatible format).
+        #[arg(long, requires = "terminal")]
+        offline: bool,
+    },
+    /// Restore a separately identified backup into a NEW --db path.
+    RestoreBackup {
+        archive: std::path::PathBuf,
+        expected: String,
     },
     /// Edit an expected task tip; both HEAD and GENERATION come from tip.
     Rewrite {
@@ -387,8 +401,17 @@ fn main() -> Result<ExitCode> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    if let Cmd::Init { terminal } = cli.cmd {
-        let repo = if terminal {
+    if let Cmd::RestoreBackup {
+        ref archive,
+        ref expected,
+    } = cli.cmd
+    {
+        return print(Repo::restore_backup(archive, expected, &cli.db)?);
+    }
+    if let Cmd::Init { terminal, offline } = cli.cmd {
+        let repo = if offline {
+            Repo::init_offline(cli.db)?
+        } else if terminal {
             Repo::init_terminal(cli.db)?
         } else {
             Repo::init(cli.db)?
@@ -399,8 +422,9 @@ fn run(cli: Cli) -> Result<()> {
     #[cfg(feature = "hub-trials")]
     let _trace = tabula_rasa::hub::trials::Trace::begin(&repo, "cli");
     match cli.cmd {
-        Cmd::Init { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::RestoreBackup { .. } => unreachable!(),
         Cmd::Resolution(cmd) => cmd.run(&repo),
+        Cmd::Retention { cmd } => cmd.run(&repo),
         Cmd::Workspace { cmd } => cmd.run(&repo),
         Cmd::Rewrite {
             task,
@@ -469,6 +493,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Audit { id } => repo.audit_full(&id),
         Cmd::ArchiveLocal { id, destination } => print(repo.archive_local(&id, destination)?),
         Cmd::Send { id, bundle } => {
+            repo.require_source()?;
             let parent = bundle
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())

@@ -228,12 +228,14 @@ fn incomplete_wal_tail_recovers_the_last_complete_batch_and_replays_once() -> Re
     for (format, cut) in [
         (Format::Wal, 4 * BLOCK),
         (Format::Wal, 4 * BLOCK + 123),
+        (Format::Offline, 4 * BLOCK + 123),
         (Format::LegacyFloor, 4 * BLOCK),
     ] {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("db");
         let repo = match format {
             Format::Wal => Repo::init(&path)?,
+            Format::Offline => Repo::init_offline(&path)?,
             Format::LegacyFloor => {
                 init_legacy(&path)?;
                 Repo::open(&path)?

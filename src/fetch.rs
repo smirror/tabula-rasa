@@ -8,6 +8,7 @@ use std::collections::HashSet;
 impl Repo {
     /// Import one commit and its complete path index, but no file bodies or ancestors.
     pub fn fetch_index(&self, source: &Repo, head: &str) -> Result<()> {
+        source.require_source()?;
         let mut pending = vec![source.commit(head)?.snapshot];
         let mut seen = HashSet::new();
         let tx = self.write()?;
@@ -26,6 +27,7 @@ impl Repo {
     /// Copy just the commit, path proofs (including absence) and requested file
     /// bodies. Omitted siblings remain ID edges, never implicit deletions.
     pub fn fetch_paths(&self, source: &Repo, head: &str, paths: &[String]) -> Result<()> {
+        source.require_source()?;
         anyhow::ensure!(!paths.is_empty(), "explicit paths required");
         let tx = self.write()?;
         let root = source.commit(head)?.snapshot;
@@ -55,6 +57,7 @@ impl Repo {
     }
     /// Only the selected body is required at the source. The local index is authoritative.
     pub fn fetch_body(&self, source: &Repo, head: &str, path: &str) -> Result<()> {
+        source.require_source()?;
         let f = self
             .lookup(&self.commit(head)?.snapshot, path)?
             .context("absent")?;

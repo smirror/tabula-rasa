@@ -21,6 +21,7 @@ mod identity;
 #[cfg(feature = "model-lab")]
 #[doc(hidden)]
 pub mod model_lab;
+pub mod retention;
 mod retry;
 pub use diff::{ContentDelta, PathDelta, WorkState, WorkStatus};
 pub use discovery::Discovery;

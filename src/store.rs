@@ -147,23 +147,47 @@ impl Prepared {
 impl Repo {
     /// Create a store capable of receiving managed submissions later.
     pub fn init(path: impl AsRef<Path>) -> Result<Self> {
-        Self::create(path.as_ref(), true)
+        Self::create(path.as_ref(), true, false)
     }
 
     /// A worker can fetch and record locally, but cannot issue a hub policy.
     /// Never reconstruct an admission ledger from the commits it contains.
     pub fn init_terminal(path: impl AsRef<Path>) -> Result<Self> {
-        Self::create(path.as_ref(), false)
+        Self::create(path.as_ref(), false, false)
     }
 
-    fn create(path: &Path, track_delivery: bool) -> Result<Self> {
-        kv::publish(path, |stage| {
+    /// New isolated terminal only. No migration or in-place enrollment.
+    pub fn init_offline(path: impl AsRef<Path>) -> Result<Self> {
+        Self::create(
+            &crate::workspace::fresh_destination(path.as_ref())?,
+            false,
+            true,
+        )
+    }
+
+    pub fn require_source(&self) -> Result<()> {
+        ensure!(
+            !self.db.offline(),
+            "offline terminals cannot serve as sources"
+        );
+        Ok(())
+    }
+
+    fn create(path: &Path, track_delivery: bool, offline: bool) -> Result<Self> {
+        kv::publish_store(path, offline, |stage| {
             let mut random = [0; 16];
             getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("actor: {e}"))?;
             let actor = format!("{:032x}", u128::from_be_bytes(random));
             let repo = Self::load(Db::create(stage)?, actor);
             let tx = repo.write()?;
-            tx.put("meta", &["format"], &3u64)?;
+            tx.put(
+                "meta",
+                &["format"],
+                &if offline { kv::OFFLINE_VERSION } else { 3 },
+            )?;
+            if offline {
+                repo.initialize_ledger()?;
+            }
             tx.put("meta", &["actor"], &repo.actor)?;
             tx.put("meta", &["delivery"], &track_delivery)?;
             for key in ["epoch", "bound", "submission_seq"] {
@@ -193,7 +217,7 @@ impl Repo {
         })?;
         Self::open(path)
     }
-    fn load(db: Db, actor: Id) -> Self {
+    pub(crate) fn load(db: Db, actor: Id) -> Self {
         Self {
             hub_guard: Cell::new(None),
             hub_principal: std::cell::OnceCell::new(),

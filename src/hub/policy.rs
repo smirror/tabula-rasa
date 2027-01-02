@@ -58,6 +58,7 @@ impl Policy {
 impl Repo {
     /// Local administration only. Even identical policies start new revisions.
     pub fn set_policy(&self, policy: &Policy) -> Result<i64> {
+        self.require_source()?;
         ensure!(self.hub_guard.get().is_none(), "local administration only");
         policy.validate()?;
         let data = serde_json::to_string(policy)?;
@@ -106,6 +107,7 @@ pub struct Session {
 
 impl Session {
     pub fn open(repo: &Repo, leaf: &str) -> Result<Self> {
+        repo.require_source()?;
         ensure!(
             repo.hub_guard.get().is_none(),
             "hub connection already bound"

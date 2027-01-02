@@ -22,6 +22,7 @@ impl Repo {
     /// Serve one RPC per connection on a loopback-only listener. The hub
     /// policy, not `keys.peer`, selects authorized client leaves.
     pub fn serve_hub(db: &Path, listener: &TcpListener, keys: &Credentials) -> Result<()> {
+        Repo::open(db)?.require_source()?;
         ensure!(
             listener.local_addr()?.ip().is_loopback(),
             "loopback required"
