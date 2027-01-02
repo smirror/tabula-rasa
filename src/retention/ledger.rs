@@ -77,7 +77,7 @@ impl Repo {
 
     pub(super) fn terminal(&self) -> Result<()> {
         ensure!(
-            self.db.offline() && self.hub_guard.get().is_none(),
+            self.db.offline() && self.session().is_none(),
             "requires an explicitly enabled local offline terminal"
         );
         self.db.check_format(true)
@@ -197,7 +197,7 @@ impl Repo {
         short(name)?;
         source.require_source()?;
         ensure!(
-            source.actor != self.actor && source.hub_guard.get().is_none(),
+            source.actor != self.actor && source.session().is_none(),
             "independent local source required"
         );
         let tx = self.write()?;

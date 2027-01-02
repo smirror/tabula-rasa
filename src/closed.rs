@@ -3,33 +3,16 @@
 #[cfg(test)]
 use crate::integrate::VERIFIED;
 use crate::{
-    File, Id, Repo, Verification, check_path,
+    File, Id, Repo, Rule, Verification, check_path,
     store::{BLOB, digest},
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 // No successful Command can have a NUL in its executable name. Bump this
 // marker whenever the engine's input or evaluation semantics change.
 const ENGINE: &str = "\0tabula:closed:v1";
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Rule {
-    /// All required, enumerated and pair inputs must exist and be nonempty.
-    pub required: Vec<String>,
-    #[serde(default)]
-    pub absent: Vec<String>,
-    /// Include every file whose path starts with a prefix (e.g. "config/").
-    #[serde(default)]
-    pub prefixes: Vec<String>,
-    /// Both files are inputs. Reject simultaneous exact UTF-8 byte matches.
-    pub forbid_pair: Option<[(String, String); 2]>,
-    /// Policy and environment labels, not host environment variables.
-    pub version: String,
-    pub environment: String,
-}
 
 #[derive(Debug, Serialize)]
 pub struct Checked {
@@ -139,14 +122,9 @@ impl Repo {
 
     // Only the optional cache may be unavailable. The current candidate and
     // every one of its inputs must already have been read successfully.
-    fn reuse_source(
-        &self,
-        prior: &str,
-        next: &Verification,
-        session: Option<&crate::hub::Session>,
-    ) -> Option<Verification> {
-        let (candidate, old) = if session.is_some() {
-            let (c, v) = self.proof_evidence(session, "reuse", prior).ok()?;
+    fn reuse_source(&self, prior: &str, next: &Verification) -> Option<Verification> {
+        let (candidate, old) = if self.session().is_some() {
+            let (c, v) = self.proof_evidence("reuse", prior).ok()?;
             (Some(c), v)
         } else {
             (None, self.verification(prior).ok()?)
@@ -212,7 +190,8 @@ impl Repo {
     /// A prior proof is a hint, never a substitute for reading this snapshot.
     /// Only the first attempt on another candidate can skip pure evaluation.
     pub fn verify_rule(&self, id: &str, rule: &Rule, prior: Option<&str>) -> Result<Checked> {
-        self.verify_rule_with(id, rule, prior, None)
+        ensure!(self.session().is_none(), "local verification only");
+        self.verify_rule_with(id, rule, prior, |_, _, _| Ok(()))
     }
 
     pub(crate) fn verify_rule_with(
@@ -220,12 +199,12 @@ impl Repo {
         id: &str,
         rule: &Rule,
         prior: Option<&str>,
-        session: Option<&crate::hub::Session>,
+        register: impl FnOnce(&crate::kv::Transaction<'_>, &str, i64) -> Result<()>,
     ) -> Result<Checked> {
         let epoch = self.epoch()?;
-        let (attempt, candidate) = self.begin_verification(id, session)?;
+        let (attempt, candidate) = self.begin_verification(id)?;
         #[cfg(feature = "hub-trials")]
-        if self.hub_guard.get().is_some() {
+        if self.session().is_some() {
             crate::hub::trials::gate("during-check");
         }
         let (snapshot, inputs, evidence) = self.observe_rule(&candidate.head, rule, |path| {
@@ -244,24 +223,31 @@ impl Repo {
             ],
         };
 
+        // Pause before taking the final writer so a competing check or gap
+        // observation can still invalidate this attempt, including on reuse.
+        let writer = || {
+            #[cfg(feature = "hub-trials")]
+            if self.session().is_some() {
+                crate::hub::trials::gate("before-register-proof");
+            }
+            self.write()
+        };
         let save = |tx: crate::kv::Transaction<'_>, reused| -> Result<Checked> {
             self.check_epoch(epoch)?;
-            self.check_attempt(id, attempt)?;
-            self.require_intact_attempt(id, attempt)?;
             let proof = self.save_verification(&check)?;
+            register(&tx, &proof, attempt)?;
             tx.commit()?;
             Ok(Checked { proof, reused })
         };
         // A previous attempt here may have failed or crashed. Always evaluate
         // retries, even if another candidate has exactly matching evidence.
         if attempt == 1
-            && let Some(old) = prior.and_then(|p| self.reuse_source(p, &check, session))
+            && let Some(old) = prior.and_then(|p| self.reuse_source(p, &check))
         {
-            let tx = self.write()?;
-            if self.check_attempt(&old.candidate, old.attempt).is_ok()
-                && self
-                    .require_intact_attempt(&old.candidate, old.attempt)
-                    .is_ok()
+            let tx = writer()?;
+            if self
+                .require_valid_attempt(&old.candidate, old.attempt)
+                .is_ok()
             {
                 return save(tx, true);
             }
@@ -269,13 +255,13 @@ impl Repo {
         if let Err(error) = rule.evaluate(&check.inputs, &evidence) {
             if !candidate.submissions.is_empty() {
                 self.note_failure(id, attempt, &check.inputs, &check.absent)?;
-                if self.hub_guard.get().is_some() {
+                if self.session().is_some() {
                     self.remember_rejection(id, attempt, &candidate, &check)?;
                 }
             }
             return Err(error.context("verification failed"));
         }
-        save(self.write()?, false)
+        save(writer()?, false)
     }
 }
 

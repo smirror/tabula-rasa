@@ -1,23 +1,15 @@
 //! Local policy for main. Current membership and permanent leaf ownership
 //! are distinct: removing a leaf revokes access, not its reservation.
-use crate::{Repo, Rule, check_path};
+#[cfg(test)]
+use crate::Rule;
+use crate::authority::Binding;
+pub use crate::authority::{Member, Policy};
+use crate::{Repo, check_path};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Policy {
-    pub rule: Rule,
-    pub members: BTreeMap<String, Member>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Member {
-    pub leaves: Vec<String>,
-    pub grants: Vec<String>,
-}
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 pub fn short(s: &str) -> Result<()> {
     ensure!(s.len() <= 64 && !s.contains('/'), "invalid short name");
@@ -59,7 +51,7 @@ impl Repo {
     /// Local administration only. Even identical policies start new revisions.
     pub fn set_policy(&self, policy: &Policy) -> Result<i64> {
         self.require_source()?;
-        ensure!(self.hub_guard.get().is_none(), "local administration only");
+        ensure!(self.session().is_none(), "local administration only");
         policy.validate()?;
         let data = serde_json::to_string(policy)?;
         let tx = self.write()?;
@@ -90,28 +82,18 @@ impl Repo {
     }
 }
 
-/// Called after acquiring the write lock. The mapping and all grants are
-/// immutable for this revision, even if the policy later reverts byte for byte.
-pub(crate) fn check_revision(repo: &Repo, revision: i64) -> Result<()> {
-    let (current, _): (i64, String) = repo.db.required("hub_policy", &["main"])?;
-    ensure!(current == revision, "hub policy changed");
-    Ok(())
-}
-
+/// Public fields are snapshots for callers, not authorization inputs.
 pub struct Session {
     pub principal: String,
     pub revision: i64,
     pub policy: Policy,
-    connection: [u8; 16],
+    binding: Arc<Binding>,
 }
 
 impl Session {
     pub fn open(repo: &Repo, leaf: &str) -> Result<Self> {
         repo.require_source()?;
-        ensure!(
-            repo.hub_guard.get().is_none(),
-            "hub connection already bound"
-        );
+        ensure!(repo.session().is_none(), "hub connection already bound");
         let tx = repo.db.unchecked_transaction()?;
         let principal: String = tx.required("hub_leaves", &[leaf])?;
         let (revision, data): (i64, String) = tx.required("hub_policy", &["main"])?;
@@ -125,54 +107,64 @@ impl Session {
                 .is_some_and(|m| m.leaves.iter().any(|l| l == leaf)),
             "inactive peer fingerprint"
         );
-        // Two different connections can have the same revision. Bind the
-        // session to this connection only, without persisting a session ID.
-        let mut connection = [0; 16];
-        getrandom::fill(&mut connection).map_err(|e| anyhow::anyhow!("session token: {e}"))?;
-        let can_submit = policy.members[&principal]
-            .grants
-            .iter()
-            .any(|g| g == "submit");
+        // Allocation identity distinguishes even two handles for the same
+        // principal and revision. Dropping the facade never unbinds the Db.
+        let binding = Arc::new(Binding {
+            principal: principal.clone(),
+            revision,
+            policy: policy.clone(),
+        });
         ensure!(
-            repo.hub_principal
-                .set((principal.clone(), can_submit))
-                .is_ok(),
-            "principal already bound"
+            repo.db.session.set(Arc::clone(&binding)).is_ok(),
+            "hub connection already bound"
         );
-        repo.db.session.set(Some((connection, revision)));
-        repo.hub_guard.set(Some(revision));
         Ok(Self {
             principal,
             revision,
             policy,
-            connection,
+            binding,
         })
     }
 
     pub fn current(&self, repo: &Repo) -> Result<()> {
+        let binding = repo.managed_session()?;
         ensure!(
-            repo.hub_guard.get() == Some(self.revision),
+            std::ptr::eq(binding, self.binding.as_ref())
+                && self.revision == binding.revision
+                && self.principal == binding.principal
+                && self.policy == binding.policy,
             "wrong hub connection"
         );
-        ensure!(
-            repo.db.session.get() == Some((self.connection, self.revision)),
-            "wrong hub connection"
-        );
-        check_revision(repo, self.revision)
+        binding.check_revision(repo)
     }
 
     pub fn require(&self, grant: &str) -> Result<()> {
+        self.binding.require(grant)
+    }
+
+    pub fn allows(&self, principal: &str, grant: &str) -> bool {
+        self.binding.allows(principal, grant)
+    }
+
+    pub fn key(&self, request: &str) -> Result<String> {
+        self.binding.key(request)
+    }
+}
+
+impl Binding {
+    // Rechecked under the writer even if a policy reverts byte for byte.
+    pub(crate) fn check_revision(&self, repo: &Repo) -> Result<()> {
+        let (current, _): (i64, String) = repo.db.required("hub_policy", &["main"])?;
+        ensure!(current == self.revision, "hub policy changed");
+        Ok(())
+    }
+
+    pub(crate) fn require(&self, grant: &str) -> Result<()> {
         ensure!(self.allows(&self.principal, grant), "hub grant denied");
         Ok(())
     }
 
-    pub fn allows(&self, principal: &str, grant: &str) -> bool {
-        self.policy.members.get(principal).is_some_and(|member| {
-            !member.leaves.is_empty() && member.grants.iter().any(|g| g == grant)
-        })
-    }
-
-    pub fn key(&self, request: &str) -> Result<String> {
+    pub(super) fn key(&self, request: &str) -> Result<String> {
         short(&self.principal)?;
         short(request)?;
         Ok(format!("hub/{}/{request}", self.principal))

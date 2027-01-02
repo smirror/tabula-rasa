@@ -405,7 +405,7 @@ impl Repo {
     /// Return either a fresh merge using an exact prior answer or a local
     /// ticket with only the disputed data. No decision crosses a store boundary.
     pub(crate) fn review(&self, mut ticket: Ticket, automatic: &Answer) -> Result<Review> {
-        if self.hub_guard.get().is_some() {
+        if self.session().is_some() {
             return self.review_managed(ticket, automatic);
         }
         let tx = self.write()?;
@@ -533,6 +533,7 @@ impl Repo {
         } else if checks.insert(inputs) {
             tx.put("failed_checks", &[id], &checks)?;
         }
+        self.record_local_failure(id)?;
         tx.commit()?;
         Ok(())
     }

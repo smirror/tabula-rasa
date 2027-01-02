@@ -61,7 +61,6 @@ impl Metadata {
             );
             self.objects.insert(id.into(), (kind, body));
         } else {
-            #[cfg(feature = "hub-trials")]
             repo.prepare.count(|c| c.metadata_hits += 1);
         }
         let (saved, raw) = &self.objects[id];

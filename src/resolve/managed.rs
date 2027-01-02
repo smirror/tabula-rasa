@@ -180,7 +180,7 @@ impl Repo {
     // pending prerequisite also changes the target generation.
     fn lock_decisions(&self, ticket: &Ticket, epoch: i64) -> Result<Transaction<'_>> {
         ensure!(
-            self.hub_guard.get().is_some() && ticket.target == "main",
+            self.session().is_some() && ticket.target == "main",
             "unmanaged ticket"
         );
         let tx = self.write()?;
@@ -200,7 +200,7 @@ impl Repo {
         automatic: &Answer,
     ) -> Result<Id> {
         let scope = Presentation::Scoped {
-            revision: self.hub_guard.get().context("unmanaged ticket")?,
+            revision: self.session().context("unmanaged ticket")?.revision,
             groups: groups
                 .iter()
                 .map(|(key, paths)| (key.clone(), paths.keys().cloned().collect()))
@@ -258,7 +258,7 @@ impl Repo {
         ensure!(ticket.item.request == request, "wrong receipt");
         if let Presentation::Scoped { revision, .. } = &presentation {
             ensure!(
-                self.hub_guard.get() == Some(*revision),
+                self.session().is_some_and(|s| s.revision == *revision),
                 "stale ticket revision"
             );
         }
@@ -313,7 +313,6 @@ impl Repo {
 
     fn group_answer(&self, key: &str, group: &Group) -> Result<Option<Patch>> {
         let Some(id) = self.decision_id(key)? else {
-            #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.group_misses += 1);
             return Ok(None);
         };
@@ -331,7 +330,6 @@ impl Repo {
                     .map_err(|e| crate::gap::Missing::decision(e, Some(path)))?;
             }
         }
-        #[cfg(feature = "hub-trials")]
         self.prepare.count(|c| c.group_hits += 1);
         Ok(Some(patch))
     }
@@ -350,7 +348,6 @@ impl Repo {
             for (key, group) in &groups {
                 match self.group_answer(key, group) {
                     Err(e) if e.is::<crate::gap::Missing>() => {
-                        #[cfg(feature = "hub-trials")]
                         self.prepare.count(|c| c.missing_object += 1);
                         // An independent advance may have invalidated the
                         // original ticket without changing this group's key.
@@ -363,7 +360,6 @@ impl Repo {
                 }
             }
         } else {
-            #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.reuse_denied += 1);
         }
         if ticket.plan.paths.keys().eq(answered.keys()) {
@@ -505,10 +501,10 @@ fn independent_path_and_move_into_a_directory_are_separate_decisions() -> Result
         members: BTreeMap::from([("a".into(), member)]),
     })?;
     let hub = Repo::open(&path)?;
-    let session = Session::open(&hub, &leaf)?;
+    Session::open(&hub, &leaf)?;
     let request = "hub/a/job";
     hub.submit("main", &right.head, request, &[])?;
-    let prepare = || hub.managed_batch(&session, 1);
+    let prepare = || hub.managed_batch(1);
     let issue = prepare()?.details.remove(request).unwrap();
     let ticket = &issue.id;
     let keys = hub.decision_info(request, ticket)?;

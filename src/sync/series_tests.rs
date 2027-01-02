@@ -31,6 +31,56 @@ fn compatibility_series_requires_lossless_encoding() -> Result<()> {
 }
 
 #[test]
+fn interrupted_push_keeps_only_verified_bodies_and_releases_writer() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = Repo::init(tmp.path().join("source"))?;
+    let path = tmp.path().join("hub");
+    let hub = Repo::init(&path)?;
+    let other = Repo::open(&path)?;
+    other.db.refuse_contention();
+    let base = source.tip("work")?.head;
+    let files = (0..8)
+        .map(|i| {
+            let name = format!("file{i}");
+            Change::Put(name.clone(), File::plain(name.into_bytes()))
+        })
+        .collect();
+    let plan = source.confirm("work", files)?;
+    let head = source
+        .record(&plan, &[], "edit", "eight", |p| {
+            Ok(File::plain(p.as_bytes().to_vec()))
+        })?
+        .head;
+    let mut calls = 0;
+    let result = hub.receive_series(
+        Delivery {
+            sender: &source.actor,
+            base: &base,
+            head: &head,
+            request: "push",
+            max_blobs: None,
+        },
+        || source.describe_series(&base, &head),
+        |id| {
+            other.write()?.commit()?;
+            calls += 1;
+            ensure!(calls != 6, "interrupted");
+            source.get(BLOB, id)
+        },
+    );
+    assert_eq!(result.unwrap_err().root_cause().to_string(), "interrupted");
+    assert!(hub.commit(&head).is_err());
+    drop(other);
+    drop(hub);
+    let hub = Repo::open(&path)?;
+    let retry = hub.sync_since(&source, &base, &head, "push", None)?;
+    assert!(retry.complete && !retry.replay);
+    assert_eq!(retry.blobs, 3);
+    hub.audit_full(&head)?;
+    Ok(())
+}
+
+#[test]
 fn admission_crash_and_lost_response() -> Result<()> {
     if let Some(root) = std::env::var_os("P9_SERIES_CHILD") {
         let root = std::path::Path::new(&root);

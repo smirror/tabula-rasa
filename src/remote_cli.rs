@@ -129,52 +129,8 @@ pub enum Action {
         #[command(subcommand)]
         call: Call,
     },
-    /// Fetch only the metadata proving a file identity.
-    Identity { head: String, path: String },
-    /// Fetch selected path proofs and bodies only.
-    Fetch {
-        head: String,
-        #[arg(required = true)]
-        paths: Vec<String>,
-    },
-    /// Receive full history, resuming by verified object address.
-    Pull {
-        head: String,
-        request: String,
-        #[arg(long)]
-        limit: Option<usize>,
-    },
-    /// Transfer sparse work after a shared base, without submission.
-    Push {
-        base: String,
-        head: String,
-        request: String,
-        #[arg(long)]
-        limit: Option<usize>,
-    },
-    /// Queue a received version; separate from push and adoption.
-    Submit {
-        target: String,
-        head: String,
-        request: String,
-    },
-    /// Withdraw an unpublished submission.
-    Withdraw { target: String, request: String },
-    /// Retire the old receipt and queue a new version atomically.
-    Replace {
-        target: String,
-        request: String,
-        new_request: String,
-        head: String,
-    },
-    /// Queue the inverse of an adopted submission for normal review.
-    Revert {
-        target: String,
-        request: String,
-        new_request: String,
-    },
-    /// Query a receipt, including withdrawal or replacement.
-    Receipt { target: String, request: String },
+    #[command(flatten)]
+    Other(Remote),
 }
 impl Network {
     pub fn run(self, repo: &Repo, db: &Path) -> Result<()> {
@@ -238,59 +194,79 @@ impl Action {
             Action::Hub { call } => Remote::Hub {
                 call: serde_json::to_value(call)?,
             },
-            Action::Identity { head, path } => Remote::Identity { head, path },
-            Action::Fetch { head, paths } => Remote::Fetch { head, paths },
-            Action::Pull {
-                head,
-                request,
-                limit,
-            } => Remote::Pull {
-                head,
-                request,
-                limit,
-            },
-            Action::Push {
-                base,
-                head,
-                request,
-                limit,
-            } => Remote::Push {
-                base,
-                head,
-                request,
-                limit,
-            },
-            Action::Withdraw { target, request } => Remote::Withdraw { target, request },
-            Action::Replace {
-                target,
-                request,
-                new_request,
-                head,
-            } => Remote::Replace {
-                target,
-                request,
-                new_request,
-                head,
-            },
-            Action::Revert {
-                target,
-                request,
-                new_request,
-            } => Remote::Revert {
-                target,
-                request,
-                new_request,
-            },
-            Action::Receipt { target, request } => Remote::Receipt { target, request },
-            Action::Submit {
-                target,
-                head,
-                request,
-            } => Remote::Submit {
-                target,
-                head,
-                request,
-            },
+            Action::Other(operation) => operation,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{Command, FromArgMatches};
+    use serde_json::json;
+
+    fn parse(args: &str) -> Result<Remote> {
+        let matches = Action::augment_subcommands(Command::new("remote"))
+            .try_get_matches_from(args.split_whitespace())?;
+        Action::from_arg_matches(&matches)?.operation()
+    }
+
+    #[test]
+    fn remote_actions_keep_cli_order_and_wire_shape() {
+        for (args, expected) in [
+            ("remote hub tip", json!({"Hub":{"call":{"op":"tip"}}})),
+            (
+                "remote identity h p",
+                json!({"Identity":{"head":"h","path":"p"}}),
+            ),
+            (
+                "remote fetch h a b",
+                json!({"Fetch":{"head":"h","paths":["a","b"]}}),
+            ),
+            (
+                "remote pull h r",
+                json!({"Pull":{"head":"h","request":"r","limit":null}}),
+            ),
+            (
+                "remote pull h r --limit 2",
+                json!({"Pull":{"head":"h","request":"r","limit":2}}),
+            ),
+            (
+                "remote push b h r --limit 3",
+                json!({"Push":{"base":"b","head":"h","request":"r","limit":3}}),
+            ),
+            (
+                "remote submit t h r",
+                json!({"Submit":{"target":"t","head":"h","request":"r"}}),
+            ),
+            (
+                "remote withdraw t r",
+                json!({"Withdraw":{"target":"t","request":"r"}}),
+            ),
+            (
+                "remote replace t r n h",
+                json!({"Replace":{"target":"t","request":"r","new_request":"n","head":"h"}}),
+            ),
+            (
+                "remote revert t r n",
+                json!({"Revert":{"target":"t","request":"r","new_request":"n"}}),
+            ),
+            (
+                "remote receipt t r",
+                json!({"Receipt":{"target":"t","request":"r"}}),
+            ),
+        ] {
+            let operation = parse(args).unwrap();
+            assert_eq!(serde_json::to_value(operation).unwrap(), expected, "{args}");
+        }
+    }
+
+    #[test]
+    fn remote_requires_paths_named_limits_and_typed_hub_calls() {
+        assert!(parse("remote fetch h").is_err());
+        assert!(parse("remote pull h r 3").is_err());
+        assert!(parse("remote push b h r 3").is_err());
+        assert!(parse(r#"remote hub {"op":"tip"}"#).is_err());
+        assert!(parse("remote other identity h p").is_err());
     }
 }

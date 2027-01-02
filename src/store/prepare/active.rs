@@ -1,47 +1,8 @@
 //! One synchronous prepare RPC per connection. Charge only the innermost
 //! scope, including on early return. No clock or map lookup per object.
-use serde::Serialize;
+use super::Counts;
 use serde_json::Value;
 use std::{cell::RefCell, time::Instant};
-
-#[derive(Default, Serialize)]
-pub(crate) struct Counts {
-    calls: u64,
-    ns: u64,
-    commit_reads: u64,
-    node_reads: u64,
-    blob_reads: u64,
-    rewrite_reads: u64,
-    decision_reads: u64,
-    candidate_reads: u64,
-    other_reads: u64,
-    pub rows: usize,
-    pub authorized: usize,
-    pub dependencies: usize,
-    pub waiting: usize,
-    pub deferred: usize,
-    pub included: usize,
-    pub fast_forward: usize,
-    pub already_included: usize,
-    pub no_base: usize,
-    pub ancestry_hits: usize,
-    pub capacity_clears: usize,
-    pub epoch_clears: usize,
-    pub visited: usize,
-    pub graph_walks: usize,
-    pub graph_visited: usize,
-    pub intent_hits: usize,
-    pub intent_misses: usize,
-    pub metadata_hits: usize,
-    pub index_hits: usize,
-    pub index_misses: usize,
-    pub group_hits: usize,
-    pub group_misses: usize,
-    pub missing_object: usize,
-    pub reuse_denied: usize,
-    pub reused: usize,
-    pub pending: usize,
-}
 
 struct Run {
     phases: Vec<(&'static str, Counts)>,
@@ -74,7 +35,7 @@ impl Drop for Scope<'_> {
 }
 
 impl Detail {
-    pub(super) fn start(&self, since: Instant) {
+    pub(crate) fn start(&self, since: Instant) {
         let other = Counts {
             calls: 1,
             ..Counts::default()
@@ -126,7 +87,7 @@ impl Detail {
         });
     }
 
-    pub(super) fn finish(&self, end: Instant) -> Option<Value> {
+    pub(crate) fn finish(&self, end: Instant) -> Option<Value> {
         let mut run = self.0.take()?;
         run.switch(0, end);
         let mut out = serde_json::Map::new();
@@ -139,4 +100,24 @@ impl Detail {
         }
         Some(Value::Object(out))
     }
+}
+
+#[test]
+fn nested_scopes_charge_only_the_innermost_phase() {
+    let detail = Detail::default();
+    detail.start(Instant::now());
+    let tickets = detail.phase("tickets");
+    {
+        let _auth = detail.phase("authorization");
+        detail.read(crate::store::COMMIT);
+    }
+    detail.count(|c| c.rows += 1);
+    drop(tickets);
+    detail.read(crate::store::NODE);
+    let phases = detail.finish(Instant::now()).unwrap();
+    assert_eq!(phases["authorization"]["commit_reads"], 1);
+    assert!(phases["tickets"].get("commit_reads").is_none());
+    assert_eq!(phases["tickets"]["rows"], 1);
+    assert_eq!(phases["other"]["node_reads"], 1);
+    assert!(detail.phase("tickets").is_none());
 }

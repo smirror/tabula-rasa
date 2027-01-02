@@ -38,11 +38,70 @@ fn reformatted_receipt_survives_reopen_replay_and_adoption() -> Result<()> {
     let checked = r.verify_rule(&batch.candidate.unwrap(), &Rule::nonempty("check"), None)?;
     let tip = r.adopt(&checked.proof, "publish")?;
     assert_eq!(r.tip("main")?, tip);
+    let (stored, marker, seq) = r.db.required::<Receipt>("submissions", &key)?;
+    assert_eq!(marker, Some(serde_json::to_string(&tip)?));
     assert_eq!(r.submit("main", &source, "entry", &[])?.adopted, Some(tip));
-    let (stored, _, seq) = r.db.required::<Receipt>("submissions", &key)?;
     assert_eq!((stored, seq), (receipt.0, sequence));
     assert_eq!(r.db.scan::<Receipt>("submissions", &["main"])?.len(), 1);
     assert!(r.pending("main")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn inverse_guard_keeps_pending_index_until_withdrawal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let r = Repo::init(dir.path().join("repo"))?;
+    r.enable_cancellation()?;
+    let source = record_check(&r, "one")?;
+    r.submit("main", &source, "entry", &[])?;
+    let candidate = r.batch("main", 1)?.candidate.unwrap();
+    let checked = r.verify_rule(&candidate, &Rule::nonempty("check"), None)?;
+    r.adopt(&checked.proof, "publish")?;
+    let undo = r.revert("main", "entry", "undo")?;
+    let key = ["main", "undo"];
+    let (payload, marker, seq) = r.db.required::<Receipt>("submissions", &key)?;
+    assert_eq!(payload, serde_json::to_string(&undo.submission)?);
+    let Some(Publication::Guarded { inverse }) = publication(marker.as_deref())? else {
+        panic!("missing inverse guard");
+    };
+    assert_eq!(marker, Some(format!(r#"{{"inverse":"{inverse}"}}"#)));
+    assert_eq!(r.db.required::<i64>("pending_submissions", &key)?, seq);
+    assert_eq!(r.status("main", "undo")?, Some(undo));
+
+    r.withdraw("main", "undo")?;
+    assert_eq!(
+        r.db.required::<Receipt>("submissions", &key)?,
+        (payload, Some(r#"{"retired":"withdrawn"}"#.into()), seq)
+    );
+    assert!(!r.db.contains("pending_submissions", &key)?);
+    Ok(())
+}
+
+#[test]
+fn invalid_markers_cannot_be_overwritten_through_a_pending_index() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let r = Repo::init(dir.path().join("repo"))?;
+    r.enable_cancellation()?;
+    let source = record_check(&r, "one")?;
+    let entry = r.submit("main", &source, "entry", &[])?;
+    let key = ["main", "entry"];
+    let mut row = r.db.required::<Receipt>("submissions", &key)?;
+    assert_eq!(row.1, None);
+    for bad in [
+        r#"{"retired":"withdrawn","inverse":"unknown"}"#,
+        r#"{"retired":{"replaced":{"request":"entry"}}}"#,
+        r#"{"inverse":"unbound"}"#,
+        r#"{"head":"invalid","generation":-1}"#,
+        r#"{"future":true}"#,
+    ] {
+        row.1 = Some(bad.into());
+        r.db.put("submissions", &key, &row)?;
+        assert!(r.status("main", "entry").is_err());
+        assert!(r.pending_receipt("main", &entry.submission).is_err());
+        assert!(r.withdraw("main", "entry").is_err());
+        assert_eq!(r.db.required::<Receipt>("submissions", &key)?, row);
+        assert_eq!(r.db.required::<i64>("pending_submissions", &key)?, row.2);
+    }
     Ok(())
 }
 

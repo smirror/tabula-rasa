@@ -155,7 +155,6 @@ fn intent(task: &str, expected: &Tip, edit: &Edit) -> Result<Id> {
 
 impl Repo {
     pub(crate) fn relations(&self) -> Result<Vec<(Id, Rewrite)>> {
-        #[cfg(feature = "hub-trials")]
         let _phase = self.prepare.phase("rewrites");
         let mut ids = self.db.object_ids(Some(REWRITE))?;
         ids.sort_unstable();

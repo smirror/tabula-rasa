@@ -46,38 +46,40 @@ pub struct Credentials {
     pub peer: PathBuf,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, clap::Subcommand)]
 #[serde(deny_unknown_fields)]
 pub enum Remote {
-    Identity {
-        head: Id,
-        path: String,
-    },
+    /// Fetch only the metadata proving a file identity.
+    Identity { head: Id, path: String },
+    /// Fetch selected path proofs and bodies only.
     Fetch {
         head: Id,
+        #[arg(required = true)]
         paths: Vec<String>,
     },
+    /// Receive full history, resuming by verified object address.
     Pull {
         head: Id,
         request: String,
+        #[arg(long)]
         limit: Option<usize>,
     },
+    /// Transfer sparse work after a shared base, without submission.
     Push {
         base: Id,
         head: Id,
         request: String,
+        #[arg(long)]
         limit: Option<usize>,
     },
+    /// Queue a received version; separate from push and adoption.
     Submit {
         target: String,
         head: Id,
         request: String,
     },
     /// Withdraw an unpublished submission.
-    Withdraw {
-        target: String,
-        request: String,
-    },
+    Withdraw { target: String, request: String },
     /// Retire the old receipt and queue a new version atomically.
     Replace {
         target: String,
@@ -92,13 +94,10 @@ pub enum Remote {
         new_request: String,
     },
     /// Query a receipt, including withdrawal or replacement.
-    Receipt {
-        target: String,
-        request: String,
-    },
-    Hub {
-        call: Value,
-    },
+    Receipt { target: String, request: String },
+    // The CLI parses a typed hub::Call instead of accepting arbitrary JSON.
+    #[command(skip)]
+    Hub { call: Value },
 }
 
 #[derive(Serialize, Deserialize)]

@@ -1,7 +1,6 @@
 //! Instrumented trial binaries only. Never select a gate from a wire request.
 #[path = "../../examples/common/meters.rs"]
 mod meters;
-pub(crate) mod prepare;
 use crate::Repo;
 use meters::cpu_ns;
 use std::{

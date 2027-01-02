@@ -11,7 +11,7 @@ impl Repo {
     /// the source are always rechecked against the requested immutable ID.
     pub fn fetch_scope(&self, source: &Repo, head: &str, scope: &Scope) -> Result<Inventory> {
         ensure!(
-            source.hub_guard.get().is_none() && self.hub_guard.get().is_none(),
+            source.session().is_none() && self.session().is_none(),
             "local handles required"
         );
         source.require_source()?;

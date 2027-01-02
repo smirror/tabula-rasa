@@ -8,6 +8,36 @@ fn save(r: &Repo, key: &str, x: u8) -> Result<Tip> {
 }
 
 #[test]
+fn unrelated_amend_preserves_only_ordinary_certificates() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let r = Repo::init(dir.path().join("db"))?;
+    let old = save(&r, "first", 1)?;
+    let original = save(&r, "second", 2)?;
+    r.require_complete(&original.head)?;
+    let amended = r.rewrite(
+        "work",
+        &original,
+        "edit",
+        crate::Edit::Amend {
+            message: "side branch".into(),
+            draft: None,
+        },
+    )?;
+    r.take_stats();
+    r.require_complete(&original.head)?;
+    assert_eq!(r.take_stats().commit_reads, 0);
+    r.require_complete(&amended.head)?;
+    assert!(!r.certified(r.epoch()?, &amended.head, crate::store::COMMIT, "")?);
+    let next = save(&r, "child", 3)?;
+    r.require_complete(&next.head)?;
+    assert!(!r.certified(r.epoch()?, &next.head, crate::store::COMMIT, "")?);
+    assert!(r.db.remove_object(&old.head)?);
+    assert!(r.require_complete(&original.head).is_err());
+    assert!(r.require_complete(&next.head).is_err());
+    Ok(())
+}
+
+#[test]
 fn admission_checks_integrity_independently_of_the_inventory_limit() -> Result<()> {
     // Scale only the threshold. Use the real publication, export and
     // submission paths, with a previously certified parent in every case.

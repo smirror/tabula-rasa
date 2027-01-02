@@ -5,7 +5,7 @@
 #[path = "series_tests.rs"]
 mod tests;
 
-use super::MAX_TRANSFER;
+use super::{FrameBatch, MAX_TRANSFER};
 use crate::{
     Commit, Edit, Id, Origin, Repo, Rewrite,
     history::{Producers, REWRITE},
@@ -346,18 +346,31 @@ impl Repo {
         report.need_bytes =
             serde_json::to_vec(&needed.iter().map(|x| x.0).collect::<Vec<_>>())?.len();
         report.remaining = needed.len().saturating_sub(limit);
+        let mut batch = FrameBatch::default();
         for (id, (version, path)) in needed.into_iter().take(limit) {
-            let body = read(id)
-                .with_context(|| format!("supply {version}:{path} on source; retry {request}"))?;
+            let body = match read(id) {
+                Ok(body) => body,
+                Err(error) => {
+                    // Preserve verified progress across an interrupted stream.
+                    batch.flush(self)?;
+                    return Err(error).with_context(|| {
+                        format!("supply {version}:{path} on source; retry {request}")
+                    });
+                }
+            };
             report.blob_bytes += body.len();
             report.blobs += 1;
             ensure!(
                 report.blob_bytes as u64 <= MAX_TRANSFER,
                 "series payload exceeds limit"
             );
+            ensure!(body.len() <= MAX_BYTES, "oversize object");
             ensure!(crate::store::digest(BLOB, &body) == *id, "wrong body");
-            self.put(BLOB, &body)?;
+            batch.push(self, BLOB, body)?;
         }
+        // Retries after a partial delivery or a crash just before admission
+        // must not fetch the last verified bodies again.
+        batch.flush(self)?;
         if report.remaining > 0 {
             return Ok(report);
         }
@@ -377,10 +390,6 @@ impl Repo {
     ) -> Result<()> {
         let tx = self.write()?;
         self.check_epoch(epoch)?;
-        // Only the managed transport binds a sender to a principal. Record
-        // first admission atomically with the series, never an author string
-        // or a later retransmission of someone else's immutable version.
-        let managed = self.hub_guard.get().is_some() && self.tracks_delivery()?;
         let mut children = BTreeMap::<&str, Vec<&Id>>::new();
         for (id, step) in &series.steps {
             let [parent] = &step.commit.parents[..] else {
@@ -402,14 +411,8 @@ impl Repo {
                     self.patch(&snapshot, &patch)? == step.commit.snapshot,
                     "incorrect inherited paths at {id}"
                 );
-                if managed
-                    && !self.db.contains("objects", &[id])?
-                    && !self.db.contains("hub_deliveries", &[id])?
-                {
-                    self.db.insert("hub_deliveries", &[id], &Some(sender))?;
-                }
                 ensure!(
-                    self.put_json(COMMIT, &step.commit)? == *id,
+                    self.put_series_commit(&step.commit, sender)? == *id,
                     "incorrect commit {id}"
                 );
                 stack.push(id);

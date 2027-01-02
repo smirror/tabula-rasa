@@ -16,10 +16,7 @@ use std::{
     fs,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{
-        Arc, LazyLock, Mutex, MutexGuard, TryLockError, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError, Weak},
     time::{Duration, Instant},
 };
 
@@ -134,9 +131,32 @@ pub(crate) fn publish_store(
 struct Shared {
     lease: lease::Lease,
     writer: Mutex<()>,
-    fenced: AtomicBool,
 }
 static OPEN: LazyLock<Mutex<BTreeMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
+
+// Every application handle participates in the same critical section as the
+// monitor's Weak::upgrade. Otherwise the monitor can become the last owner and
+// call rocksdb_close on its detached thread during C++ static destruction.
+struct SharedHandle(Option<Arc<Shared>>);
+
+impl Deref for SharedHandle {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        self.0.as_deref().expect("live store handle")
+    }
+}
+
+impl Drop for SharedHandle {
+    fn drop(&mut self) {
+        // Consume the strong reference under OPEN, but close the last engine
+        // on this thread *outside* OPEN so unrelated stores can make progress.
+        let registry = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let last = self.0.take().and_then(Arc::into_inner);
+        drop(registry);
+        drop(last);
+    }
+}
 
 type Overlay = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 #[cfg(test)]
@@ -147,10 +167,10 @@ enum SyncFault {
     ExitAfterWal,
 }
 pub(crate) struct Db {
-    shared: Arc<Shared>,
+    shared: SharedHandle,
     pending: RefCell<Option<Overlay>>,
     changes: Cell<u64>,
-    pub(crate) session: Cell<Option<([u8; 16], i64)>>,
+    pub(crate) session: std::cell::OnceCell<Arc<crate::authority::Binding>>,
     #[cfg(test)]
     fault: RefCell<Option<(String, usize)>>,
     #[cfg(test)]
@@ -226,9 +246,9 @@ impl Transaction<'_> {
         }
         // Even an implicit single-object transaction must recheck the grant.
         // Read the durable policy (not this batch) while still holding the gate.
-        if let Some((_, revision)) = self.session.get() {
+        if let Some(binding) = self.session.get() {
             let (current, _): (i64, String) = self.required("hub_policy", &["main"])?;
-            ensure!(current == revision, "hub policy changed");
+            ensure!(current == binding.revision, "hub policy changed");
         }
         let mut batch = WriteBatch::default();
         for (key, value) in pending {
@@ -242,11 +262,13 @@ impl Transaction<'_> {
         options.disable_wal(false);
         options.set_sync(true);
         self.shared.lease.check_path()?;
-        let mut engine = self.shared.lease.acquire()?;
+        let engine = self.shared.lease.acquire()?;
         let token = self.shared.lease.legacy_token(&engine, &mut batch)?;
         let write = || -> Result<u64> {
             let last = recovery::append(&engine, engine.last(), &mut batch)?;
             engine.write_opt(batch, &options)?;
+            #[cfg(test)]
+            tests::after_wal();
             Ok(last)
         };
         #[cfg(not(test))]
@@ -260,12 +282,11 @@ impl Transaction<'_> {
             }
             None => write(),
         };
-        if let Err(e) =
-            result.and_then(|last| self.shared.lease.acknowledge(&mut engine, token, last))
+        if let Err(e) = result.and_then(|last| self.shared.lease.acknowledge(&engine, token, last))
         {
             // The batch may have reached the WAL. No handle may acknowledge a
             // replay until the last handle closes and recovery succeeds.
-            self.shared.fenced.store(true, Ordering::Release);
+            self.shared.lease.fence();
             return Err(e).context("uncertain WAL write; close all handles and reopen");
         }
         Ok(())
@@ -356,7 +377,6 @@ impl Db {
             Ok(Arc::new(Shared {
                 lease: lease::Lease::new(&path, create, published)?,
                 writer: Mutex::new(()),
-                fenced: AtomicBool::new(false),
             }))
         };
         let shared = if let Some(format) = published {
@@ -376,10 +396,10 @@ impl Db {
             make()?
         };
         let db = Self {
-            shared,
+            shared: SharedHandle(Some(shared)),
             pending: RefCell::default(),
             changes: Cell::default(),
-            session: Cell::default(),
+            session: std::cell::OnceCell::new(),
             #[cfg(test)]
             fault: RefCell::default(),
             #[cfg(test)]
@@ -392,11 +412,7 @@ impl Db {
         Ok(db)
     }
     fn healthy(&self) -> Result<()> {
-        ensure!(
-            !self.shared.fenced.load(Ordering::Acquire),
-            "store fenced after uncertain write; close all handles and reopen"
-        );
-        Ok(())
+        self.shared.lease.healthy()
     }
     pub(crate) fn total_changes(&self) -> u64 {
         self.changes.get()
@@ -483,7 +499,7 @@ impl Db {
         if let Some(v) = self.pending.borrow().as_ref().and_then(|p| p.get(k)) {
             return Ok(v.clone());
         }
-        let value = self.shared.lease.acquire()?.get(k)?;
+        let value = self.shared.lease.acquire()?.read(|view| view.get(k))?;
         self.healthy()?;
         Ok(value)
     }
@@ -493,7 +509,11 @@ impl Db {
         if let Some(v) = self.pending.borrow().as_ref().and_then(|p| p.get(&k)) {
             return Ok(v.is_some());
         }
-        let present = self.shared.lease.acquire()?.get_pinned(k)?.is_some();
+        let present = self
+            .shared
+            .lease
+            .acquire()?
+            .read(|view| view.get_pinned(k).map(|v| v.is_some()))?;
         self.healthy()?;
         Ok(present)
     }
@@ -550,27 +570,30 @@ impl Db {
             .take_while(|(k, _)| k.starts_with(prefix))
             .peekable();
         let engine = self.shared.lease.acquire()?;
-        for item in engine.iterator(IteratorMode::From(prefix, Direction::Forward)) {
-            let (k, v) = item?;
-            if !k.starts_with(prefix) {
-                break;
-            }
-            while changes
-                .peek()
-                .is_some_and(|(a, _)| a.as_slice() < k.as_ref())
-            {
-                if let Some((a, Some(b))) = changes.next() {
-                    f(a, b)?
+        engine.read(|view| -> Result<()> {
+            for item in view.iterator(IteratorMode::From(prefix, Direction::Forward)) {
+                let (k, v) = item?;
+                if !k.starts_with(prefix) {
+                    break;
                 }
+                while changes
+                    .peek()
+                    .is_some_and(|(a, _)| a.as_slice() < k.as_ref())
+                {
+                    if let Some((a, Some(b))) = changes.next() {
+                        f(a, b)?
+                    }
+                }
+                if changes
+                    .peek()
+                    .is_some_and(|(a, _)| a.as_slice() == k.as_ref())
+                {
+                    continue;
+                }
+                f(&k, &v)?;
             }
-            if changes
-                .peek()
-                .is_some_and(|(a, _)| a.as_slice() == k.as_ref())
-            {
-                continue;
-            }
-            f(&k, &v)?;
-        }
+            Ok(())
+        })?;
         for (k, v) in changes {
             if let Some(v) = v {
                 f(k, v)?
@@ -632,7 +655,14 @@ impl Db {
         })?;
         Ok(out)
     }
-    pub(crate) fn insert_object(&self, id: &str, kind: &str, data: &[u8]) -> Result<bool> {
+    /// Run `on_insert` only for a new object, in the same write transaction.
+    pub(crate) fn insert_object(
+        &self,
+        id: &str,
+        kind: &str,
+        data: &[u8],
+        on_insert: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         self.atomic(|| {
             if self.offline() && self.contains("offline_objects", &[id])? {
                 self.put("offline_promoted", &[id], &true)?;
@@ -654,12 +684,7 @@ impl Db {
             if kind == "rewrite" {
                 self.put("rewrites", &[id], &true)?;
             }
-            if kind == "commit"
-                && self.required::<bool>("meta", &["delivery"])?
-                && !self.contains("hub_deliveries", &[id])?
-            {
-                self.put("hub_deliveries", &[id], &None::<String>)?;
-            }
+            on_insert()?;
             Ok(true)
         })
     }
@@ -682,7 +707,7 @@ impl Db {
     pub(crate) fn replace_object(&self, id: &str, kind: &str, data: &[u8]) -> Result<()> {
         self.atomic(|| {
             self.remove_object(id)?;
-            self.insert_object(id, kind, data)?;
+            self.insert_object(id, kind, data, || Ok(()))?;
             Ok(())
         })
     }

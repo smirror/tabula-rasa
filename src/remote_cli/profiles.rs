@@ -13,7 +13,7 @@ use std::{
 use tabula_rasa::{
     Repo, Tip, check_path,
     hub::{Call, short},
-    net::{Credentials, Exchange},
+    net::{Credentials, Exchange, Remote},
 };
 use tempfile::NamedTempFile;
 
@@ -208,10 +208,10 @@ pub(super) fn pin(
     let fetch = profile.call(
         repo,
         &path,
-        Action::Fetch {
+        Action::Other(Remote::Fetch {
             head: tip.head.clone(),
             paths,
-        },
+        }),
     )?;
     // Never hold a write lock over TLS. A racing branch can leave cached objects, not a pin.
     repo.pin_remote(label, task, &profile.peer, &tip)?;

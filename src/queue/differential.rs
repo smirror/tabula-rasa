@@ -141,11 +141,10 @@ fn compare(r: &Repo, s: &Session, limit: usize, steps: &[Step]) -> Result<Batch>
     r.db.checkpoint(&path)?;
     let oracle = Repo::open(path)?;
     let _session = Session::open(&oracle, &"c".repeat(64))?;
-    oracle.db.put("meta", &["bound"], &65537)?;
-    let expected = full(&oracle, steps);
+    let expected = Repo::with_full_file_ids(|| full(&oracle, steps));
     let wire = r.hub(s, json!({"op":"prepare","limit":limit}));
     // Prepare redacts ticket details and never serializes the answer stages.
-    let actual = r.managed_batch(s, limit);
+    let actual = r.managed_batch(limit);
     let mut expected = match expected {
         Ok(batch) => batch,
         Err(error) => {

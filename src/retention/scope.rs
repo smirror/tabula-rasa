@@ -83,7 +83,7 @@ impl Repo {
         mut read: impl FnMut(&str, &str) -> Result<Vec<u8>>,
     ) -> Result<Inventory> {
         ensure!(
-            self.hub_guard.get().is_none(),
+            self.session().is_none(),
             "offline inspection requires a local repository handle"
         );
         // The slash is part of the proof, not part of the caller's path.
@@ -315,7 +315,19 @@ mod tests {
         commit.snapshot = repo.put_json(NODE, &root)?;
         let bad = repo.put_json(COMMIT, &commit)?;
         assert!(repo.offline_inventory(&bad, &Scope::Snapshot).is_err());
-        repo.hub_guard.set(Some(1));
+        let leaf = crate::store::digest("peer", b"reader");
+        repo.set_policy(&crate::hub::Policy {
+            rule: crate::Rule::nonempty("src"),
+            members: [(
+                "reader".into(),
+                crate::hub::Member {
+                    leaves: vec![leaf.clone()],
+                    grants: vec!["read".into()],
+                },
+            )]
+            .into(),
+        })?;
+        crate::hub::Session::open(&repo, &leaf)?;
         assert!(repo.offline_inventory(&head, &Scope::Snapshot).is_err());
         Ok(())
     }

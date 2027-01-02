@@ -27,8 +27,8 @@ struct Header {
 }
 
 // Key columns, then value columns. s = text, i = nonnegative i64, b = bool,
-// x = length followed by raw bytes. Uppercase permits NULL. The ledger must
-// precede objects so insertion can never overwrite a sender with NULL.
+// x = length followed by raw bytes. Uppercase permits NULL. The table order
+// is a wire contract only: validate admissions against the completed import.
 const TABLES: &[(&str, &str, &str)] = &[
     ("hub_deliveries", "s", "S"),
     ("certified", "s", "siS"),
@@ -328,13 +328,9 @@ impl Import {
                 if kind == "rewrite" {
                     self.rewrites += 1;
                 }
-                if kind == "commit" && header.delivery {
-                    ensure!(
-                        db.contains("hub_deliveries", &parts)?,
-                        "missing delivery record"
-                    );
-                }
-                ensure!(db.insert_object(&key[0], kind, &data)?, "duplicate object");
+                // Restore original admissions, never manufacture anonymous ones.
+                let inserted = db.insert_object(&key[0], kind, &data, || Ok(()))?;
+                ensure!(inserted, "duplicate object");
                 self.rows.push(Expected {
                     table,
                     key,
@@ -462,11 +458,13 @@ impl Import {
     }
 
     fn verify(self, db: &Db) -> Result<()> {
+        let tracked = db.required::<bool>("meta", &["delivery"])?;
         let mut pending = 0;
         for Expected { table, key, hash } in self.rows {
             if table == "objects" {
                 let (kind, data) = db.object(&key[0])?.context("lost object")?;
                 ensure!(digest(&kind, &data) == key[0], "object digest changed");
+                crate::hub::delivery::verify_import(db, tracked, &kind, &key[0])?;
                 if kind == "rewrite" {
                     ensure!(
                         db.required::<bool>("rewrites", &[&key[0]])?,
