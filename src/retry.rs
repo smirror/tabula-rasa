@@ -41,7 +41,7 @@ impl Repo {
         }
         #[cfg(feature = "hub-trials")]
         crate::hub::trials::gate("retry-fallback");
-        let (old, _) = self.proof_evidence(None, "retry", proof)?;
+        let (old, _) = self.proof_evidence("retry", proof)?;
         anyhow::ensure!(!old.submissions.is_empty(), "expected a batch proof");
         Ok((self.batch(&old.target, old.submissions.len())?, false))
     }
@@ -51,16 +51,8 @@ impl Repo {
     /// evidence of independence. A new proof and the usual publication CAS are
     /// mandatory even after a hit.
     pub fn retry_batch(&self, proof: &str) -> Result<Option<Batch>> {
-        self.retry_with(proof, None)
-    }
-
-    pub(crate) fn retry_with(
-        &self,
-        proof: &str,
-        session: Option<&crate::hub::Session>,
-    ) -> Result<Option<Batch>> {
         let epoch = self.epoch()?;
-        let (old, prior) = self.proof_evidence(session, "retry", proof)?;
+        let (old, prior) = self.proof_evidence("retry", proof)?;
         let expected = self.tip(&old.target)?;
         let base = &old.expected.head;
         if old.submissions.is_empty()
@@ -75,7 +67,7 @@ impl Repo {
         // Keep the actual read boundary: a retry can touch both sides of
         // several comparisons and then patch a different, already joined head.
         let gap = |e, version: &str| {
-            if self.hub_guard.get().is_some() {
+            if self.session().is_some() {
                 Need::for_operation(e, "retry", version)
             } else {
                 e

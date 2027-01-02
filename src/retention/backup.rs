@@ -140,15 +140,13 @@ impl Repo {
         for ([target, request], seq) in index::pending(self)? {
             tx.insert("pending_submissions", &[&target, &request], &seq)?;
         }
+        self.rebuild_rechecks(&tx)?;
         tx.commit()
     }
 
     /// Publish only to a new file. Keep the returned digest separately.
     pub fn backup(&self, destination: &Path) -> Result<BackupReport> {
-        ensure!(
-            self.hub_guard.get().is_none(),
-            "local repository handle required"
-        );
+        ensure!(self.session().is_none(), "local repository handle required");
         let dest = fresh_destination(destination)?;
         let parent = dest.parent().context("missing backup parent")?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
@@ -182,10 +180,7 @@ impl Repo {
     /// Compare this DB (original or restored) to an independently identified
     /// backup. Not a substitute for an actual fresh restore.
     pub fn verify_backup(&self, archive: &Path, expected: &str) -> Result<BackupReport> {
-        ensure!(
-            self.hub_guard.get().is_none(),
-            "local repository handle required"
-        );
+        ensure!(self.session().is_none(), "local repository handle required");
         let _tx = self.db.transaction()?;
         read(archive, expected)?;
         self.compare_locked(expected)

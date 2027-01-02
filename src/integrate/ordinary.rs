@@ -98,7 +98,6 @@ impl Index {
 impl Repo {
     pub(super) fn physical_contains(&self, head: &str, other: &str, full: bool) -> Result<bool> {
         if !full {
-            #[cfg(feature = "hub-trials")]
             let _phase = self.prepare.phase("physical");
             if let Some(found) = self
                 .index_ordinary(head, other)
@@ -122,7 +121,6 @@ impl Repo {
             {
                 let cache = self.ancestry.borrow();
                 if cache.ordinary.positions.contains_key(&id) {
-                    #[cfg(feature = "hub-trials")]
                     self.prepare.count(|c| c.ancestry_hits += 1);
                     continue;
                 }
@@ -133,7 +131,6 @@ impl Repo {
                 }
             }
             let commit = self.history_commit(&id)?;
-            #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.visited += 1);
             if commit.origin != Origin::Ordinary || commit.parents.len() > 2 {
                 return Ok(None);

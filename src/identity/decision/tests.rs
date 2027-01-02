@@ -44,7 +44,81 @@ fn restart_and_extension_stop_at_a_proven_parent() -> Result<()> {
     r.db.put("meta", &["bound"], &65537)?;
     r.take_stats();
     assert_eq!(r.decision_file_id(&next.head, "a")?, id);
-    assert!(r.take_stats().commit_reads >= 11);
+    assert_eq!(r.take_stats().commit_reads, 0);
+    let next = record(&r, "work", "large", put("a", 12))?;
+    r.take_stats();
+    assert_eq!(r.decision_file_id(&next.head, "a")?, id);
+    assert_eq!(r.take_stats().commit_reads, 2);
+    r.take_stats();
+    assert_eq!(
+        Repo::with_full_file_ids(|| r.decision_file_id(&next.head, "a"))?,
+        id
+    );
+    assert!(r.take_stats().commit_reads >= 12);
+    Ok(())
+}
+
+#[test]
+fn trace_limit_counts_cached_ancestry_and_preserves_missing_order() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let r = Repo::init(tmp.path().join("repo"))?;
+    let first = record(&r, "work", "first", put("a", 1))?.head;
+    let second = record(&r, "work", "second", put("a", 2))?.head;
+    let third = record(&r, "work", "third", put("a", 3))?.head;
+    let head = record(&r, "work", "fourth", put("a", 4))?.head;
+    r.db.put("meta", &["bound"], &65537)?;
+    let id = r.file_identity(&head, "a")?.file_id;
+    let check_error = |limit| {
+        let expected = super::Walk {
+            graph_limit: Some(limit),
+            ..Default::default()
+        }
+        .trace(&r, &head, "a")
+        .unwrap_err();
+        let actual = r
+            .decision_file_id_with_limit(&head, "a", limit)
+            .unwrap_err();
+        assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+        actual
+    };
+    assert_eq!(check_error(3).to_string(), "identity graph too large");
+    // Exactly three cursors fit, but extending that proof by one does not.
+    assert_eq!(r.decision_file_id_with_limit(&third, "a", 3)?, id);
+    assert!(r.db.contains("decision_file_v2", &[&third, "a"])?);
+    assert_eq!(check_error(3).to_string(), "identity graph too large");
+    assert!(!r.db.contains("decision_file_v2", &[&head, "a"])?);
+    // Conservative cache accounting may refuse a valid, exact-fit walk.
+    assert_eq!(r.decision_file_id_with_limit(&head, "a", 4)?, id);
+    // inputs() checks the parent entry before trace charges its cursor.
+    assert!(r.db.remove_object(&r.commit(&first)?.snapshot)?);
+    assert_eq!(check_error(2).to_string(), "identity graph too large");
+    assert!(check_error(3).is::<crate::gap::Missing>());
+    assert!(r.db.remove_object(&r.commit(&second)?.snapshot)?);
+    assert!(check_error(2).is::<crate::gap::Missing>());
+    Ok(())
+}
+
+#[test]
+fn oversized_bound_proof_cannot_shortcut_or_publish_an_extension() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let r = Repo::init(tmp.path().join("repo"))?;
+    let parent = record(&r, "work", "first", put("a", 1))?.head;
+    let head = record(&r, "work", "second", put("a", 2))?.head;
+    r.db.put("meta", &["bound"], &65537)?;
+    let id = compare(&r, &parent, "a")?;
+    let epoch = r.epoch()?;
+    let proof = super::Proof {
+        file_id: id.clone(),
+        birth: parent.clone(),
+        bytes: super::MAX_METADATA + 1,
+    };
+    // Even a matching v2 binding cannot waive the metadata limit.
+    r.publish_file_id(&parent, "a", epoch, &proof)?;
+    r.take_stats();
+    assert_eq!(r.decision_file_id(&parent, "a")?, id);
+    assert!(r.take_stats().commit_reads > 0);
+    assert_eq!(r.decision_file_id(&head, "a")?, id);
+    assert!(!r.db.contains("decision_file_v2", &[&head, "a"])?);
     Ok(())
 }
 
@@ -59,6 +133,7 @@ fn misplaced_proof_cannot_revive_an_earlier_incarnation() -> Result<()> {
     let new = record(&r, "work", "second", put("a", 1))?.head;
     let current = compare(&r, &new, "a")?;
     assert_ne!(original, current);
+    r.db.put("meta", &["bound"], &65537)?;
     let prior =
         r.db.required::<super::CachedProof>("decision_file_v2", &[&old, "a"])?;
     let latest =
@@ -109,6 +184,7 @@ fn replacement_by_id_cannot_preserve_cached_identity() -> Result<()> {
     let head = record(&r, "work", "edit", put("a", 1))?.head;
     let old = r.commit(&first.head)?.snapshot;
     r.require_complete(&head)?;
+    r.db.put("meta", &["bound"], &65537)?;
     compare(&r, &head, "a")?;
     let before = r.epoch()?;
     r.db.replace_object(&old, "blob", &[0])?;
@@ -130,7 +206,9 @@ fn ancestor_loss_restore_and_corruption_invalidate_even_the_same_head() -> Resul
     let id = compare(&r, &head, "a")?;
     let tx = r.db.unchecked_transaction()?;
     let epoch = r.epoch()?;
-    let (proof, _) = r.ordinary_id(&head, "a", epoch)?.unwrap();
+    let (proof, _) = r
+        .ordinary_id(&head, "a", epoch, super::MAX_CURSORS)?
+        .unwrap();
     tx.commit()?;
     assert!(r.db.remove_object(&old)?);
     let missing = r.decision_file_id(&head, "a").unwrap_err();
@@ -209,5 +287,63 @@ fn merges_recreation_moves_and_sparse_intents_match_full_trace() -> Result<()> {
     assert_eq!(sparse.epoch()?, epoch);
     assert!(sparse.file_identity(&rewritten.head, "b").is_err());
     assert!(sparse.decision_file_id(&rewritten.head, "b").is_err());
+    Ok(())
+}
+
+// Standalone baseline-compatible case: append this test to the old tests.rs.
+#[test]
+#[ignore = "manual threshold measurement; use --release --ignored --nocapture"]
+fn measure_decision_threshold() -> Result<()> {
+    use std::time::Instant;
+
+    for bound in [65536i64, 65537] {
+        let tmp = tempfile::tempdir()?;
+        let r = Repo::init(tmp.path().join("repo"))?;
+        let mut head = record(&r, "work", "birth", put("a", 0))?.head;
+        for i in 1..64 {
+            head = record(&r, "work", &format!("edit-{i}"), put("a", i))?.head;
+        }
+        let parent = head;
+        let head = record(&r, "work", "extend", put("a", 64))?.head;
+        let full = r.file_identity(&head, "a")?;
+        assert_eq!(full.lineage.len(), 65);
+        // Simulate unrelated objects without timing repository population.
+        r.db.put("meta", &["bound"], &bound)?;
+        for (phase, version, samples) in [
+            ("cold", &parent, 1),
+            ("warm", &parent, 31),
+            ("extension", &head, 1),
+            ("extended-warm", &head, 31),
+        ] {
+            let mut times = Vec::new();
+            let mut hits = 0;
+            let mut commits = 0;
+            let mut nodes = 0;
+            let mut bytes = 0;
+            for _ in 0..samples {
+                r.take_stats();
+                let start = Instant::now();
+                let id = r.decision_file_id(version, "a")?;
+                times.push(start.elapsed().as_nanos());
+                let s = r.take_stats();
+                assert_eq!(id, full.file_id);
+                hits += usize::from(s.commit_reads == 0);
+                commits += s.commit_reads;
+                nodes += s.node_reads;
+                bytes += s.object_bytes_read;
+            }
+            times.sort_unstable();
+            let rows = r.db.scan::<super::CachedProof>("decision_file_v2", &[])?;
+            let max_proof_bytes = rows.iter().map(|(_, p)| p.3).max().unwrap_or(0);
+            eprintln!(
+                "bound={bound} phase={phase} samples={samples} zero_commit_hits={hits} \
+                 total_commits={commits} total_nodes={nodes} total_read_bytes={bytes} \
+                 rows={} max_proof_bytes={max_proof_bytes} median_ns={} p95_ns={}",
+                rows.len(),
+                times[samples / 2],
+                times[samples * 95 / 100],
+            );
+        }
+    }
     Ok(())
 }

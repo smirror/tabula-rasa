@@ -28,6 +28,19 @@ fn policy() -> Policy {
 }
 
 #[test]
+fn offline_repo_rejects_sessions_and_policy_before_binding() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = Repo::init_offline(tmp.path().join("offline"))?;
+    let reason = repo.require_source().unwrap_err().to_string();
+    let err = Session::open(&repo, &leaf("a")).err().unwrap();
+    assert_eq!(err.to_string(), reason);
+    assert!(repo.session().is_none());
+    assert_eq!(repo.set_policy(&policy()).unwrap_err().to_string(), reason);
+    assert!(repo.session().is_none());
+    Ok(())
+}
+
+#[test]
 fn terminal_and_unmanaged_legacy_stores_cannot_be_promoted() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("worker");
@@ -102,6 +115,28 @@ fn one_identity_per_connection_and_no_implicit_grants() -> Result<()> {
     assert_eq!(alice.key("task-1")?, "hub/alice/task-1");
     assert_eq!(ops.key("task-1")?, "hub/ops/task-1");
     assert!(alice.key("hub/ops/task-1").is_err());
+    Ok(())
+}
+
+#[test]
+fn identical_peers_cannot_swap_handles_or_change_the_bound_grants() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("db");
+    let a = Repo::init(&path)?;
+    a.set_policy(&policy())?;
+    let b = Repo::open(&path)?;
+    let mut alice = Session::open(&a, &leaf("a"))?;
+    let other = Session::open(&b, &leaf("a"))?;
+    assert!(alice.current(&b).is_err());
+    assert!(other.current(&a).is_err());
+    let member = alice.policy.members.get_mut("alice").unwrap();
+    member.grants.push("read".into());
+    assert!(alice.require("read").is_err());
+    assert!(alice.current(&a).is_err());
+    drop(alice);
+    assert!(Session::open(&a, &leaf("o")).is_err());
+    assert!(a.set_policy(&policy()).is_err());
+    other.current(&b)?;
     Ok(())
 }
 

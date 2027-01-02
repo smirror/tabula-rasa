@@ -11,6 +11,7 @@ use std::{
     process::Command,
 };
 
+pub(crate) mod attempts;
 mod ordinary;
 mod reuse;
 pub(crate) use reuse::HistorySlot;
@@ -30,10 +31,6 @@ pub struct Candidate {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub submissions: Vec<crate::Submission>,
 }
-
-// Local bookkeeping only, never a grant. An empty binding remembers loss of
-// an older proof whose bytes were already unavailable on the first read.
-type ProofAttempt = (Option<Id>, Option<i64>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verification {
@@ -114,17 +111,28 @@ impl Ancestry {
 }
 
 impl Repo {
+    pub(crate) fn reset_history(&self, epoch: i64, full: bool) {
+        let mut cache = self.ancestry.borrow_mut();
+        if full || cache.epoch != epoch {
+            self.prepare.count(|c| {
+                if !cache.entries.is_empty() && cache.epoch != epoch {
+                    c.epoch_clears += 1;
+                }
+            });
+            cache.clear();
+            cache.epoch = epoch;
+        }
+    }
+
     fn history_commit(&self, id: &str) -> Result<std::sync::Arc<Commit>> {
         let mut cache = self.ancestry.borrow_mut();
         if let Some(c) = cache.entries.get(id) {
-            #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.ancestry_hits += 1);
             return Ok(c.clone());
         }
         let bytes = self.get(crate::store::COMMIT, id)?;
         let c = std::sync::Arc::new(crate::store::decode_record::<Commit>(&bytes)?);
         if cache.entries.len() >= HISTORY_CAPACITY {
-            #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.capacity_clears += 1);
             cache.clear();
         }
@@ -140,7 +148,6 @@ impl Repo {
         head: &str,
         producers: Option<&Producers<'_>>,
     ) -> Result<HashMap<Id, Vec<Id>>> {
-        #[cfg(feature = "hub-trials")]
         let _phase = self.prepare.phase(if producers.is_some() {
             "logical"
         } else {
@@ -180,7 +187,6 @@ impl Repo {
             stack.extend(parents.iter().cloned());
             seen.insert(id, parents);
         }
-        #[cfg(feature = "hub-trials")]
         self.prepare.count(|c| c.visited += seen.len());
         Ok(seen)
     }
@@ -214,7 +220,6 @@ impl Repo {
         right: &str,
         full: bool,
     ) -> Result<Result<MergeBase, BaseIssue>> {
-        #[cfg(feature = "hub-trials")]
         let _phase = self.prepare.phase("base");
         let events = self.relations()?;
         let producers = Producers::new(&events)?;
@@ -306,41 +311,26 @@ impl Repo {
         source: &str,
         full: bool,
     ) -> Result<Combination> {
-        #[cfg(feature = "hub-trials")]
         let _phase = self.prepare.phase("combine");
         let epoch = self.epoch()?;
-        {
-            let mut cache = self.ancestry.borrow_mut();
-            if full || cache.epoch != epoch {
-                #[cfg(feature = "hub-trials")]
-                if !cache.entries.is_empty() && cache.epoch != epoch {
-                    self.prepare.count(|c| c.epoch_clears += 1);
-                }
-                cache.clear();
-                cache.epoch = epoch;
-            }
-        }
+        self.reset_history(epoch, full);
         // Logical ancestry is not permission to discard a physical parent.
         // Only a real fast-forward needs no comparison of the two histories.
         let result = if self.physical_contains(source, left_tip, full)? {
-            #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.fast_forward += 1);
             Combination::Ready(left_tip.into(), source.into())
         } else if self.physical_contains(left_tip, source, full)? {
-            #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.already_included += 1);
             Combination::Ready(source.into(), left_tip.into())
         } else {
             let common = match self.merge_base(left_tip, source, full)? {
                 Ok(common) => common,
                 Err(issue) => {
-                    #[cfg(feature = "hub-trials")]
                     self.prepare.count(|c| c.no_base += 1);
                     self.check_epoch(epoch)?;
                     return Ok(Combination::NoBase(issue));
                 }
             };
-            #[cfg(feature = "hub-trials")]
             let comparison = self.prepare.phase("comparison");
             let indexes = if full {
                 #[cfg(test)]
@@ -356,7 +346,6 @@ impl Repo {
                 self.comparison_indexes([&common.base, left_tip, source], epoch)?
             };
             let (mut plan, automatic) = self.compare(common, indexes, [left_tip, source])?;
-            #[cfg(feature = "hub-trials")]
             drop(comparison);
             if plan.paths.is_empty() {
                 let tx = self.write()?;
@@ -375,129 +364,12 @@ impl Repo {
     pub fn candidate(&self, id: &str) -> Result<Candidate> {
         Ok(serde_json::from_slice(&self.get(CANDIDATE, id)?)?)
     }
-    // Callers must keep the same transaction through binding or retirement.
-    pub(crate) fn read_verification(&self, id: &str) -> Result<Verification> {
-        ensure!(!self.db.is_autocommit(), "missing transaction");
-        Ok(serde_json::from_slice(&self.get(VERIFIED, id)?)?)
-    }
-    pub(crate) fn save_verification(&self, v: &Verification) -> Result<Id> {
-        ensure!(!self.db.is_autocommit(), "missing transaction");
-        let id = self.put_json(VERIFIED, v)?;
-        // Only actual verification may replace an earlier miss for a not-yet
-        // issued ID. Restoring object bytes cannot do so.
-        self.db
-            .put("proof_attempts", &[&id], &(&v.candidate, v.attempt))?;
-        Ok(id)
-    }
-    // Backfill pre-index successes under the caller's evidence read lock.
-    // Return false if this exact proof was already observed unreadable.
-    pub(crate) fn bind_verification(&self, id: &str, v: &Verification) -> Result<bool> {
-        if let Some((candidate, _)) = self.db.get::<ProofAttempt>("proof_attempts", &[id])? {
-            return Ok(candidate.is_some());
-        }
-        self.db
-            .insert("proof_attempts", &[id], &(&v.candidate, v.attempt))?;
-        Ok(true)
-    }
-    fn retire_attempt(&self, candidate: &str, attempt: i64) -> Result<()> {
-        if self.db.get::<i64>("check_attempts", &[candidate])? == Some(attempt) {
-            let next = attempt
-                .checked_add(1)
-                .context("verification attempts exhausted")?;
-            self.db.put("check_attempts", &[candidate], &next)?;
-        }
-        Ok(())
-    }
-    pub(crate) fn retire_proof(&self, id: &str) -> Result<()> {
-        ensure!(!self.db.is_autocommit(), "missing transaction");
-        let local = self.db.get::<ProofAttempt>("proof_attempts", &[id])?;
-        let bound = match &local {
-            Some((Some(candidate), attempt)) => {
-                Some((candidate.clone(), attempt.context("missing proof attempt")?))
-            }
-            _ => self.hub_proof_attempt(id)?,
-        };
-        if let Some((candidate, attempt)) = bound {
-            self.retire_attempt(&candidate, attempt)?;
-        } else if local.is_none() && id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            self.db
-                .insert("proof_attempts", &[id], &ProofAttempt::default())?;
-        }
-        Ok(())
-    }
-    pub fn verification(&self, id: &str) -> Result<Verification> {
-        let tx = self.write()?;
-        let result = self.read_verification(id);
-        match &result {
-            Ok(v) if !self.bind_verification(id, v)? => {
-                self.retire_attempt(&v.candidate, v.attempt)?;
-            }
-            Ok(_) => {}
-            Err(_) => self.retire_proof(id)?,
-        }
-        tx.commit()?;
-        result
-    }
     // Both verification engines cross the same durable boundary. Even a
     // failed first read must supersede any success for this candidate.
-    pub(crate) fn begin_verification(
-        &self,
-        id: &str,
-        session: Option<&crate::hub::Session>,
-    ) -> Result<(i64, Candidate)> {
+    pub(crate) fn begin_verification(&self, id: &str) -> Result<(i64, Candidate)> {
         let attempt = self.start_check(id)?;
-        let candidate = match session {
-            Some(s) => self.check_candidate(s, id, attempt)?,
-            None => self.candidate(id)?,
-        };
+        let candidate = self.check_candidate(id, attempt)?;
         Ok((attempt, candidate))
-    }
-    pub(crate) fn start_check(&self, id: &str) -> Result<i64> {
-        // Persist invalidation *before* invoking the command. No writer lock
-        // spans execution. A later check may supersede a slow earlier one.
-        let tx = self.write()?;
-        let previous = tx.get::<i64>("check_attempts", &[id])?.unwrap_or_default();
-        let attempt = previous
-            .checked_add(1)
-            .context("verification attempts exhausted")?;
-        tx.put("check_attempts", &[id], &attempt)?;
-        // A legacy gap before the first managed check had no attempt number.
-        // Both local and managed starts fence every preceding attempt here.
-        // Bound only that unknown gap; never clear a numbered invalidation.
-        if let Some((None, None, generation, true)) =
-            tx.get::<crate::hub::HubAttempt>("hub_attempts", &[id])?
-        {
-            tx.put(
-                "hub_attempts",
-                &[id],
-                &(None::<Id>, Some(previous), generation, true),
-            )?;
-        }
-        tx.commit()?;
-        Ok(attempt)
-    }
-    // A local proof consumer can be the first observer, even if no new
-    // verification was requested. Retire only the attempt it actually read.
-    pub(crate) fn proof_candidate(&self, proof: &Verification) -> Result<Candidate> {
-        let tx = self.write()?;
-        let result = self.candidate(&proof.candidate);
-        if result.is_err() {
-            self.retire_attempt(&proof.candidate, proof.attempt)?;
-            tx.commit()?;
-        }
-        result
-    }
-    pub(crate) fn check_attempt(&self, id: &str, expected: i64) -> Result<()> {
-        // Older versions did not reliably track failures. Keep their evidence
-        // readable and adopted requests replayable, but demand a fresh proof
-        // for any new publication, even if no attempt row exists yet.
-        ensure!(expected > 0, "legacy verification; verify again");
-        let current = self
-            .db
-            .get::<i64>("check_attempts", &[id])?
-            .unwrap_or_default();
-        ensure!(current == expected, "superseded verification; verify again");
-        Ok(())
     }
     /// Run a trusted local command, never commands received through synchronization.
     /// This isolates inputs, not processes. Only input files named here are supplied.
@@ -513,8 +385,9 @@ impl Repo {
         absent: &[String],
         command: &[String],
     ) -> Result<Id> {
+        ensure!(self.session().is_none(), "local verification only");
         let program = command.first().context("missing command")?;
-        let (attempt, candidate) = self.begin_verification(id, None)?;
+        let (attempt, candidate) = self.begin_verification(id)?;
         let snapshot = self.commit(&candidate.head)?.snapshot;
         if paths.is_empty() && absent.is_empty() {
             let root = self.node(&snapshot)?;
@@ -572,8 +445,6 @@ impl Repo {
             work::check_absent(&root, p)?;
         }
         let tx = self.write()?;
-        self.check_attempt(id, attempt)?;
-        self.require_intact_attempt(id, attempt)?;
         let proof = self.save_verification(&Verification {
             candidate: id.into(),
             attempt,
@@ -587,7 +458,7 @@ impl Repo {
     }
     /// Only a local successful verification can move its exact target.
     pub fn adopt(&self, proof: &str, request: &str) -> Result<Tip> {
-        self.adopt_impl(proof, request, None, false, || {})
+        self.adopt_impl(proof, request, false, || {})
     }
     /// Benchmark the same admission path, separating validation from the
     /// conditional write. A full run bypasses all completeness certificates.
@@ -601,7 +472,7 @@ impl Repo {
         self.take_stats();
         let mut start = std::time::Instant::now();
         let mut check = None;
-        let tip = self.adopt_impl(proof, request, None, full, || {
+        let tip = self.adopt_impl(proof, request, full, || {
             check = Some(PhaseStats {
                 us: start.elapsed().as_micros(),
                 stats: self.take_stats(),
@@ -617,7 +488,7 @@ impl Repo {
     // Separate authenticated publication requests from the local operation
     // ledger. Local actors are hex IDs; no legacy client can own this row.
     pub(crate) fn publication_actor(&self) -> &str {
-        if self.hub_guard.get().is_some() {
+        if self.session().is_some() {
             "hub:publication:v1"
         } else {
             &self.actor
@@ -627,10 +498,13 @@ impl Repo {
         &self,
         proof: &str,
         request: &str,
-        session: Option<&crate::hub::Session>,
         full: bool,
         checked: impl FnOnce(),
     ) -> Result<Tip> {
+        if let Some(s) = self.session() {
+            s.check_revision(self)?;
+            s.require("adopt")?;
+        }
         let payload = format!("adopt:{proof}");
         let actor = self.publication_actor();
         // An exact, already committed request returns its original result.
@@ -638,7 +512,7 @@ impl Repo {
         if let Some(t) = self.replay(actor, request, &payload)? {
             return Ok(t);
         }
-        let (c, verification) = self.proof_evidence(session, "publish", proof)?;
+        let (c, verification) = self.proof_evidence("publish", proof)?;
         // Work can be partial. A published main may not depend on a missing object.
         let epoch = if c.target == "main" || !c.submissions.is_empty() {
             Some(if full {
@@ -651,9 +525,10 @@ impl Repo {
         } else {
             None
         };
+        let inverse = self.plan_publication(&c, epoch);
         checked();
         #[cfg(feature = "hub-trials")]
-        if self.hub_guard.get().is_some() {
+        if self.session().is_some() {
             crate::hub::trials::gate("before-publish");
         }
         let tx = self.write()?;
@@ -663,8 +538,7 @@ impl Repo {
         if let Some(t) = self.replay(actor, request, &payload)? {
             return Ok(t);
         }
-        self.check_attempt(&verification.candidate, verification.attempt)?;
-        self.require_intact_attempt(&verification.candidate, verification.attempt)?;
+        self.require_valid_attempt(&verification.candidate, verification.attempt)?;
         ensure!(
             self.commit(&c.head)?.snapshot == verification.snapshot,
             "different inputs"
@@ -673,11 +547,11 @@ impl Repo {
             self.require_ordinary_source(&c.source)?;
         }
         let result = self.advance(&c.target, &c.expected, &c.head)?;
-        self.finish_batch(&c, &result)?;
+        self.finish_batch(&c, &result, inverse?)?;
         self.publish_stages(&c, &verification.candidate, &result)?;
         self.remember(actor, request, &payload, &result)?;
         #[cfg(feature = "hub-trials")]
-        if self.hub_guard.get().is_some() {
+        if self.session().is_some() {
             crate::hub::trials::gate("in-publish");
         }
         #[cfg(test)]

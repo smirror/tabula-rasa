@@ -1,6 +1,7 @@
 //! Directories bound to a pinned task. Cooperative single-writer, local Unix only.
 use crate::{
     File, Id, Repo, Tip, check_path,
+    file_lock::FileLock,
     store::{BLOB, digest},
     work,
 };
@@ -116,7 +117,7 @@ fn real(path: &Path) -> Result<PathBuf> {
     Ok(result)
 }
 
-fn lock(root: &Path) -> Result<fs::File> {
+fn lock(root: &Path) -> Result<FileLock> {
     let root = real(root)?;
     let before = root.symlink_metadata()?;
     ensure!(before.is_dir(), "workspace is not a directory");
@@ -127,7 +128,7 @@ fn lock(root: &Path) -> Result<fs::File> {
         "workspace directory changed"
     );
     dir.try_lock().context("workspace is busy")?;
-    Ok(dir)
+    Ok(FileLock(dir))
 }
 
 fn check_scope(paths: &[String]) -> Result<()> {
@@ -152,7 +153,7 @@ fn check_scope(paths: &[String]) -> Result<()> {
 
 fn load(repo: &Repo, root: &Path) -> Result<Local> {
     ensure!(
-        repo.hub_guard.get().is_none(),
+        repo.session().is_none(),
         "workspace requires a local repository handle"
     );
     let root_meta = root.symlink_metadata()?;
@@ -393,7 +394,7 @@ fn sync_tree(path: &Path) -> Result<()> {
 
 fn prepare(repo: &Repo, task: &str, expected: &Tip, paths: &[String]) -> Result<Workspace> {
     ensure!(
-        repo.hub_guard.get().is_none(),
+        repo.session().is_none(),
         "workspace requires a local repository handle"
     );
     check_scope(paths)?;

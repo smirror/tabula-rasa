@@ -184,7 +184,7 @@ impl crate::Repo {
         error: anyhow::Error,
         walk_root: Option<&str>,
     ) -> anyhow::Error {
-        if self.hub_guard.get().is_some()
+        if self.session().is_some()
             && let Some(missing) = error.downcast_ref::<Missing>()
             && let Some(boundary) = missing.at.clone().or_else(|| walk_root.map(str::to_owned))
         {

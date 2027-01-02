@@ -12,9 +12,13 @@ fn authoritative(raw: &[u8]) -> Result<bool> {
     let fields: Vec<_> = parts.iter().map(String::as_str).collect();
     ensure!(raw == key(table, &fields), "noncanonical backup key");
     let arity = match table {
-        "certified" | "pending_submissions" | "rewrites" | "decision_file_v2" | "queue_blocked" => {
-            return Ok(false);
-        }
+        "certified"
+        | "pending_submissions"
+        | "rewrites"
+        | "decision_file_v2"
+        | "queue_blocked"
+        | "inverse_checked"
+        | "recheck_success" => return Ok(false),
         "meta" => {
             ensure!(
                 matches!(
@@ -132,7 +136,21 @@ impl Db {
                     .checked_sub(8 + k.len() + v.len())
                     .context("backup too large")?;
                 ensure!(rows.len() < 1_000_000, "too many backup rows");
-                if !k.starts_with(b"objects\0") && !k.starts_with(b"offline_objects\0") {
+                // Validate the inputs to retry-index reconstruction on export
+                // and on the independent reread before publishing a restore.
+                if k.starts_with(b"proof_attempts\0") {
+                    let (candidate, attempt): (Option<String>, Option<i64>) =
+                        serde_json::from_slice(v).context("invalid proof binding")?;
+                    ensure!(
+                        candidate.is_some() == attempt.is_some(),
+                        "partial proof binding"
+                    );
+                } else if k.starts_with(b"check_attempts\0") {
+                    serde_json::from_slice::<i64>(v).context("invalid attempt")?;
+                } else if k.starts_with(b"hub_attempts\0") {
+                    serde_json::from_slice::<(Option<String>, Option<i64>, Option<i64>, bool)>(v)
+                        .context("invalid managed attempt")?;
+                } else if !k.starts_with(b"objects\0") && !k.starts_with(b"offline_objects\0") {
                     serde_json::from_slice::<serde::de::IgnoredAny>(v).context("invalid record")?;
                 }
                 rows.push((k.to_vec(), v.to_vec()));
@@ -156,4 +174,26 @@ impl Db {
         }
         Ok(())
     }
+}
+
+#[test]
+fn logical_import_rejects_derived_and_unknown_tables_and_export_rejects_unknown() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Db::create(dir.path())?;
+    let tx = db.transaction()?;
+    let unknown = "unknown backup table: future_table";
+    for (table, expected) in [
+        ("future_table", unknown),
+        ("certified", "derived entry in backup"),
+        ("inverse_checked", "derived entry in backup"),
+        ("recheck_success", "derived entry in backup"),
+    ] {
+        let row = (key(table, &["id"]), b"true".to_vec());
+        let err = tx.stage_logical(vec![row]).unwrap_err();
+        assert_eq!(err.to_string(), expected, "importing {table}");
+    }
+
+    tx.put("future_table", &["id"], &true)?;
+    assert_eq!(tx.logical_rows().unwrap_err().to_string(), unknown);
+    Ok(())
 }

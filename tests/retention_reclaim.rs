@@ -134,6 +134,48 @@ fn reclaim_only_expired_exclusive_objects_with_verified_recovery() -> Result<()>
     let plan = json("term", &plan_args)?;
     let token = plan["token"].as_str().context("plan token")?;
     let apply = ["retention", "apply", "backup.arc", &digest, "proof", token];
+    // Restore rebuilds the WAL history; the receipt must bind the proof's
+    // generation, not the source's, even though the logical backup matches.
+    let source_ack = fs::read(root.join("term/TABULA-ACK"))?;
+    let proof_ack_path = root.join("proof/TABULA-ACK");
+    let proof_ack = fs::read(&proof_ack_path)?;
+    let generation = |ack: &[u8]| u64::from_be_bytes(ack[..8].try_into().unwrap());
+    assert_ne!(generation(&source_ack), generation(&proof_ack));
+    let receipt = root.join("proof/TABULA-RESTORED");
+    let restored = fs::read_to_string(&receipt)?;
+    assert_eq!(restored, format!("{digest}:{}", generation(&proof_ack)));
+    assert_eq!(json("proof", &["retention", "holdings"])?, before);
+
+    reject(&["restore-backup", "backup.arc", &digest])?;
+    reject(&[
+        "retention",
+        "export-ordinary",
+        "backup.arc",
+        &digest,
+        "proof",
+        "term",
+    ])?;
+    assert!(!root.join("term/TABULA-RESTORED").exists());
+    assert_eq!(
+        fs::read(root.join("term/TABULA"))?,
+        fs::read(root.join("proof/TABULA"))?
+    );
+
+    fs::write(&receipt, format!("{digest}:{}", generation(&source_ack)))?;
+    reject(&plan_args)?;
+    reject(&apply)?;
+    fs::write(&receipt, restored)?;
+    fs::write(&proof_ack_path, &source_ack)?;
+    reject(&plan_args)?;
+    reject(&apply)?;
+    fs::write(&proof_ack_path, proof_ack)?;
+    assert_eq!(fs::read(root.join("term/TABULA-ACK"))?, source_ack);
+    assert_eq!(holdings()?, before);
+    ok(
+        "term",
+        &["retention", "verify-backup", "backup.arc", &digest],
+    )?;
+
     // Keep all arguments identical, changing only the evidence on disk.
     let rename = |from: &str, to: &str| fs::rename(root.join(from), root.join(to));
     rename("backup.arc", "missing.arc")?;

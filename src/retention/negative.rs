@@ -110,6 +110,109 @@ fn failure_scopes_survive_but_advisory_caches_do_not() -> Result<()> {
 }
 
 #[test]
+fn restore_rebuilds_retry_status_from_current_proof_not_cached_decisions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let (source, head) = ordinary(root)?;
+    source.submit("main", &head, "offer", &[])?;
+    let id = source.batch("main", 1)?.candidate.unwrap();
+    let paths = ["x".into()];
+    assert!(
+        source
+            .verify(&id, &paths, &["/usr/bin/false".into()])
+            .is_err()
+    );
+    assert_eq!(source.batch("main", 1)?.deferred, ["offer"]);
+    let proof = source.verify(&id, &paths, &["/usr/bin/true".into()])?;
+    let attempt = source.verification(&proof)?.attempt;
+    // An advisory miss must not override a committed proof in the archive.
+    source
+        .db
+        .put("recheck_success", &[&id], &Option::<(i64, String)>::None)?;
+    source
+        .db
+        .put("inverse_checked", &[&head], &"unusable hint")?;
+    let archive = root.join("backup");
+    let restored = root.join("restored");
+    let report = source.backup(&archive)?;
+    Repo::restore_backup(&archive, &report.digest, &restored)?;
+    let repo = Repo::open(restored)?;
+    assert!(!repo.db.contains("inverse_checked", &[&head])?);
+    // Check the first published snapshot, before running a scheduler.
+    assert_eq!(
+        repo.db
+            .required::<(i64, String)>("recheck_success", &[&id])?,
+        (attempt, proof.clone())
+    );
+    assert!(repo.db.contains("failed_checks", &[&id])?);
+    assert_eq!(repo.batch("main", 1)?.candidate.as_ref(), Some(&id));
+    assert_eq!(repo.verify_backup(&archive, &report.digest)?, report);
+
+    // On another restore lose an issued proof *before* the first selection.
+    let damaged = root.join("damaged");
+    Repo::restore_backup(&archive, &report.digest, &damaged)?;
+    let repo = Repo::open(damaged)?;
+    let (kind, bytes) = repo.db.object(&proof)?.unwrap();
+    assert!(repo.db.remove_object(&proof)?);
+    assert_eq!(repo.batch("main", 1)?.deferred, ["offer"]);
+    assert!(repo.attempt_matches(&id, attempt + 1)?);
+    repo.db.replace_object(&proof, &kind, &bytes)?;
+    assert_eq!(repo.ready_batch("main", 1)?.deferred, ["offer"]);
+    assert!(repo.adopt(&proof, "stale").is_err());
+    assert!(repo.attempt_matches(&id, attempt + 1)?);
+    Ok(())
+}
+
+#[test]
+fn restore_does_not_retire_an_attempt_still_waiting_for_a_proof() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let (source, head) = ordinary(root)?;
+    source.submit("main", &head, "offer", &[])?;
+    let id = source.batch("main", 1)?.candidate.unwrap();
+    let failed = source.start_check(&id)?;
+    source.note_failure(&id, failed, &["x".into()], &[])?;
+    let old = source
+        .verify_rule(&id, &crate::Rule::nonempty("x"), None)?
+        .proof;
+    let next = source.start_check(&id)?;
+    let archive = root.join("full");
+    let report = source.backup(&archive)?;
+    let dest = root.join("restored");
+    Repo::restore_backup(&archive, &report.digest, &dest)?;
+    let r = Repo::open(dest)?;
+    // The start fences the older success, but no binding exists to retire.
+    assert_eq!(r.ready_batch("main", 1)?.deferred, ["offer"]);
+    assert_eq!(r.batch("main", 1)?.deferred, ["offer"]);
+    assert!(r.adopt(&old, "stale").is_err());
+    assert!(r.attempt_matches(&id, next)?);
+    assert_eq!(r.verify_backup(&archive, &report.digest)?, report);
+    // A bogus hint cannot turn an unissued proof into a lost one.
+    r.db.put("recheck_success", &[&id], &(next, "f".repeat(64)))?;
+    assert_eq!(r.batch("main", 1)?.deferred, ["offer"]);
+    assert!(r.attempt_matches(&id, next)?);
+    let fresh = r.verify_rule(&id, &crate::Rule::nonempty("x"), None)?.proof;
+    assert_eq!(r.verification(&fresh)?.attempt, next + 1);
+    assert_eq!(r.batch("main", 1)?.candidate, Some(id));
+    Ok(())
+}
+
+#[test]
+fn backup_rejects_malformed_proof_bindings_before_publication() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (source, _) = ordinary(tmp.path())?;
+    let archive = tmp.path().join("malformed");
+    for binding in [serde_json::json!("invalid"), serde_json::json!([null, 2])] {
+        source
+            .db
+            .put("proof_attempts", &[&"a".repeat(64)], &binding)?;
+        assert!(source.backup(&archive).is_err());
+        assert!(!archive.exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn corrupt_fetched_intent_cannot_become_restore_evidence() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();

@@ -59,11 +59,9 @@ impl Walk {
         if !self.intents.contains_key(id) {
             let cached = r.db.get::<String>("identity_intents", &[id])?;
             let raw = if let Some(raw) = cached {
-                #[cfg(feature = "hub-trials")]
                 r.prepare.count(|c| c.intent_hits += 1);
                 raw
             } else {
-                #[cfg(feature = "hub-trials")]
                 r.prepare.count(|c| c.intent_misses += 1);
                 if self.local.is_none() {
                     let mut intents = BTreeMap::new();
@@ -238,7 +236,6 @@ impl Walk {
             todo.extend(parents.iter().cloned());
             graph.insert(id, parents);
         }
-        #[cfg(feature = "hub-trials")]
         r.prepare.count(|c| {
             c.graph_walks += 1;
             c.graph_visited += graph.len();
@@ -357,20 +354,24 @@ impl Walk {
 impl Repo {
     /// Derive the stable identity using local metadata only.
     pub fn file_identity(&self, head: &str, path: &str) -> Result<FileIdentity> {
-        #[cfg(feature = "hub-trials")]
         let _phase = self.prepare.phase("identity");
-        // Publication can already own the writer while rechecking an inverse.
         let tx = self
             .db
             .is_autocommit()
             .then(|| self.db.unchecked_transaction())
             .transpose()?;
-        let result = Walk::default().trace(self, head, path)?;
-        #[cfg(feature = "hub-trials")]
-        self.prepare.count(|c| c.visited += result.lineage.len());
+        let result = self.trace_identity(head, path)?;
         if let Some(tx) = tx {
             tx.commit()?;
         }
+        Ok(result)
+    }
+
+    // Inverse planning pins immutable inputs and rechecks their epoch and
+    // rewrite set before using the result. Don't hold the writer for a trace.
+    pub(crate) fn trace_identity(&self, head: &str, path: &str) -> Result<FileIdentity> {
+        let result = Walk::default().trace(self, head, path)?;
+        self.prepare.count(|c| c.visited += result.lineage.len());
         Ok(result)
     }
 

@@ -1,8 +1,11 @@
+use crate::hub::delivery::Admission;
 use crate::kv::{self, Db, Transaction};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, path::Path};
+
+pub(crate) mod prepare;
 
 pub type Id = String;
 
@@ -87,14 +90,22 @@ pub struct Stats {
     pub blob_bytes_written: u64,
 }
 
+use crate::authority::Binding;
+
+impl Repo {
+    pub(crate) fn session(&self) -> Option<&Binding> {
+        self.db.session.get().map(AsRef::as_ref)
+    }
+
+    pub(crate) fn managed_session(&self) -> Result<&Binding> {
+        self.session().context("expected managed session")
+    }
+}
+
 pub struct Repo {
     pub(crate) db: Db,
     pub(crate) actor: Id,
-    // Session state belongs to this handle, not to the shared database.
-    pub(crate) hub_guard: Cell<Option<i64>>,
-    pub(crate) hub_principal: std::cell::OnceCell<(String, bool)>,
-    #[cfg(feature = "hub-trials")]
-    pub(crate) prepare: crate::hub::trials::prepare::Detail,
+    pub(crate) prepare: prepare::Detail,
     stats: Cell<Stats>,
     last_changes: Cell<u64>,
     pub(crate) transfer_limit: usize,
@@ -138,7 +149,7 @@ impl Prepared {
     }
     pub(crate) fn store_all(repo: &Repo, objects: impl Iterator<Item = Self>) -> Result<()> {
         for object in objects {
-            repo.insert(object.kind, &object.id, &object.data)?;
+            repo.insert(object.kind, &object.id, &object.data, Admission::ANONYMOUS)?;
         }
         Ok(())
     }
@@ -219,14 +230,11 @@ impl Repo {
     }
     pub(crate) fn load(db: Db, actor: Id) -> Self {
         Self {
-            hub_guard: Cell::new(None),
-            hub_principal: std::cell::OnceCell::new(),
             transfer_limit: crate::sync::MAX_OBJECTS,
             walk_limits: Default::default(),
             last_changes: Cell::new(db.total_changes()),
             db,
             actor,
-            #[cfg(feature = "hub-trials")]
             prepare: Default::default(),
             stats: Cell::default(),
             ancestry: Default::default(),
@@ -241,10 +249,11 @@ impl Repo {
         );
         Ok(Self::load(db, actor))
     }
-    /// Publish a consistent copy at a new path using the current synchronous
-    /// WAL format. The source keeps its format; the copy keeps the recovery
-    /// receipts and their independent watermark, not the legacy sync floor.
+    /// Publish a consistent copy from a local handle at a new path using the
+    /// current synchronous WAL format. The source keeps its format; the copy
+    /// keeps the recovery receipts and watermark, not the legacy sync floor.
     pub fn checkpoint(&self, path: &Path) -> Result<()> {
+        ensure!(self.session().is_none(), "local repository handle required");
         self.db.checkpoint(path)
     }
     pub(crate) fn tracks_delivery(&self) -> Result<bool> {
@@ -264,20 +273,31 @@ impl Repo {
     pub(crate) fn write(&self) -> Result<Transaction<'_>> {
         let start = std::time::Instant::now();
         let tx = self.db.transaction()?;
-        if let Some(revision) = self.hub_guard.get() {
-            crate::hub::check_revision(self, revision)?;
+        if let Some(binding) = self.session() {
+            binding.check_revision(self)?;
         }
         self.count(|s| s.lock_wait_us += start.elapsed().as_micros() as u64);
         Ok(tx)
     }
     pub(crate) fn put(&self, kind: &str, body: &[u8]) -> Result<Id> {
+        self.put_with_admission(kind, body, Admission::ANONYMOUS)
+    }
+    pub(crate) fn put_with_admission(
+        &self,
+        kind: &str,
+        body: &[u8],
+        admission: Admission<'_>,
+    ) -> Result<Id> {
         ensure!(body.len() <= MAX_BYTES, "oversize object");
         let id = digest(kind, body);
-        self.insert(kind, &id, body)?;
+        self.insert(kind, &id, body, admission)?;
         Ok(id)
     }
-    fn insert(&self, kind: &str, id: &str, body: &[u8]) -> Result<()> {
-        if !self.db.insert_object(id, kind, body)? {
+    fn insert(&self, kind: &str, id: &str, body: &[u8], admission: Admission<'_>) -> Result<()> {
+        let inserted = self
+            .db
+            .insert_object(id, kind, body, || admission.record(self, kind, id))?;
+        if !inserted {
             ensure!(self.get(kind, id)? == body, "object mismatch");
         } else {
             self.count(|stats| {
@@ -303,7 +323,6 @@ impl Repo {
         );
         ensure!(digest(kind, &bytes) == id, "corrupt {kind}: {id}");
         let mut stats = self.stats.get();
-        #[cfg(feature = "hub-trials")]
         self.prepare.read(kind);
         stats.object_bytes_read += bytes.len() as u64;
         if kind == COMMIT {

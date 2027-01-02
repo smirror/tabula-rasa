@@ -58,8 +58,8 @@ pub(super) fn check(
             }
             if head == right
                 && file.is_some()
-                && repo.file_identity(right, path)?.file_id
-                    != repo.file_identity(identity, path)?.file_id
+                && repo.trace_identity(right, path)?.file_id
+                    != repo.trace_identity(identity, path)?.file_id
             {
                 return Err(conflict("file replacement on merge side", path));
             }

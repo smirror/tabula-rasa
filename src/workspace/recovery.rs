@@ -286,6 +286,24 @@ fn workspace_update_survives_exit() -> Result<()> {
 }
 
 #[test]
+fn workspace_lock_ends_even_if_a_spawn_still_references_the_descriptor() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let held = lock(&root)?;
+    // Simulate a concurrent spawn retaining the same open file description
+    // between fork and exec, even though the descriptor is close-on-exec.
+    let inherited = held.0.try_clone()?;
+    assert!(lock(&root).is_err());
+    drop(held);
+    let next = lock(&root)?;
+    drop(inherited);
+    assert!(lock(&root).is_err());
+    drop(next);
+    lock(&root)?;
+    Ok(())
+}
+
+#[test]
 fn workspace_recovery_preserves_intervening_edits() -> Result<()> {
     if let Some(dir) = env::var_os(DIR) {
         return child(Path::new(&dir));
@@ -304,9 +322,11 @@ fn workspace_recovery_preserves_intervening_edits() -> Result<()> {
         interrupt(&f, test, stage, false)?;
         fs::write(f.root.join(path), "mine")?;
         let edited = snapshot(&f.root)?;
-        assert!(
-            f.repo.workspace_recover(&f.root, REQUEST).is_err(),
-            "{stage} {path}"
+        let err = f.repo.workspace_recover(&f.root, REQUEST).unwrap_err();
+        assert_eq!(
+            crate::classify_error(&err),
+            crate::ErrorCode::Conflict,
+            "{stage} {path}: {err:#}"
         );
         assert_eq!(snapshot(&f.root)?, edited, "{stage} {path}");
         let status = f.repo.workspace_status(&f.root)?;
@@ -319,7 +339,12 @@ fn workspace_recovery_preserves_intervening_edits() -> Result<()> {
     interrupt(&f, test, "after-progress", false)?;
     fs::set_permissions(f.root.join("a"), fs::Permissions::from_mode(0o755))?;
     let edited = snapshot(&f.root)?;
-    assert!(f.repo.workspace_recover(&f.root, REQUEST).is_err());
+    let err = f.repo.workspace_recover(&f.root, REQUEST).unwrap_err();
+    assert_eq!(
+        crate::classify_error(&err),
+        crate::ErrorCode::Conflict,
+        "{err:#}"
+    );
     assert_eq!(snapshot(&f.root)?, edited);
     Ok(())
 }

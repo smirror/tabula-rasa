@@ -2,6 +2,22 @@ use super::*;
 use crate::{Change, File, Repo};
 
 mod durability;
+mod visibility;
+pub(super) use visibility::after_wal;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ordinary_ack_fsync_propagates_os_errors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ack = tempfile::tempfile_in(dir.path())?;
+    lease::sync_ack(&ack)?;
+    lease::sync_ack(&fs::File::open(dir.path())?)?;
+    let (socket, _peer) = std::os::unix::net::UnixStream::pair()?;
+    let fd: std::os::fd::OwnedFd = socket.into();
+    let err = lease::sync_ack(&fs::File::from(fd)).unwrap_err();
+    assert!(err.raw_os_error().is_some());
+    Ok(())
+}
 
 #[test]
 fn ambiguous_sync_fences_all_handles_and_replay_recovers_once() -> Result<()> {

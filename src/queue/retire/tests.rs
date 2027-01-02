@@ -128,7 +128,7 @@ fn retirement_between_admission_and_publication_rolls_back_the_whole_batch() -> 
     let candidate = r.batch("main", 2)?.candidate.unwrap();
     let proof = r.verify_rule(&candidate, &rule, None)?.proof;
     let err = r
-        .adopt_impl(&proof, "publish", None, false, || {
+        .adopt_impl(&proof, "publish", false, || {
             second.withdraw("main", "retire").unwrap();
         })
         .unwrap_err();

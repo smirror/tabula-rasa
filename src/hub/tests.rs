@@ -70,6 +70,77 @@ fn unowned_rows_stay_local_and_repeat_requests_cannot_change_payload() -> Result
 }
 
 #[test]
+fn direct_adoption_requires_a_current_publish_grant_even_for_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hub");
+    let r = Repo::init(&path)?;
+    let head = input(&r)?;
+    let initial = r.tip("main")?;
+    r.set_policy(&policy())?;
+    call(
+        &path,
+        'a',
+        json!({"op":"submit","head":head,"request":"job"}),
+    )?;
+    let batch = call(&path, 'c', json!({"op":"prepare","limit":1}))?;
+    let id = batch["candidate"].as_str().unwrap();
+    let verifier = Repo::open(&path)?;
+    Session::open(&verifier, &"c".repeat(64))?;
+    let proof = verifier
+        .verify_managed(verifier.managed_session()?, id, None)?
+        .proof;
+    assert!(verifier.adopt(&proof, "land").is_err());
+    assert!(verifier.measure_adoption(&proof, "land", true).is_err());
+    assert_eq!(r.tip("main")?, initial);
+
+    let publisher = Repo::open(&path)?;
+    Session::open(&publisher, &"d".repeat(64))?;
+    let tip = publisher.measure_adoption(&proof, "land", false)?.0;
+    assert_eq!(tip.head, head);
+    assert_eq!(publisher.adopt(&proof, "land")?, tip);
+    assert!(verifier.adopt(&proof, "land").is_err());
+    r.set_policy(&policy())?;
+    assert!(publisher.adopt(&proof, "land").is_err());
+    Ok(())
+}
+
+#[test]
+fn bound_local_checks_cannot_steer_managed_scheduling() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hub");
+    let r = Repo::init(&path)?;
+    let head = input(&r)?;
+    r.set_policy(&policy())?;
+    call(
+        &path,
+        'a',
+        json!({"op":"submit","head":head,"request":"job"}),
+    )?;
+    let prepare = || call(&path, 'c', json!({"op":"prepare","limit":1}));
+    let batch = prepare()?;
+    let id = batch["candidate"].as_str().unwrap();
+    for leaf in ["e", "c"] {
+        let bound = Repo::open(&path)?;
+        Session::open(&bound, &leaf.repeat(64))?;
+        assert!(
+            bound
+                .verify_rule(id, &Rule::nonempty("missing"), None)
+                .is_err()
+        );
+        assert!(
+            bound
+                .verify(id, &["check".into()], &["/usr/bin/true".into()])
+                .is_err()
+        );
+        assert!(!r.db.contains("check_attempts", &[id])?);
+        assert_eq!(prepare()?["candidate"], batch["candidate"]);
+    }
+    call(&path, 'c', json!({"op":"check","candidate":id}))?;
+    assert_eq!(r.db.required::<i64>("check_attempts", &[id])?, 1);
+    Ok(())
+}
+
+#[test]
 fn only_current_service_success_can_publish_and_same_request_is_atomic() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("hub");
@@ -137,15 +208,15 @@ fn overtaken_managed_rereads_cannot_retire_a_newer_success() -> Result<()> {
     let id = batch["candidate"].as_str().unwrap();
     let check = json!({"op":"check","candidate":id});
     let old = rpc('c', check.clone())?;
-    let op = Session::open(&r, &"c".repeat(64))?;
+    Session::open(&r, &"c".repeat(64))?;
     let pending = r.start_check(id)?;
     let fresh = rpc('c', check)?;
     let saved = r.candidate(id)?;
     assert!(r.db.remove_object(id)?);
-    assert!(r.check_candidate(&op, id, pending).is_err());
+    assert!(r.check_candidate(id, pending).is_err());
     for action in ["retry", "reuse"] {
         let err = r
-            .proof_evidence(Some(&op), action, old["proof"].as_str().unwrap())
+            .proof_evidence(action, old["proof"].as_str().unwrap())
             .unwrap_err();
         assert!(!err.is::<crate::gap::Need>());
     }
@@ -196,6 +267,59 @@ fn managed_start_scopes_only_an_unbound_legacy_gap() -> Result<()> {
 }
 
 #[test]
+fn managed_check_commits_start_then_proof_and_registration_together() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hub");
+    let r = Repo::init(&path)?;
+    let head = input(&r)?;
+    r.set_policy(&policy())?;
+    call(
+        &path,
+        'a',
+        json!({"op":"submit","head":head,"request":"job"}),
+    )?;
+    let batch = call(&path, 'c', json!({"op":"prepare","limit":1}))?;
+    let id = batch["candidate"].as_str().unwrap();
+    Session::open(&r, &"c".repeat(64))?;
+    let operator = r.managed_session()?;
+    let ack = || -> Result<u64> {
+        let bytes = std::fs::read(path.join("TABULA-ACK"))?;
+        let n = u64::from_be_bytes(bytes[..8].try_into()?);
+        assert_eq!(bytes[8..], (!n).to_be_bytes());
+        Ok(n)
+    };
+    let before = ack()?;
+    let first = r.verify_managed(operator, id, None)?;
+    assert_eq!(ack()? - before, 2);
+
+    // Force registration to fail after staging the local proof. Only the
+    // durable start should survive, superseding the earlier success.
+    let mut next = r.verification(&first.proof)?;
+    assert_eq!(next.attempt, 1);
+    next.attempt = 2;
+    let proof = crate::store::digest(crate::integrate::VERIFIED, &serde_json::to_vec(&next)?);
+    r.db.insert(
+        "hub_proofs",
+        &[&proof],
+        &(operator.revision, &operator.principal),
+    )?;
+    let before = ack()?;
+    let error = r.verify_managed(operator, id, None).unwrap_err();
+    assert_eq!(error.to_string(), "duplicate hub_proofs entry");
+    assert_eq!(ack()? - before, 1);
+    assert!(r.db.object(&proof)?.is_none());
+    assert!(!r.db.contains("proof_attempts", &[&proof])?);
+    assert!(!r.attempt_is_valid(id, 1)?);
+    assert_eq!(r.db.required::<i64>("check_attempts", &[id])?, 2);
+
+    let before = ack()?;
+    let retry = r.verify_managed(operator, id, None)?;
+    assert_eq!(ack()? - before, 2);
+    assert_eq!(r.verification(&retry.proof)?.attempt, 3);
+    Ok(())
+}
+
+#[test]
 fn invalidated_same_attempt_cannot_register_or_adopt_until_next_attempt() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("hub");
@@ -217,10 +341,11 @@ fn invalidated_same_attempt_cannot_register_or_adopt_until_next_attempt() -> Res
     r.db.replace_object(&cid, "candidate", &raw)?;
     assert!(r.require_intact_attempt(&cid, 1).is_err());
     assert!(r.adopt(&saved, "local").is_err());
-    let operator = Session::open(&r, &"c".repeat(64))?;
+    Session::open(&r, &"c".repeat(64))?;
+    let operator = r.managed_session()?;
     let tx = r.write()?;
     assert!(
-        r.register_proof(&tx, &cid, &saved, 1, r.tip("main")?.generation, &operator)
+        r.register_proof(&tx, &cid, &saved, 1, r.tip("main")?.generation, operator)
             .is_err()
     );
     tx.rollback()?;
@@ -232,12 +357,14 @@ fn invalidated_same_attempt_cannot_register_or_adopt_until_next_attempt() -> Res
         &[&cid],
         &(proof, Some(3_i64), generation, true),
     )?;
-    assert!(r.verify_rule(&cid, &settings.rule, None).is_err());
+    let local = Repo::open(&path)?;
+    assert!(local.verify_rule(&cid, &settings.rule, None).is_err());
     assert!(
-        r.verify(&cid, &["check".into()], &["/usr/bin/true".into()])
+        local
+            .verify(&cid, &["check".into()], &["/usr/bin/true".into()])
             .is_err()
     );
-    let fresh = r.verify_managed(&operator, &cid, Some(&saved))?;
+    let fresh = r.verify_managed(operator, &cid, Some(&saved))?;
     assert!(!fresh.reused);
     assert_ne!(fresh.proof, saved);
     let tip = rpc(
@@ -279,6 +406,67 @@ fn prepare_defers_only_current_managed_rejections_and_select_still_retries() -> 
     r.set_policy(&policy())?;
     assert_eq!(rpc('c', prepare)?["candidate"], candidate);
     rpc('c', check)?;
+    Ok(())
+}
+
+#[test]
+fn managed_retry_is_scoped_to_candidate_policy_and_attempt() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("hub");
+    let r = Repo::init(&path)?;
+    r.enable_cancellation()?;
+    let head = input(&r)?;
+    let mut reject = policy();
+    reject.rule = Rule::nonempty("missing");
+    r.set_policy(&reject)?;
+    let rpc = |op| call(&path, 'c', op);
+    let prepare = || rpc(json!({"op":"prepare","limit":2}));
+    call(
+        &path,
+        'a',
+        json!({"op":"submit","head":head,"request":"job"}),
+    )?;
+    let candidate = prepare()?["candidate"].clone();
+    let id = candidate.as_str().unwrap();
+    let check = || rpc(json!({"op":"check","candidate":candidate}));
+    assert!(check().is_err());
+    assert_eq!(prepare()?["deferred"], json!(["hub/a/job"]));
+
+    // A matching head on a different receipt does not clear job's failure.
+    call(
+        &path,
+        'b',
+        json!({"op":"submit","head":head,"request":"other"}),
+    )?;
+    let other = prepare()?;
+    assert_ne!(other["candidate"], candidate);
+    assert_eq!(other["deferred"], json!(["hub/a/job"]));
+    assert_eq!(other["included"], json!(["hub/b/other"]));
+    call(&path, 'b', json!({"op":"withdraw","request":"other"}))?;
+
+    // Closed checks are deterministic: rotate policy, not the candidate.
+    r.set_policy(&policy())?;
+    assert_eq!(prepare()?["candidate"], candidate);
+    let proof = check()?["proof"].as_str().unwrap().to_string();
+    assert_eq!(prepare()?["candidate"], candidate);
+    let tx = r.write()?;
+    r.mark_attempt_incomplete(&tx, id)?;
+    tx.commit()?;
+    let publish = || {
+        call(
+            &path,
+            'd',
+            json!({"op":"publish","proof":proof,"request":"land"}),
+        )
+    };
+    assert!(publish().is_err());
+    check()?;
+    assert!(publish().is_err());
+    r.set_policy(&reject)?;
+    assert_eq!(prepare()?["candidate"], candidate);
+    assert!(check().is_err());
+    assert_eq!(prepare()?["deferred"], json!(["hub/a/job"]));
+    assert!(publish().is_err());
     Ok(())
 }
 

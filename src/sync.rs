@@ -30,11 +30,18 @@ const MAX_TRANSFER: u64 = 2 * 1024 * 1024 * 1024;
 
 // An inventory must enumerate every object and fit one transfer. An audit
 // enumerates the same graph locally. Only admission can prune proven subtrees.
-#[derive(Clone, Copy)]
-enum Walk {
+enum Walk<'a> {
     Inventory,
     Audit,
-    Admission(i64),
+    Admission(i64, Option<&'a mut SubmissionProofs>),
+}
+
+#[derive(Default)]
+pub(crate) struct SubmissionProofs {
+    pub(crate) tail: crate::cert::CertificateTail,
+    // Ordinary heads already walked for completeness. A pruned commit is
+    // only a frontier, never evidence of absence of a pending inverse.
+    pub(crate) guarded: Option<crate::revert::GuardCheck>,
 }
 
 // Bound the traversal, not the size of the store. Count aliases and the
@@ -67,7 +74,7 @@ struct Header {
 
 /// Stage only verified, inert objects. A writer lock lasts for a bounded
 /// local batch, never for an input read. Completion and rewrite publication
-/// remain a separate all-or-nothing transaction.
+/// remain all-or-nothing; the last bounded batch can join that transaction.
 #[derive(Default)]
 struct FrameBatch<'a> {
     frames: Vec<(&'a str, Vec<u8>)>,
@@ -87,10 +94,14 @@ impl<'a> FrameBatch<'a> {
             return Ok(());
         }
         let tx = repo.write()?;
+        self.stage(repo)?;
+        tx.commit()
+    }
+    fn stage(&mut self, repo: &Repo) -> Result<()> {
+        ensure!(!repo.db.is_autocommit(), "missing frame transaction");
         for (kind, body) in self.frames.drain(..) {
             repo.put(kind, &body)?;
         }
-        tx.commit()?;
         self.bytes = 0;
         Ok(())
     }
@@ -104,7 +115,7 @@ impl Repo {
         &self,
         head: &str,
         events: &[(Id, Rewrite)],
-        walk: Walk,
+        mut walk: Walk<'_>,
     ) -> Result<BTreeMap<Id, (String, usize)>> {
         let start = Instant::now();
         let limits = &self.walk_limits;
@@ -117,6 +128,10 @@ impl Repo {
         // Verified events may still be staged. Use their canonical bytes so
         // the receiver can validate the graph before taking a writer lock.
         let relations: BTreeMap<_, _> = events.iter().map(|(id, event)| (id, event)).collect();
+        // A commit certificate covers an entirely ordinary ancestry. A
+        // rewrite anywhere in this walk disqualifies new commit certificates,
+        // not previously proven ordinary prefixes on this or another branch.
+        let mut ordinary = true;
         let mut required = BTreeSet::new();
         let mut pending = vec![(
             COMMIT,
@@ -142,13 +157,18 @@ impl Repo {
                     continue;
                 }
             }
-            // A split's two outputs can be reached by different paths. Never
-            // prune commit/event edges when provenance is present. Transfers
-            // and explicit audits always enumerate their entire closure.
-            if let Walk::Admission(epoch) = walk
-                && (matches!(kind, NODE | BLOB) || (kind == COMMIT && events.is_empty()))
+            // Never prune a rewrite edge: a split's two outputs can be
+            // reached by different paths. Transfers and audits stay exhaustive.
+            if let Walk::Admission(epoch, _) = walk
+                && matches!(kind, NODE | BLOB | COMMIT)
                 && self.certified(epoch, &id, kind, if kind == NODE { &prefix } else { "" })?
             {
+                if kind == COMMIT
+                    && let Walk::Admission(_, Some(proofs)) = &mut walk
+                    && let Some(check) = &mut proofs.guarded
+                {
+                    check.frontier(&id);
+                }
                 continue;
             }
             let body = if kind == REWRITE {
@@ -196,6 +216,7 @@ impl Repo {
                         }
                     }
                     if let Some((rid, event)) = producers.get(&id, &c)? {
+                        ordinary = false;
                         required.insert(rid.clone());
                         // Never expand from the first part of a split into a
                         // later, unrequested tip. Its event must be reachable
@@ -321,20 +342,27 @@ impl Repo {
         check_time()?;
         // Never certify provisional rows during series admission. Appending
         // unrelated objects cannot invalidate proofs of immutable dependencies.
-        if let Walk::Admission(epoch) = walk
+        if let Walk::Admission(epoch, tail) = walk
             && self.db.is_autocommit()
         {
-            self.certify(
-                epoch,
-                found
-                    .iter()
-                    .filter_map(|(id, (kind, _))| match kind.as_str() {
-                        NODE => Some((id, NODE, prefixes[id].as_str())),
-                        BLOB => Some((id, BLOB, "")),
-                        COMMIT if events.is_empty() => Some((id, COMMIT, "")),
-                        _ => None,
-                    }),
-            )?;
+            let rows = found
+                .iter()
+                .filter_map(|(id, (kind, _))| match kind.as_str() {
+                    NODE => Some((id, NODE, prefixes[id].as_str())),
+                    BLOB => Some((id, BLOB, "")),
+                    COMMIT if ordinary => Some((id, COMMIT, "")),
+                    _ => None,
+                });
+            if let Some(proofs) = tail {
+                if !ordinary {
+                    proofs.guarded = None;
+                } else if let Some(check) = &mut proofs.guarded {
+                    check.cover(&found);
+                }
+                self.defer_certificates(epoch, rows, &mut proofs.tail)?;
+            } else {
+                self.certify(epoch, rows)?;
+            }
         }
         Ok(found)
     }
@@ -368,9 +396,23 @@ impl Repo {
     }
     pub(crate) fn require_complete(&self, head: &str) -> Result<i64> {
         let epoch = self.epoch()?;
-        self.closure(head, &self.relations()?, Walk::Admission(epoch))?;
+        self.closure(head, &self.relations()?, Walk::Admission(epoch, None))?;
         self.check_epoch(epoch)?;
         Ok(epoch)
+    }
+    pub(crate) fn submission_proofs(&self, head: &str) -> Result<(i64, SubmissionProofs)> {
+        let epoch = self.epoch()?;
+        let mut proofs = SubmissionProofs {
+            guarded: self.guard_check(head, epoch)?,
+            ..Default::default()
+        };
+        self.closure(
+            head,
+            &self.relations()?,
+            Walk::Admission(epoch, Some(&mut proofs)),
+        )?;
+        self.check_epoch(epoch)?;
+        Ok((epoch, proofs))
     }
     fn manifest(&self, head: &str) -> Result<Header> {
         self.require_source()?;
@@ -427,9 +469,10 @@ impl Repo {
             }
         }
         ensure!(input.read(&mut [0])? == 0, "trailing bytes");
-        batch.flush(self)?;
-        // Validate local dependencies and publish rewrites and receipt atomically.
+        // No input remains. Validate against the staged tail and publish it
+        // with the rewrites and receipt, without an extra sync for small bundles.
         let tx = self.write()?;
+        batch.stage(self)?;
         let prior = self.replay(&sender, request, &payload)?;
         let mut events = self.relations()?;
         let existing: BTreeSet<_> = events.iter().map(|(id, _)| id.clone()).collect();

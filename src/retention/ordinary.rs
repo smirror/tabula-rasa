@@ -167,10 +167,7 @@ impl crate::Repo {
     /// Validate every locally stored ordinary object, including objects not
     /// reachable from refs. This makes no claim about missing dependencies.
     pub fn inspect_objects(&self) -> Result<BTreeMap<String, u64>> {
-        ensure!(
-            self.hub_guard.get().is_none(),
-            "local repository handle required"
-        );
+        ensure!(self.session().is_none(), "local repository handle required");
         let _gate = self.db.unchecked_transaction()?;
         self.inspect_objects_locked()
     }

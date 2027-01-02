@@ -1,5 +1,6 @@
 //! Authenticated hub operations. The transport supplies a CA-verified leaf;
 //! there is deliberately no principal, command or policy in the wire request.
+pub(crate) mod delivery;
 mod policy;
 #[cfg(test)]
 mod retention_policy_tests;
@@ -8,10 +9,12 @@ mod review;
 mod tests;
 #[cfg(feature = "hub-trials")]
 pub mod trials;
+use crate::authority::Binding;
+#[cfg(test)]
+use crate::integrate::attempts::HubAttempt;
 use crate::queue::Authority;
 use crate::{Batch, Candidate, Id, Repo, Submission, Verification};
 use anyhow::{Context, Result, ensure};
-pub(crate) use policy::check_revision;
 pub use policy::{Member, Policy, Session, short};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -118,27 +121,7 @@ impl std::fmt::Display for EvidenceRead {
     }
 }
 
-// Only the latest successful managed check can identify an absent proof.
-// This binding is never evidence for adoption.
-pub(crate) type HubAttempt = (Option<Id>, Option<i64>, Option<i64>, bool);
-
 impl Repo {
-    pub(crate) fn hub_proof_attempt(&self, proof: &str) -> Result<Option<(Id, i64)>> {
-        let mut bound = None;
-        for (key, (id, attempt, _, _)) in self.db.scan::<HubAttempt>("hub_attempts", &[])? {
-            if id.as_deref() == Some(proof)
-                && let Some(attempt) = attempt
-            {
-                ensure!(bound.is_none(), "ambiguous proof binding");
-                let [candidate] = key.as_slice() else {
-                    anyhow::bail!("invalid attempt key")
-                };
-                bound = Some((candidate.clone(), attempt));
-            }
-        }
-        Ok(bound)
-    }
-
     pub(crate) fn bind_owner(&self, target: &str, item: &Submission) -> Result<()> {
         ensure!(target == "main", "unmanaged target");
         let (owner, _) = parts(&item.request)?;
@@ -171,11 +154,10 @@ impl Repo {
 
     fn authorize_inputs(
         &self,
-        session: &Session,
+        session: &Binding,
         c: &Candidate,
         answered: &[String],
     ) -> Result<()> {
-        #[cfg(feature = "hub-trials")]
         let _phase = self.prepare.phase("authorization");
         ensure!(
             c.target == "main" && !c.submissions.is_empty(),
@@ -206,12 +188,11 @@ impl Repo {
         else {
             return Ok(false);
         };
-        Ok(self.db.get::<i64>("check_attempts", &[id])? == Some(attempt))
+        self.attempt_matches(id, attempt)
     }
 
-    fn register_batch(&self, s: &Session, batch: &Batch) -> Result<()> {
+    fn register_batch(&self, s: &Binding, batch: &Batch) -> Result<()> {
         if let Some(id) = &batch.candidate {
-            #[cfg(feature = "hub-trials")]
             let _phase = self.prepare.phase("register");
             let tx = self.write()?;
             let candidate = self.candidate(id)?;
@@ -234,38 +215,17 @@ impl Repo {
     fn register_candidate(
         &self,
         tx: &crate::kv::Transaction<'_>,
-        s: &Session,
+        s: &Binding,
         id: &str,
         candidate: &Candidate,
         answers: String,
     ) -> Result<()> {
-        let (proof, attempt, generation, incomplete) = tx
-            .get::<HubAttempt>("hub_attempts", &[id])?
-            .unwrap_or_default();
-        if generation.is_none() {
-            tx.put(
-                "hub_attempts",
-                &[id],
-                &(
-                    proof,
-                    attempt,
-                    Some(candidate.expected.generation),
-                    incomplete,
-                ),
-            )?;
-        }
+        self.register_generation(tx, id, candidate.expected.generation)?;
         let revision = s.revision.to_string();
         if !tx.contains("hub_candidates", &[id, &revision])? {
             tx.insert("hub_candidates", &[id, &revision], &answers)?;
         }
         Ok(())
-    }
-
-    fn registered_generation(&self, id: &str) -> Result<Option<i64>> {
-        Ok(self
-            .db
-            .get::<HubAttempt>("hub_attempts", &[id])?
-            .and_then(|row| row.2))
     }
 
     fn candidate_answers(
@@ -279,7 +239,7 @@ impl Repo {
             .context("no active managed candidate")?;
         review::decode_answers(&answers)
     }
-    fn managed_candidate(&self, s: &Session, id: &str) -> Result<Candidate> {
+    fn managed_candidate(&self, s: &Binding, id: &str) -> Result<Candidate> {
         let (answers, _) = self.candidate_answers(id, s.revision)?;
         let c = self.candidate(id).context(EvidenceRead)?;
         self.authorize_inputs(s, &c, &answers)?;
@@ -291,7 +251,7 @@ impl Repo {
     // not silently turn an incomplete verification back into publish authority.
     fn managed_read<T>(
         &self,
-        s: &Session,
+        s: &Binding,
         op: &str,
         id: &str,
         read: impl FnOnce() -> Result<T>,
@@ -353,41 +313,14 @@ impl Repo {
             }
             Err(e) => return Err(e),
         };
-        // On legacy or still-unchecked registrations there may be no bound
-        // proof. Capture the current attempt, never a future local success.
-        let observed = tx
-            .get::<i64>("check_attempts", &[&candidate])?
-            .unwrap_or_default();
-        let (proof, attempt, generation, _) = tx
-            .get::<HubAttempt>("hub_attempts", &[&candidate])?
-            .unwrap_or_default();
-        let proof = proof.filter(|_| attempt == Some(observed));
-        tx.put(
-            "hub_attempts",
-            &[&candidate],
-            &(proof, Some(observed), generation, true),
-        )?;
+        self.mark_attempt_incomplete(&tx, &candidate)?;
         tx.commit()?;
         ensure!(disclose, "unavailable evidence");
         s.require("read")?;
         Err(crate::gap::Need::for_operation(error, op, id))
     }
 
-    // Also fence publication and verification reuse inside their final write
-    // transactions. Rebuilding the object does not restore its authority.
-    pub(crate) fn require_intact_attempt(&self, candidate: &str, attempt: i64) -> Result<()> {
-        if let Some((_, retired, _, true)) =
-            self.db.get::<HubAttempt>("hub_attempts", &[candidate])?
-        {
-            ensure!(
-                retired.is_some_and(|n| n < attempt),
-                "incomplete verification; check again"
-            );
-        }
-        Ok(())
-    }
-
-    fn managed_proof(&self, s: &Session, id: &str, op: &str) -> Result<(Candidate, Verification)> {
+    fn managed_proof(&self, s: &Binding, id: &str, op: &str) -> Result<(Candidate, Verification)> {
         let (_, verifier) = self
             .db
             .get::<(i64, String)>("hub_proofs", &[id])?
@@ -409,7 +342,10 @@ impl Repo {
 
     // Preflight released its lock. Never use a bare local read for the
     // second observation, or let an overtaken check retire a newer attempt.
-    pub(crate) fn check_candidate(&self, s: &Session, id: &str, attempt: i64) -> Result<Candidate> {
+    pub(crate) fn check_candidate(&self, id: &str, attempt: i64) -> Result<Candidate> {
+        let Some(s) = self.session() else {
+            return self.candidate(id);
+        };
         #[cfg(feature = "hub-trials")]
         trials::gate("check-reread");
         self.managed_read(s, "check", id, || {
@@ -418,13 +354,8 @@ impl Repo {
         })
     }
 
-    pub(crate) fn proof_evidence(
-        &self,
-        session: Option<&Session>,
-        op: &str,
-        id: &str,
-    ) -> Result<(Candidate, Verification)> {
-        if let Some(s) = session {
+    pub(crate) fn proof_evidence(&self, op: &str, id: &str) -> Result<(Candidate, Verification)> {
+        if let Some(s) = self.session() {
             #[cfg(feature = "hub-trials")]
             trials::gate("proof-reread");
             return self.managed_read(s, op, id, || self.managed_proof(s, id, op));
@@ -435,7 +366,7 @@ impl Repo {
 
     fn verify_managed(
         &self,
-        s: &Session,
+        s: &Binding,
         candidate: &str,
         prior: Option<&str>,
     ) -> Result<crate::Checked> {
@@ -448,33 +379,12 @@ impl Repo {
             self.managed_read(s, "reuse", id, || self.managed_proof(s, id, "reuse"))
                 .is_ok()
         });
-        let check = self
-            .verify_rule_with(candidate, &s.policy.rule, reusable, Some(s))
-            .map_err(|e| crate::gap::Need::for_operation(e, "check", &c.head))?;
-        #[cfg(feature = "hub-trials")]
-        trials::gate("before-register-proof");
-        let tx = self.write()?;
-        // The proof is local until registration commits. Its save transaction
-        // already bound the exact attempt, even if another check overtook us.
-        let attempt = match self.read_verification(&check.proof) {
-            Ok(v) => v.attempt,
-            Err(e) => {
-                self.retire_proof(&check.proof)?;
-                tx.commit()?;
-                return Err(e);
-            }
-        };
-        self.check_attempt(candidate, attempt)?;
-        self.register_proof(
-            &tx,
-            candidate,
-            &check.proof,
-            attempt,
-            c.expected.generation,
-            s,
-        )?;
-        tx.commit()?;
-        Ok(check)
+        // Register the exact attempt staged by save_verification. No committed
+        // local proof can disappear or need retirement between these steps.
+        self.verify_rule_with(candidate, &s.policy.rule, reusable, |tx, proof, attempt| {
+            self.register_proof(tx, candidate, proof, attempt, c.expected.generation, s)
+        })
+        .map_err(|e| crate::gap::Need::for_operation(e, "check", &c.head))
     }
 
     fn register_proof(
@@ -484,20 +394,16 @@ impl Repo {
         proof: &str,
         attempt: i64,
         generation: i64,
-        s: &Session,
+        s: &Binding,
     ) -> Result<()> {
-        self.require_intact_attempt(candidate, attempt)?;
+        self.require_valid_attempt(candidate, attempt)?;
         // The proof ID covers the candidate and attempt. Reserve it exactly once
         // in the same transaction that replaces the current candidate binding.
         tx.insert("hub_proofs", &[proof], &(s.revision, &s.principal))?;
-        tx.put(
-            "hub_attempts",
-            &[candidate],
-            &(Some(proof), Some(attempt), Some(generation), false),
-        )
+        self.bind_managed_attempt(tx, candidate, proof, attempt, generation)
     }
 
-    fn publish_managed(&self, s: &Session, proof: &str, key: &str) -> Result<crate::Tip> {
+    fn publish_managed(&self, s: &Binding, proof: &str, key: &str) -> Result<crate::Tip> {
         s.require("adopt")?;
         // A successful response is historical data, not a fresh grant to
         // publish. Return it only for this principal and this exact payload.
@@ -509,14 +415,14 @@ impl Repo {
         })?;
         // The immediate transaction also checks the immutable policy revision.
         let tip = self
-            .adopt_impl(proof, key, Some(s), false, || {})
+            .adopt_impl(proof, key, false, || {})
             .map_err(|e| crate::gap::Need::for_operation(e, "publish", &candidate.head))?;
         #[cfg(feature = "hub-trials")]
         trials::gate("after-publish");
         Ok(tip)
     }
 
-    fn settle(&self, s: &Session, receipt: &str, request: &str) -> Result<Value> {
+    fn settle(&self, s: &Binding, receipt: &str, request: &str) -> Result<Value> {
         for grant in ["read", "verify", "adopt"] {
             s.require(grant)?;
         }
@@ -564,8 +470,8 @@ impl Repo {
         call: Value,
         history: &crate::integrate::HistorySlot,
     ) -> Result<Value> {
-        ensure!(self.hub_guard.get() == Some(s.revision), "unbound session");
         s.current(self)?;
+        let s = self.managed_session()?;
         let action = serde_json::from_value::<Call>(call)?;
         #[cfg(feature = "hub-trials")]
         let _trace = trials::Trace::begin(
@@ -711,13 +617,11 @@ impl Repo {
                 Ok(json!(b))
             }
             Call::Prepare { limit } => {
-                #[cfg(feature = "hub-trials")]
                 let grants = self.prepare.phase("authorization");
                 s.require("verify")?;
                 s.require("read")?;
-                #[cfg(feature = "hub-trials")]
                 drop(grants);
-                let mut batch = history.with_verified(self, || self.managed_batch(s, limit))?;
+                let mut batch = history.with_verified(self, || self.managed_batch(limit))?;
                 self.register_batch(s, &batch)?;
                 batch.details.clear();
                 Ok(json!(batch))
@@ -728,12 +632,10 @@ impl Repo {
                 let (old, prior) = self.managed_read(s, "retry", &proof, || {
                     self.managed_proof(s, &proof, "retry")
                 })?;
-                let retry = self
-                    .retry_with(&proof, Some(s))
-                    .and_then(|batch| match batch {
-                        Some(b) => Ok(b),
-                        None => self.managed_batch(s, old.submissions.len()),
-                    });
+                let retry = self.retry_batch(&proof).and_then(|batch| match batch {
+                    Some(b) => Ok(b),
+                    None => self.managed_batch(old.submissions.len()),
+                });
                 // An incomplete walk can stop before retry_batch's normal
                 // attempt fence. Recheck before disclosing a dependency to
                 // the authorized operator (not necessarily the first verifier).

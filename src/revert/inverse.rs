@@ -47,8 +47,8 @@ pub(super) fn plan(
     }
     let mut identities = std::collections::BTreeMap::new();
     for path in new.keys() {
-        let id = repo.file_identity(after, path)?.file_id;
-        if old.contains_key(path) && repo.file_identity(before, path)?.file_id != id {
+        let id = repo.trace_identity(after, path)?.file_id;
+        if old.contains_key(path) && repo.trace_identity(before, path)?.file_id != id {
             return Err(conflict("integration replaced file identity", path));
         }
         identities.insert(path, id);
@@ -105,7 +105,7 @@ pub(super) fn plan(
                 && commit.parents.len() == 2
                 && file.is_some()
                 && let Some(id) = identities.get(path)
-                && repo.file_identity(&head, path)?.file_id != *id
+                && repo.trace_identity(&head, path)?.file_id != *id
             {
                 return Err(conflict("later file replacement", path));
             }

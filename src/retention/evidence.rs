@@ -69,10 +69,7 @@ fn parts<const N: usize>(key: Vec<String>) -> Result<[String; N]> {
 impl Repo {
     /// Read persisted roots under the same writer gate as the authoritative receipts.
     pub fn retention_evidence(&self) -> Result<Evidence> {
-        ensure!(
-            self.hub_guard.get().is_none(),
-            "local repository handle required"
-        );
+        ensure!(self.session().is_none(), "local repository handle required");
         let _gate = self.db.unchecked_transaction()?;
         self.retention_evidence_locked()
     }

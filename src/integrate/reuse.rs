@@ -39,7 +39,6 @@ impl HistorySlot {
 
 impl Ancestry {
     fn matches(&self, repo: &Repo) -> Result<bool> {
-        #[cfg(feature = "hub-trials")]
         let _phase = repo.prepare.phase("physical");
         // combine checks again before the first use and on return. A miss,
         // changed epoch or incomplete index falls back to ordered walks.

@@ -1,4 +1,4 @@
-use super::{Submission, SubmissionStatus};
+use super::{Publication, Submission, SubmissionStatus};
 use crate::{ErrorCode, Repo, error::failure};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ pub(crate) enum Authority<'a> {
 
 impl Repo {
     pub fn enable_cancellation(&self) -> Result<()> {
-        if self.hub_guard.get().is_some() {
+        if self.session().is_some() {
             return Err(failure(ErrorCode::Refused, "local administration only"));
         }
         let tx = self.write()?;
@@ -44,11 +44,9 @@ impl Repo {
         item: &Submission,
     ) -> Result<()> {
         let allowed = match actor {
-            Authority::Local => self.hub_guard.get().is_none(),
+            Authority::Local => self.session().is_none(),
             Authority::Managed(principal) => {
-                self.hub_principal
-                    .get()
-                    .is_some_and(|(name, _)| name == principal)
+                self.session().is_some_and(|s| s.principal == principal)
                     && target == "main"
                     && item
                         .request
@@ -57,7 +55,7 @@ impl Repo {
                         .is_some_and(|(owner, _)| owner == principal)
             }
             Authority::Pinned(sender) => {
-                self.hub_guard.get().is_none()
+                self.session().is_none()
                     && item
                         .request
                         .strip_prefix(sender)
@@ -195,16 +193,10 @@ impl Repo {
             }
             self.check_epoch(epoch)?;
         }
-        let (payload, sequence) = self.pending_receipt(target, &old.submission)?;
-        let key = [target, request];
-        let marker = serde_json::to_string(&serde_json::json!({"retired": state}))?;
-        tx.put("submissions", &key, &(payload, Some(marker), sequence))?;
-        if !tx.delete("pending_submissions", &key)? {
-            return Err(failure(
-                ErrorCode::InvalidData,
-                "missing pending submission",
-            ));
-        }
+        self.pending_receipt(target, &old.submission)?
+            .mark(Publication::Retired {
+                retired: state.clone(),
+            })?;
         if let Some(next) = &replacement {
             self.insert_submission(&tx, target, next, actor)?;
         }

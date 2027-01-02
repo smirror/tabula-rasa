@@ -130,7 +130,7 @@ pub(super) fn recover(path: &Path, db: &DB) -> Result<u64> {
         persist_number(path, ACK, last)?;
     } else {
         // A prior owner may have died between rename and directory fsync.
-        fs::File::open(path)?.sync_all()?;
+        super::lease::sync_ack(&fs::File::open(path)?)?;
     }
     Ok(last)
 }

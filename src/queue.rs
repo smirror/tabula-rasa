@@ -13,6 +13,8 @@ mod compatibility;
 mod differential;
 mod ready;
 #[cfg(test)]
+mod recheck;
+#[cfg(test)]
 mod recovery;
 mod retire;
 pub(crate) use retire::Authority;
@@ -77,7 +79,7 @@ impl SubmissionStatus {
 
 // A guarded pending inverse must also fail closed for an older scheduler.
 // Neither marker has the fields of a Tip. Reject mixtures and future forms.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Publication {
     Adopted { head: Id, generation: i64 },
@@ -130,6 +132,39 @@ enum Selection {
 }
 
 type Receipt = (String, Option<String>, i64);
+
+// Only a checked pending row can change its marker. Keep its original bytes
+// and sequence together with the key throughout the caller's write transaction.
+pub(crate) struct PendingReceipt<'a> {
+    repo: &'a Repo,
+    key: [&'a str; 2],
+    payload: String,
+    sequence: i64,
+}
+
+impl PendingReceipt<'_> {
+    pub(crate) fn guard(self, inverse: Id) -> Result<()> {
+        self.mark(Publication::Guarded { inverse })
+    }
+
+    fn mark(self, state: Publication) -> Result<()> {
+        let marker = serde_json::to_string(&state)?;
+        self.repo.db.put(
+            "submissions",
+            &self.key,
+            &(self.payload, Some(marker), self.sequence),
+        )?;
+        if !matches!(state, Publication::Guarded { .. })
+            && !self.repo.db.delete("pending_submissions", &self.key)?
+        {
+            return Err(crate::error::failure(
+                crate::ErrorCode::InvalidData,
+                "missing pending submission",
+            ));
+        }
+        Ok(())
+    }
+}
 
 struct Pending {
     request: String,
@@ -224,15 +259,15 @@ impl Repo {
         request: &str,
         after: &[String],
     ) -> Result<SubmissionStatus> {
-        let actor = if let Some(revision) = self.hub_guard.get() {
-            crate::hub::check_revision(self, revision)?;
-            let Some((principal, true)) = self.hub_principal.get() else {
+        let actor = if let Some(session) = self.session() {
+            session.check_revision(self)?;
+            if !session.allows(&session.principal, "submit") {
                 return Err(crate::error::failure(
                     crate::ErrorCode::Refused,
                     "submit grant required",
                 ));
-            };
-            Authority::Managed(principal)
+            }
+            Authority::Managed(&session.principal)
         } else {
             Authority::Local
         };
@@ -268,22 +303,26 @@ impl Repo {
             return Ok(old);
         }
         // Missing *requests* can arrive later; the submitted version itself must exist.
-        let epoch = self.require_complete(source)?;
+        let (epoch, proofs) = self.submission_proofs(source)?;
         let tx = self.write()?;
         self.check_epoch(epoch)?;
         if let Some(old) = replay()? {
             return Ok(old);
         }
+        proofs.tail.stage(&tx, epoch)?;
+        if let Some(check) = proofs.guarded {
+            self.stage_guard_check(check)?;
+        }
         self.insert_submission(&tx, target, &entry, actor)?;
         #[cfg(test)]
         stop("before-submit");
         #[cfg(feature = "hub-trials")]
-        if self.hub_guard.get().is_some() {
+        if self.session().is_some() {
             crate::hub::trials::gate("before-submit");
         }
         tx.commit()?;
         #[cfg(feature = "hub-trials")]
-        if self.hub_guard.get().is_some() {
+        if self.session().is_some() {
             crate::hub::trials::gate("after-submit");
         }
         #[cfg(test)]
@@ -335,8 +374,12 @@ impl Repo {
         self.bind_receipt(actor, target, entry)
     }
 
-    pub(crate) fn pending_receipt(&self, target: &str, item: &Submission) -> Result<(String, i64)> {
-        let key = [target, &item.request];
+    pub(crate) fn pending_receipt<'a>(
+        &'a self,
+        target: &'a str,
+        item: &'a Submission,
+    ) -> Result<PendingReceipt<'a>> {
+        let key = [target, item.request.as_str()];
         let stale = || crate::error::failure(crate::ErrorCode::Conflict, "stale submission");
         let (payload, marker, sequence) = self
             .db
@@ -356,7 +399,12 @@ impl Repo {
             self.db.required::<i64>("pending_submissions", &key)? == sequence,
             "inconsistent pending submission"
         );
-        Ok((payload, sequence))
+        Ok(PendingReceipt {
+            repo: self,
+            key,
+            payload,
+            sequence,
+        })
     }
 
     /// Greedy topological order, with receipt order as the tie breaker. Keep
@@ -372,13 +420,9 @@ impl Repo {
         self.pick_batch(target, limit, expected, todo, Selection::Local, None)
     }
 
-    pub(crate) fn managed_batch(
-        &self,
-        session: &crate::hub::Session,
-        limit: usize,
-    ) -> Result<Batch> {
+    pub(crate) fn managed_batch(&self, limit: usize) -> Result<Batch> {
+        let session = self.managed_session()?;
         ensure!((1..=256).contains(&limit), "batch size must be 1..256");
-        #[cfg(feature = "hub-trials")]
         let tickets = self.prepare.phase("tickets");
         let tx = self.db.unchecked_transaction()?;
         let expected = self.tip("main")?;
@@ -392,20 +436,15 @@ impl Repo {
             if payload != row.payload {
                 continue;
             }
-            #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.rows += 1);
-            #[cfg(feature = "hub-trials")]
             let auth = self.prepare.phase("authorization");
             if session.allows(&owner, "submit") {
-                #[cfg(feature = "hub-trials")]
                 drop(auth);
-                #[cfg(feature = "hub-trials")]
                 self.prepare.count(|c| c.authorized += 1);
                 todo.push(row.decode()?);
             }
         }
         tx.commit()?;
-        #[cfg(feature = "hub-trials")]
         drop(tickets);
         self.pick_batch(
             "main",
@@ -486,9 +525,7 @@ impl Repo {
             let count = chosen.len();
             let mut later = vec![];
             for item in todo {
-                #[cfg(feature = "hub-trials")]
                 let deps = self.prepare.phase("dependencies");
-                #[cfg(feature = "hub-trials")]
                 self.prepare.count(|c| c.dependencies += item.after.len());
                 let mut missing = vec![];
                 for key in &item.after {
@@ -501,7 +538,6 @@ impl Repo {
                     }
                 }
                 if !missing.is_empty() {
-                    #[cfg(feature = "hub-trials")]
                     self.prepare.count(|c| c.waiting += 1);
                     report.waiting.insert(item.request.clone(), missing);
                     later.push(item);
@@ -518,12 +554,10 @@ impl Repo {
                     continue;
                 }
                 if isolated || (inverse.is_some() && !chosen.is_empty()) || chosen.len() == limit {
-                    #[cfg(feature = "hub-trials")]
                     self.prepare.count(|c| c.deferred += 1);
                     report.deferred.push(item.request);
                     continue;
                 }
-                #[cfg(feature = "hub-trials")]
                 drop(deps);
                 report.rows_compared += 1;
                 let locate = |e| self.comparison_failure(e, None);
@@ -539,7 +573,6 @@ impl Repo {
                         continue;
                     }
                     Combination::Blocked(plan, automatic) => {
-                        #[cfg(feature = "hub-trials")]
                         let _phase = self.prepare.phase("conflict");
                         let b = plan.base.clone();
                         let reason = plan.reason(&head, &item.source);
@@ -563,7 +596,6 @@ impl Repo {
                                 (b, next)
                             }
                             Review::Pending(conflict) => {
-                                #[cfg(feature = "hub-trials")]
                                 self.prepare.count(|c| c.pending += 1);
                                 if chosen.is_empty()
                                     && item.after.is_empty()
@@ -594,23 +626,19 @@ impl Repo {
                 };
                 let failed = match selection {
                     Selection::Explicit => false,
-                    Selection::Local => self
-                        .db
-                        .contains("failed_checks", &[&Self::candidate_id(&staged)?])?,
+                    Selection::Local => self.local_rejection(&Self::candidate_id(&staged)?)?,
                     Selection::Managed(revision) => {
                         self.managed_rejection(&Self::candidate_id(&staged)?, revision, &request)?
                     }
                 };
                 chosen = staged.submissions;
                 if failed {
-                    #[cfg(feature = "hub-trials")]
                     self.prepare.count(|c| c.deferred += 1);
                     chosen.pop();
                     report.deferred.push(request);
                     continue;
                 }
                 if reused {
-                    #[cfg(feature = "hub-trials")]
                     self.prepare.count(|c| c.reused += 1);
                     report.reused.push(request.clone());
                 }
@@ -636,9 +664,7 @@ impl Repo {
             report.rows_suppressed = cache.save(self, target)?;
         }
         if let Some(last) = chosen.last() {
-            #[cfg(feature = "hub-trials")]
             let _phase = self.prepare.phase("save");
-            #[cfg(feature = "hub-trials")]
             self.prepare.count(|c| c.included += chosen.len());
             // The candidate address binds every receipt and the final snapshot.
             let candidate = Candidate {
@@ -658,7 +684,12 @@ impl Repo {
         Ok(report)
     }
 
-    pub(crate) fn finish_batch(&self, c: &Candidate, tip: &Tip) -> Result<()> {
+    pub(crate) fn finish_batch(
+        &self,
+        c: &Candidate,
+        tip: &Tip,
+        mut inverse: Option<crate::revert::Plan>,
+    ) -> Result<()> {
         for item in &c.submissions {
             for key in &item.after {
                 ensure!(
@@ -667,18 +698,12 @@ impl Repo {
                     "unpublished dependency"
                 );
             }
-            let key = [c.target.as_str(), item.request.as_str()];
-            let (payload, sequence) = self.pending_receipt(&c.target, item)?;
-            self.validate_inverse(c, item)?;
-            self.db.put(
-                "submissions",
-                &key,
-                &(payload, Some(serde_json::to_string(tip)?), sequence),
-            )?;
-            ensure!(
-                self.db.delete("pending_submissions", &key)?,
-                "missing pending submission"
-            );
+            let receipt = self.pending_receipt(&c.target, item)?;
+            self.validate_inverse(c, item, inverse.take())?;
+            receipt.mark(Publication::Adopted {
+                head: tip.head.clone(),
+                generation: tip.generation,
+            })?;
         }
         Ok(())
     }
@@ -789,6 +814,12 @@ fn receipt_and_publication_survive_response_loss() -> Result<()> {
         );
         assert_eq!(r.tip("main")?.generation, i64::from(stage == "after-adopt"));
         let id = r.tip("work")?.head;
+        if matches!(stage, "before-submit" | "after-submit") {
+            assert_eq!(
+                r.certified(r.epoch()?, &id, crate::store::COMMIT, "")?,
+                stage == "after-submit"
+            );
+        }
         if r.submit("main", &id, "entry", &[])?.adopted.is_none() {
             let proof = r.verify(
                 &r.batch("main", 1)?.candidate.unwrap(),

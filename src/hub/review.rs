@@ -1,7 +1,7 @@
 //! Owner-scoped review. Inspection never enumerates another submitter's queue
 //! or exports trees. Resolving a path and correcting a failed test are different
 //! operations; neither one grants publication authority.
-use super::{Policy, Session, parts};
+use super::{Binding, parts};
 use crate::queue::AnswerStage;
 use crate::{Answer, Batch, Id, Repo, Submission, Verification, resolve::Ticket, store::digest};
 use anyhow::{Context, Result, ensure};
@@ -33,28 +33,22 @@ pub(super) fn decode_answers(raw: &str) -> Result<(Vec<String>, Vec<AnswerStage>
 }
 
 impl Repo {
-    fn active_policy(&self) -> Result<Policy> {
-        let revision = self.hub_guard.get().context("expected managed session")?;
-        let (current, data): (i64, String) = self.db.required("hub_policy", &["main"])?;
-        ensure!(current == revision, "hub policy changed");
-        Ok(serde_json::from_str(&data)?)
+    fn active_session(&self) -> Result<&Binding> {
+        let session = self.managed_session()?;
+        session.check_revision(self)?;
+        Ok(session)
     }
     pub(crate) fn may_reuse_answer(&self, request: &str) -> Result<bool> {
-        #[cfg(feature = "hub-trials")]
         let _phase = self.prepare.phase("authorization");
         let (owner, _) = parts(request)?;
-        let policy = self.active_policy()?;
-        Ok(policy.members.get(owner).is_some_and(|m| {
-            !m.leaves.is_empty()
-                && ["read", "answer", "submit"]
-                    .iter()
-                    .all(|g| m.grants.iter().any(|x| x == g))
-        }))
+        let session = self.active_session()?;
+        Ok(["read", "answer", "submit"]
+            .iter()
+            .all(|g| session.allows(owner, g)))
     }
     pub(crate) fn decision_context(&self, ticket: &Ticket) -> Result<Id> {
-        #[cfg(feature = "hub-trials")]
         let auth = self.prepare.phase("authorization");
-        let policy = self.active_policy()?;
+        let session = self.active_session()?;
         let owner = self.managed_owner(&ticket.item)?;
         let mut deps = Vec::new();
         for key in &ticket.item.after {
@@ -64,15 +58,14 @@ impl Repo {
             self.managed_owner(&dep.submission)?;
             deps.push(dep);
         }
-        #[cfg(feature = "hub-trials")]
         drop(auth);
-        let inputs = self.decision_inputs(&ticket.left, &policy.rule)?;
+        let inputs = self.decision_inputs(&ticket.left, &session.policy.rule)?;
         Ok(digest(
             "decision-context",
-            &serde_json::to_vec(&(self.hub_guard.get(), owner, deps, inputs))?,
+            &serde_json::to_vec(&(Some(session.revision), owner, deps, inputs))?,
         ))
     }
-    pub(super) fn owned_pending(&self, s: &Session, request: &str) -> Result<Submission> {
+    pub(super) fn owned_pending(&self, s: &Binding, request: &str) -> Result<Submission> {
         for g in ["read", "submit", "answer"] {
             s.require(g)?;
         }
@@ -85,7 +78,7 @@ impl Repo {
         );
         Ok(r.submission)
     }
-    pub(super) fn select_one(&self, s: &Session, key: &str) -> Result<Batch> {
+    pub(super) fn select_one(&self, s: &Binding, key: &str) -> Result<Batch> {
         let r = self.status("main", key)?.context("unknown receipt")?;
         ensure!(
             r.is_pending() && s.allows(&self.managed_owner(&r.submission)?, "submit"),
@@ -93,7 +86,7 @@ impl Repo {
         );
         self.batch_item(r.submission)
     }
-    pub(super) fn inspect_receipt(&self, s: &Session, request: &str) -> Result<Value> {
+    pub(super) fn inspect_receipt(&self, s: &Binding, request: &str) -> Result<Value> {
         s.require("read")?;
         let key = s.key(request)?;
         let status = self.status("main", &key)?.context("unknown receipt")?;
@@ -154,7 +147,7 @@ impl Repo {
         c: &crate::Candidate,
         v: &Verification,
     ) -> Result<()> {
-        let rev = self.hub_guard.get().context("expected managed session")?;
+        let rev = self.managed_session()?.revision;
         let epoch = self.epoch()?;
         let published = self.commit(&c.expected.head)?.snapshot;
         // A check can read past the final tree while attributing a failure.
@@ -308,7 +301,7 @@ impl Repo {
     }
     fn outstanding_failures(
         &self,
-        s: &Session,
+        s: &Binding,
         request: &str,
         correction: Option<(&str, &Answer)>,
     ) -> Result<Vec<(Id, BTreeSet<String>, i64)>> {
@@ -379,7 +372,7 @@ impl Repo {
     }
     pub(super) fn correct_receipt(
         &self,
-        s: &Session,
+        s: &Binding,
         request: &str,
         id: &str,
         answer: &Answer,

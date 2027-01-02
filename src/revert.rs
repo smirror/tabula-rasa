@@ -1,6 +1,8 @@
 //! Invert a verified integration stage without rewinding the published ref.
 mod evidence;
 mod inverse;
+#[cfg(test)]
+mod races;
 
 use crate::{
     Answer, Candidate, Change, Commit, ErrorCode, Id, Origin, Repo, Submission, SubmissionStatus,
@@ -68,26 +70,113 @@ impl Intent {
     }
 }
 
+// An append can introduce a new rewrite without changing the deletion epoch.
+// Fence both facts; keep even a conflict private until authority is rechecked.
+pub(crate) struct Plan {
+    stage: Stage,
+    expected: Tip,
+    rewrites: Vec<Id>,
+    answer: Result<Answer>,
+}
+
+// Admission has already traversed every edge in the ordinary prefix. Check
+// guards in that prefix by membership; only certified boundaries need a walk.
+pub(crate) struct GuardCheck {
+    head: Id,
+    epoch: i64,
+    reserved: std::collections::BTreeSet<Id>,
+    frontier: std::collections::BTreeSet<Id>,
+    conflict: bool,
+}
+
+impl GuardCheck {
+    pub(crate) fn frontier(&mut self, id: &str) {
+        self.frontier.insert(id.into());
+    }
+
+    pub(crate) fn cover(&mut self, visited: &std::collections::BTreeMap<Id, (String, usize)>) {
+        self.conflict = self
+            .reserved
+            .iter()
+            .any(|id| visited.get(id).is_some_and(|(kind, _)| kind == COMMIT));
+    }
+
+    fn stamp(&self) -> Result<Id> {
+        Ok(digest(
+            "inverse-guards",
+            &serde_json::to_vec(&self.reserved)?,
+        ))
+    }
+}
+
 impl Repo {
-    // Bind the source as well as the receipt. A second request name (or a
-    // direct proposal) must not turn a stale inverse into unguarded work.
-    pub(crate) fn require_ordinary_source(&self, source: &str) -> Result<()> {
-        // A message-only amend has a different ID and the same *physical*
-        // parents. Follow rewrite inputs as well, including partial splits.
-        // Do not impose a history walk on stores without outstanding guards.
+    pub(crate) fn guard_check(&self, source: &str, epoch: i64) -> Result<Option<GuardCheck>> {
         let guards = self.db.scan::<[String; 2]>("inverse_sources", &[])?;
         if guards.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let mut reserved = std::collections::HashSet::new();
+        let mut reserved = std::collections::BTreeSet::new();
         for (key, _) in guards {
             let [id] = key.as_slice() else {
                 anyhow::bail!("invalid inverse source key")
             };
             reserved.insert(id.clone());
         }
+        Ok(Some(GuardCheck {
+            head: source.into(),
+            epoch,
+            reserved,
+            frontier: Default::default(),
+            conflict: false,
+        }))
+    }
+
+    pub(crate) fn stage_guard_check(&self, check: GuardCheck) -> Result<()> {
+        // The caller has pinned the walk's epoch under the receipt lock. A
+        // changed reservation set falls back to the normal check at insertion.
+        let Some(current) = self.guard_check(&check.head, self.epoch()?)? else {
+            return Ok(());
+        };
+        if check.epoch != current.epoch
+            || check.reserved != current.reserved
+            || check.conflict
+            || check.frontier.contains(&check.head)
+        {
+            return Ok(());
+        }
+        for id in &check.frontier {
+            self.require_ordinary_source(id)?;
+        }
+        self.db.put(
+            "inverse_checked",
+            &[&check.head],
+            &(check.epoch, check.stamp()?),
+        )
+    }
+
+    // Bind the source as well as the receipt. A second request name (or a
+    // direct proposal) must not turn a stale inverse into unguarded work.
+    pub(crate) fn require_ordinary_source(&self, source: &str) -> Result<()> {
+        // A message-only amend has a different ID and the same *physical*
+        // parents. Follow rewrite inputs as well, including partial splits.
+        // Do not impose a history walk on stores without outstanding guards.
+        let epoch = self.epoch()?;
+        let Some(check) = self.guard_check(source, epoch)? else {
+            return Ok(());
+        };
+        // A local proof covers only ordinary ancestry, not rewrite provenance.
+        // Hash the actual reserved IDs (including legacy reservations): neither
+        // withdrawal nor another handle creating a guard changes the object epoch.
+        let stamp = check.stamp()?;
+        let clean = |id: &str| -> Result<bool> {
+            Ok(self
+                .db
+                .get::<(i64, Id)>("inverse_checked", &[id])?
+                .is_some_and(|(e, s)| e == epoch && s == stamp))
+        };
         let events = self.relations()?;
         let producers = crate::history::Producers::new(&events)?;
+        let mut ordinary = true;
         let mut stack = vec![source.to_owned()];
         let mut seen = std::collections::HashSet::new();
         while let Some(id) = stack.pop() {
@@ -95,13 +184,20 @@ impl Repo {
                 continue;
             }
             ensure!(
-                !reserved.contains(&id),
+                !check.reserved.contains(&id),
                 failure(
                     ErrorCode::Conflict,
                     "inverse source requires its original receipt"
                 )
             );
+            if clean(&id)? {
+                if id == source {
+                    return Ok(());
+                }
+                continue;
+            }
             let commit = self.commit(&id)?;
+            ordinary &= commit.origin == Origin::Ordinary;
             if matches!(commit.origin, Origin::Rewrite(_))
                 && let Some((_, event)) = producers.get(&id, &commit)?
             {
@@ -114,6 +210,11 @@ impl Repo {
                 }
             }
             stack.extend(commit.parents);
+        }
+        // Write only alongside a receipt or publication. A proposal alone must
+        // not commit a result read across multiple concurrent mutations.
+        if ordinary && !self.db.is_autocommit() {
+            self.db.put("inverse_checked", &[source], &(epoch, stamp))?;
         }
         Ok(())
     }
@@ -145,13 +246,45 @@ impl Repo {
         Ok(())
     }
 
-    fn inverse_commit(
+    fn plan_inverse(&self, stage: Stage, expected: &Tip, epoch: i64) -> Result<Plan> {
+        ensure!(self.db.is_autocommit(), "inverse planning inside writer");
+        self.reset_history(epoch, false);
+        let rewrites = self.db.object_ids(Some(crate::history::REWRITE))?;
+        let answer = self.inverse_answer(&stage, expected);
+        Ok(Plan {
+            stage,
+            expected: expected.clone(),
+            rewrites,
+            answer,
+        })
+    }
+
+    pub(crate) fn plan_publication(
         &self,
-        target: &str,
-        stage: &Stage,
-        expected: &Tip,
-        request: &str,
-    ) -> Result<Commit> {
+        c: &Candidate,
+        epoch: Option<i64>,
+    ) -> Result<Option<Plan>> {
+        let [item] = c.submissions.as_slice() else {
+            return Ok(None);
+        };
+        let Some(intent) = self.intent(&c.target, item)? else {
+            return Ok(None);
+        };
+        ensure!(
+            c.expected == intent.expected && c.head == item.source,
+            failure(ErrorCode::Conflict, "stale or recomposed inverse")
+        );
+        self.plan_inverse(
+            intent.stage,
+            &c.expected,
+            epoch.context("missing publication epoch")?,
+        )
+        .map(Some)
+    }
+
+    fn inverse_answer(&self, stage: &Stage, expected: &Tip) -> Result<Answer> {
+        #[cfg(test)]
+        races::during_plan();
         let mut answer = Answer::new();
         for edit in inverse::plan(self, &stage.before, &stage.after, &expected.head)? {
             match edit {
@@ -160,7 +293,24 @@ impl Repo {
                 Change::Rename(..) => anyhow::bail!("unexpected inverse rename"),
             };
         }
-        let patch = self.store_answer(&answer)?;
+        Ok(answer)
+    }
+
+    fn inverse_commit(
+        &self,
+        target: &str,
+        stage: &Stage,
+        expected: &Tip,
+        request: &str,
+        plan: Plan,
+    ) -> Result<Commit> {
+        ensure!(
+            plan.stage == *stage
+                && plan.expected == *expected
+                && plan.rewrites == self.db.object_ids(Some(crate::history::REWRITE))?,
+            failure(ErrorCode::Conflict, "inverse evidence changed")
+        );
+        let patch = self.store_answer(&plan.answer?)?;
         Ok(Commit {
             snapshot: self.patch_version(&expected.head, &patch)?,
             parents: vec![expected.head.clone()],
@@ -221,19 +371,22 @@ impl Repo {
         }
         let expected = self.tip(target)?;
         let epoch = self.require_complete(&expected.head)?;
+        let plan = self
+            .published_stage(target, &item, &published)
+            .and_then(|stage| self.plan_inverse(stage, &expected, epoch));
         let tx = self.write()?;
-        self.check_epoch(epoch)?;
         self.require_cancellation()?;
         let (item, published) = original()?;
         if let Some(result) = replay(&item, &published)? {
             return Ok(result);
         }
+        self.check_epoch(epoch)?;
         ensure!(
             self.tip(target)? == expected,
             failure(ErrorCode::Conflict, "stale inverse base")
         );
         let stage = self.published_stage(target, &item, &published)?;
-        let commit = self.inverse_commit(target, &stage, &expected, new_request)?;
+        let commit = self.inverse_commit(target, &stage, &expected, new_request, plan?)?;
         let submission = Submission {
             request: new_request.into(),
             source: self.put_json(COMMIT, &commit)?,
@@ -246,11 +399,10 @@ impl Repo {
             submission: submission.clone(),
         };
         let key = [target, new_request];
-        let (payload, sequence) = self.pending_receipt(target, &submission)?;
-        let marker = serde_json::to_string(&serde_json::json!({"inverse":intent.stamp()?}))?;
+        let receipt = self.pending_receipt(target, &submission)?;
         tx.insert("inverse_intents", &key, &intent)?;
         tx.insert("inverse_sources", &[&submission.source], &key)?;
-        tx.put("submissions", &key, &(payload, Some(marker), sequence))?;
+        receipt.guard(intent.stamp()?)?;
         #[cfg(test)]
         crate::queue::stop("before-inverse");
         tx.commit()?;
@@ -264,8 +416,14 @@ impl Repo {
         })
     }
 
-    pub(crate) fn validate_inverse(&self, c: &Candidate, item: &Submission) -> Result<()> {
+    pub(crate) fn validate_inverse(
+        &self,
+        c: &Candidate,
+        item: &Submission,
+        plan: Option<Plan>,
+    ) -> Result<()> {
         let Some(intent) = self.intent(&c.target, item)? else {
+            ensure!(plan.is_none(), "inverse intent changed");
             return self.require_ordinary_source(&item.source);
         };
         let owner = self
@@ -289,7 +447,13 @@ impl Repo {
                 && self.published_stage(&c.target, &old.submission, &stage.publication)? == *stage,
             "inverse evidence changed"
         );
-        let expected = self.inverse_commit(&c.target, stage, &intent.expected, &item.request)?;
+        let expected = self.inverse_commit(
+            &c.target,
+            stage,
+            &intent.expected,
+            &item.request,
+            plan.context("missing inverse plan")?,
+        )?;
         ensure!(self.commit(&c.head)? == expected, "inverse content changed");
         // Only the guarded adoption releases this history for ordinary use.
         // Withdrawal keeps it fenced. The immutable intent remains for replay.
